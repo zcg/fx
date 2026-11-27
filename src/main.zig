@@ -271,6 +271,10 @@ fn nativeLoopPollTimeoutMs(
     /// A time-bounded drain put events back: run the next iteration without
     /// waiting for input.
     next_iteration_due: bool,
+    /// A console write is in flight. The pending frame waits on it, so the
+    /// loop must notice its completion promptly instead of sleeping for the
+    /// idle resize cadence.
+    stalled_frame_write_pending: bool,
 ) i32 {
     if (next_iteration_due) return min_idle_poll_timeout_ms;
     return if (first_frame_pending or
@@ -278,7 +282,8 @@ fn nativeLoopPollTimeoutMs(
         skills_refresh_active or
         transcript_page_work_active or
         file_listing_hold_pending or
-        resume_publication_pending)
+        resume_publication_pending or
+        stalled_frame_write_pending)
         @min(default_timeout_ms, focused_ui_worker_poll_timeout_ms)
     else
         default_timeout_ms;
@@ -1416,6 +1421,7 @@ const App = struct {
                 InputAppRuntime.fileListingHoldPending(self, app_permission_runtime.monotonicMillis()),
                 self.shell.resumePublicationPending(),
                 self.takeDrainContinuationDue(),
+                self.awaitingStalledFrameWrite(),
             );
             // A target that reports a resize only by polling takes every pass
             // for one, so an idle loop asks less often there. Anything with
@@ -1426,6 +1432,14 @@ const App = struct {
             return resolved;
         }
         return if (self.pacer.hasPending()) default_timeout_ms else idle_wasm_poll_timeout_ms;
+    }
+
+    /// Whether a console frame write is still in flight, so the loop keeps a
+    /// short poll and repaints as soon as the writer drains.
+    fn awaitingStalledFrameWrite(self: *App) bool {
+        if (comptime !@hasField(App, "frame_writer_started")) return false;
+        if (!self.frame_writer_started) return false;
+        return self.frame_writer_state.isBusy();
     }
 
     /// Whether any agent's budgeted drain put events back for the loop's next
@@ -4905,16 +4919,19 @@ test "process io connects through a reachable address while fx tasks hold every 
 test "focused UI workers retain a bounded native poll timeout" {
     const focused = focused_ui_worker_poll_timeout_ms;
     const idle = min_idle_poll_timeout_ms;
-    try std.testing.expectEqual(@as(i32, 8), nativeLoopPollTimeoutMs(8, false, false, false, false, false, false, false));
-    try std.testing.expectEqual(focused, nativeLoopPollTimeoutMs(8, true, false, false, false, false, false, false));
-    try std.testing.expectEqual(focused, nativeLoopPollTimeoutMs(8, false, true, false, false, false, false, false));
-    try std.testing.expectEqual(focused, nativeLoopPollTimeoutMs(8, false, false, true, false, false, false, false));
-    try std.testing.expectEqual(focused, nativeLoopPollTimeoutMs(8, false, false, false, true, false, false, false));
-    try std.testing.expectEqual(focused, nativeLoopPollTimeoutMs(8, false, false, false, false, true, false, false));
-    try std.testing.expectEqual(focused, nativeLoopPollTimeoutMs(8, false, false, false, false, false, true, false));
-    try std.testing.expectEqual(focused, nativeLoopPollTimeoutMs(8, true, true, true, true, true, true, false));
-    try std.testing.expectEqual(idle, nativeLoopPollTimeoutMs(8, false, false, false, false, false, false, true));
-    try std.testing.expectEqual(idle, nativeLoopPollTimeoutMs(8, true, true, true, true, true, true, true));
+    try std.testing.expectEqual(@as(i32, 8), nativeLoopPollTimeoutMs(8, false, false, false, false, false, false, false, false));
+    try std.testing.expectEqual(focused, nativeLoopPollTimeoutMs(8, true, false, false, false, false, false, false, false));
+    try std.testing.expectEqual(focused, nativeLoopPollTimeoutMs(8, false, true, false, false, false, false, false, false));
+    try std.testing.expectEqual(focused, nativeLoopPollTimeoutMs(8, false, false, true, false, false, false, false, false));
+    try std.testing.expectEqual(focused, nativeLoopPollTimeoutMs(8, false, false, false, true, false, false, false, false));
+    try std.testing.expectEqual(focused, nativeLoopPollTimeoutMs(8, false, false, false, false, true, false, false, false));
+    try std.testing.expectEqual(focused, nativeLoopPollTimeoutMs(8, false, false, false, false, false, true, false, false));
+    // A console write in flight keeps the short cadence too, so the frame that
+    // waits on it is painted as soon as the writer drains.
+    try std.testing.expectEqual(focused, nativeLoopPollTimeoutMs(8, false, false, false, false, false, false, false, true));
+    try std.testing.expectEqual(focused, nativeLoopPollTimeoutMs(8, true, true, true, true, true, true, false, false));
+    try std.testing.expectEqual(idle, nativeLoopPollTimeoutMs(8, false, false, false, false, false, false, true, false));
+    try std.testing.expectEqual(idle, nativeLoopPollTimeoutMs(8, true, true, true, true, true, true, true, false));
 }
 
 test "footer runtime compatibility facade exports composeFooterFrame" {

@@ -409,7 +409,7 @@ pub fn Runtime(comptime App: type) type {
                         @hasField(App, "metrics") and
                         @hasDecl(@TypeOf(app.pacer), "discardDeferredPresentationForVisualEpoch"))
                     {
-                        _ = try app_render_runtime.Runtime(App).resetVisualEpoch(app, .ctrl_l);
+                        _ = try app_render_runtime.Runtime(App).toggleDisplayClear(app);
                     }
                 },
                 .history_next => {

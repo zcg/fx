@@ -872,6 +872,17 @@ pub fn resetVisualEpoch(self: anytype, alloc: Allocator, welcome: []const u8) !v
     self.notebook.transcript = replacement_transcript;
     replacement_transcript = .empty;
     self.notebook.transcript_cache_origin_untrimmed = rendered_start == 0;
+    // A clear is a view of the conversation, not a second conversation. Keep
+    // what it hid so a second Ctrl+L, or the next prompt, can put it back:
+    // otherwise the only thing left on screen is the welcome line and the rows
+    // the user was reading are unreachable until they start a new screen.
+    var cleared_entry_count: usize = 0;
+    for (self.notebook.entries.items) |entry| {
+        if (entry == .raw_bytes and entry.raw_bytes.inline_hidden) cleared_entry_count += 1;
+    }
+    if (comptime @hasField(@TypeOf(self.*), "cleared_display_entries")) {
+        self.cleared_display_entries = cleared_entry_count;
+    }
 
     for (old_entries.items) |*entry| {
         if (entry.* == .raw_bytes and entry.raw_bytes.class == .welcome) entry.deinit(alloc);
@@ -898,6 +909,54 @@ pub fn resetVisualEpoch(self: anytype, alloc: Allocator, welcome: []const u8) !v
         if (comptime @hasDecl(@TypeOf(self.*), "resetTranscriptAnchor")) self.resetTranscriptAnchor("visual_epoch_reset") else self.invalidateTranscriptAnchor("visual_epoch_reset");
     }
     requestTranscriptPaint(self);
+}
+
+/// Puts back every row the last display clear hid, at the end of the notebook,
+/// so the conversation reads in order again and the welcome line the clear left
+/// stays where it is. Returns false when nothing is hidden.
+pub fn restoreClearedDisplay(self: anytype, alloc: Allocator) !bool {
+    try self.assertCanMutateTranscript();
+    if (comptime @hasField(@TypeOf(self.*), "cleared_display_entries")) {
+        if (self.cleared_display_entries == 0) return false;
+    }
+
+    var shadow = try cloneMutationState(self, alloc);
+    defer shadow.deinit(alloc);
+
+    var restored: usize = 0;
+    for (shadow.notebook.entries.items) |*entry| {
+        if (entry.* != .raw_bytes or !entry.raw_bytes.inline_hidden) continue;
+        // The welcome line the clear wrote belongs to the cleared view; the
+        // restored conversation already has its own beginning.
+        if (entry.raw_bytes.class == .welcome) continue;
+        entry.showInline();
+        entry.raw_bytes.cleared_display = false;
+        restored += 1;
+    }
+    if (restored == 0) return false;
+
+    shadow.cleared_display_entries = 0;
+    try rebuildTranscriptCacheFromEntries(
+        &shadow,
+        alloc,
+        "cleared display restore",
+    );
+    shadow.resetPaintedTranscriptView(null);
+    shadow.recomputeCursorFromTranscript();
+    requestTranscriptPaint(&shadow);
+    debug_trace.logf(
+        "transcript.cleared_display_restore",
+        "restored={d} entries={d}",
+        .{ restored, shadow.notebook.entries.items.len },
+    );
+    try commitAuthoritativeRecordedMutationState(
+        self,
+        &shadow,
+        alloc,
+        "cleared_display_restore",
+        .preserve_same_epoch,
+    );
+    return true;
 }
 
 pub fn appendPinnedToolStatusAtomic(

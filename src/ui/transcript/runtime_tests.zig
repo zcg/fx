@@ -13367,6 +13367,32 @@ test "visual epoch reset is atomic across allocation failures" {
     );
 }
 
+test "visual epoch puts the cleared conversation back when the clear is asked again" {
+    const alloc = std.testing.allocator;
+    var runtime = lifecycleTestRuntime();
+    defer runtime.deinit(alloc);
+
+    _ = try runtime.appendRawTranscriptEntryClassified(alloc, "original welcome\n", .welcome);
+    _ = try runtime.appendRawTranscriptEntryClassified(alloc, "old transcript\n", .subagent_status);
+    _ = try runtime.appendRawTranscriptEntryClassified(alloc, "kept rule\n", .subagent_status);
+
+    // A clear hides the conversation. Nothing is restored yet, so the next
+    // clear is what puts it back.
+    try runtime.resetVisualEpoch(alloc, "welcome\n");
+    try std.testing.expect(runtime.cleared_display_entries > 0);
+    try std.testing.expectEqualStrings("welcome\n", runtime.notebook.transcript.items);
+    try std.testing.expect(try runtime.restoreClearedDisplay(alloc));
+
+    // The restored rows are on screen again, in their original order, and the
+    // clear's own welcome line does not repeat them.
+    try std.testing.expect(std.mem.find(u8, runtime.notebook.transcript.items, "old transcript") != null);
+    try std.testing.expect(std.mem.find(u8, runtime.notebook.transcript.items, "kept rule") != null);
+    try std.testing.expectEqual(@as(usize, 0), runtime.cleared_display_entries);
+
+    // With nothing hidden, the same command clears again instead of restoring.
+    try std.testing.expect(!try runtime.restoreClearedDisplay(alloc));
+}
+
 test "visual epoch hide a live tool row when its turn finishes" {
     const alloc = std.testing.allocator;
     var runtime = lifecycleTestRuntime();
@@ -14865,7 +14891,7 @@ test "empty assistant tail leaves the complete prepared source final" {
     );
 }
 
-test "native history defers partial assistant paints but publishes hard lines" {
+test "native history defers partial assistant paints only while the user reads history" {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{
         .layout = transcriptTestLayout(40, 10, 4),
@@ -14882,10 +14908,22 @@ test "native history defers partial assistant paints but publishes hard lines" {
         1,
         1,
     );
+    // The viewport sits at the newest rows, which is where a live reply
+    // belongs: a partial line must be painted, or the reply accumulates off
+    // screen until something else asks for a frame.
+    runtime.viewport_top_row = 1;
     var metrics: Metrics = .{};
     _ = try runtime.streamAssistantChunk(alloc, &metrics, "partial");
+    try std.testing.expect(runtime.render_requests.hasReason(.transcript));
+
+    // With the user scrolled into history, a partial line still waits for its
+    // hard line so the rendered rows under their view do not shift.
+    runtime.viewport_top_row = 3;
+    runtime.render_requests.clearReason(.transcript);
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, " more");
     try std.testing.expect(!runtime.render_requests.hasReason(.transcript));
 
+    // A hard line is always published, scrolled or not.
     _ = try runtime.streamAssistantChunk(alloc, &metrics, " line\n");
     try std.testing.expect(runtime.render_requests.hasReason(.transcript));
 }

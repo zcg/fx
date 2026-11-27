@@ -4728,6 +4728,7 @@ const transcript_slot_fields = [_][:0]const u8{
     "transcript_commit_state",
     "publication_projection_invalid",
     "transcript_band_dirty",
+    "cleared_display_entries",
     "has_painted_transcript",
     "resume_handoff_repaint_pending",
     "last_visible_transcript_top_row",
@@ -5002,6 +5003,10 @@ pub const TranscriptRuntime = struct {
     /// mutation must request `.transcript`; this flag never authorizes a
     /// frame on its own.
     transcript_band_dirty: bool = false,
+    /// How many rows the current display clear is hiding, so a second Ctrl+L
+    /// (or the next prompt) knows there is a conversation to put back. Zero
+    /// when the inline view shows everything.
+    cleared_display_entries: usize = 0,
     /// False until the first non-empty viewport paint has established
     /// fx's transcript band. Before that point transcript writes are
     /// model updates only: emitting scroll newlines would move pre-fx
@@ -5248,6 +5253,7 @@ pub const TranscriptRuntime = struct {
         self.collapse_tool_calls = source.collapse_tool_calls;
         self.full_transcript = source.full_transcript;
         self.transcript_band_dirty = source.transcript_band_dirty;
+        self.cleared_display_entries = source.cleared_display_entries;
     }
 
     /// Takes the screen state a committed detached transcript build ended at.
@@ -5258,6 +5264,7 @@ pub const TranscriptRuntime = struct {
         self.cursor_row = source.cursor_row;
         self.cursor_col = source.cursor_col;
         self.transcript_band_dirty = source.transcript_band_dirty;
+        self.cleared_display_entries = source.cleared_display_entries;
     }
 
     /// The flow committed to the terminal, or null when nothing is committed.
@@ -5823,6 +5830,13 @@ pub const TranscriptRuntime = struct {
 
     pub fn resetVisualEpoch(self: *TranscriptRuntime, alloc: Allocator, welcome: []const u8) !void {
         return transcript_store.resetVisualEpoch(self, alloc, welcome);
+    }
+
+    /// Puts back what the last display clear hid, so Ctrl+L toggles the
+    /// conversation instead of throwing it away. Returns false when nothing is
+    /// hidden, and the caller then clears as before.
+    pub fn restoreClearedDisplay(self: *TranscriptRuntime, alloc: Allocator) !bool {
+        return transcript_store.restoreClearedDisplay(self, alloc);
     }
 
     fn replacePinnedLifecycleStatus(
@@ -7572,15 +7586,23 @@ pub const TranscriptRuntime = struct {
     ) !u32 {
         const transcript_was_pending = self.render_requests.hasReason(.transcript);
         const entry_id = try transcript_store.streamAssistantChunk(self, alloc, metrics, text);
+        // A streamed line that has not ended yet is drawn with the frame, so
+        // the reply appears as it arrives. The old rule dropped the request
+        // whenever any native history existed, which is most of the time: a
+        // reply then accumulated off screen until some other event asked for
+        // a frame, and the user saw nothing arrive and then a screenful at
+        // once. Keep the deferral only where it was meant to apply, while the
+        // user has scrolled away from the newest rows.
         if (!transcript_was_pending and
             self.nativeHistoryActive() and
+            self.viewport_top_row != 1 and
             std.mem.findScalar(u8, text, '\n') == null)
         {
             self.render_requests.clearReason(.transcript);
             debug_trace.logf(
                 "scroll",
-                "assistant_partial_paint_deferred bytes={d} entry_id={d}",
-                .{ text.len, entry_id },
+                "assistant_partial_paint_deferred bytes={d} entry_id={d} viewport_top={d}",
+                .{ text.len, entry_id, self.viewport_top_row },
             );
         }
         return entry_id;

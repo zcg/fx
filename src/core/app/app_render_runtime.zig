@@ -444,6 +444,23 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
+        /// Ctrl+L toggles the conversation view. The first press clears the
+        /// screen the way the terminal's own clear would, and a second press
+        /// puts the cleared conversation back at the end. Without the second
+        /// half, a clear leaves the user on a screen whose only content is the
+        /// welcome line while everything they were reading is still in the
+        /// notebook and unreachable.
+        pub fn toggleDisplayClear(app: *App) !bool {
+            if (comptime @hasDecl(@TypeOf(app.shell), "restoreClearedDisplay")) {
+                if (try app.shell.restoreClearedDisplay(app.alloc)) {
+                    try app.shell.requestTerminalReset(&app.metrics);
+                    debug_trace.logf("render", "visual_epoch_restore_requested trigger=ctrl_l", .{});
+                    return true;
+                }
+            }
+            return Runtime(App).resetVisualEpoch(app, .ctrl_l);
+        }
+
         pub fn resetVisualEpoch(
             app: *App,
             trigger: VisualEpochResetTrigger,
@@ -1093,7 +1110,17 @@ pub fn Runtime(comptime App: type) type {
                         activeRenderRequests(app).stall_logged = false;
                         return;
                     }
-                    if (app.frame_writer_state.isBusy()) return;
+                    if (app.frame_writer_state.isBusy()) {
+                        // The pending frame waits for this write. Ask for it
+                        // again and let the loop poll short, so the completion
+                        // is noticed the moment the console drains. Without
+                        // that, a busy writer leaves the frame pending with
+                        // nothing asking for it, and only the user's next
+                        // keystroke or resize repaints the text that arrived
+                        // meanwhile.
+                        activeRenderRequests(app).request(.transcript);
+                        return;
+                    }
                 }
             }
             const render_requests = activeRenderRequests(app);

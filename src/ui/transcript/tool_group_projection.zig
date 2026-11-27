@@ -2023,14 +2023,23 @@ fn shellCallNeverRan(scratch: std.mem.Allocator, record: *const ToolDetailRecord
     return correction != null;
 }
 
-/// Why a shell call never ran, as core's status says it, such as
-/// "2 invalid fields". Null when its result names no wrong field.
+/// Why a shell call never ran, as the refusal words it, such as "action must
+/// be run, interact, or stop; put the shell command in command". The count is
+/// kept only when the refusal named more than one field, because a count alone
+/// tells the user nothing they can act on.
 fn neverRanReason(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?[]const u8 {
     const result = record.result orelse return null;
     const correction = tool_result_errors.inspectTerminalActionFieldCorrection(scratch, result) catch return null;
-    const count = (correction orelse return null).invalid_field_count;
+    const view = correction orelse return null;
+    const count = view.invalid_field_count;
     if (count == 0) return null;
-    return try countNote(scratch, "", count, if (count == 1) " invalid field" else " invalid fields");
+    const first = if (view.fields.len > 0) std.mem.trim(u8, view.fields[0], " \t\r\n") else "";
+    if (first.len == 0) {
+        return try countNote(scratch, "", count, if (count == 1) " invalid field" else " invalid fields");
+    }
+    const line = try storySafeLine(scratch, first, story_reason_max_bytes);
+    if (count == 1 or line.len == 0) return if (line.len == 0) null else line;
+    return try std.mem.concat(scratch, u8, &.{ line, try countNote(scratch, ", ", count - 1, if (count == 2) " more field" else " more fields") });
 }
 
 /// The key under which a shell call repeats one that never ran: the short
@@ -2366,14 +2375,19 @@ fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Summary
         try std.mem.concat(scratch, u8, &.{ "Read ", try terminalSafeText(scratch, row.identity.key) })
     else
         try entryStatus(scratch, row.entry) orelse if (row.detail) |record| record.tool_name else "tool activity";
-    // A shell call that never ran says so by its command's steps, like any
-    // call the model got wrong, and leaves why to Ctrl+O, unless the turn
-    // ended on it, as for any failure a turn ends on.
+    // A shell call that never ran says so by what the model asked for, and
+    // says why on its own line. The request was refused before any command
+    // existed, so naming the tool ("Couldn't run shell") reads like the shell
+    // itself failed and tells the user nothing: the command text may be in a
+    // field the tool rejects, and the refusal names the field that was wrong.
     if (row.detail) |record| if (shellCallNeverRan(scratch, record)) {
-        const command = storyArgString(scratch, record, "command") orelse record.command_display orelse record.tool_name;
+        const command = storyArgString(scratch, record, "command") orelse
+            record.command_display orelse
+            storyArgString(scratch, record, "action") orelse
+            record.tool_name;
         const short = try shortCommand(scratch, command) orelse try terminalSafeText(scratch, command);
-        const phrase = try inFailureStyle(scratch, try std.mem.concat(scratch, u8, &.{ "Couldn't run ", short }), style);
-        const reason = if (row.ends_turn) try neverRanReason(scratch, record) orelse "" else "";
+        const phrase = try inFailureStyle(scratch, try std.mem.concat(scratch, u8, &.{ "Never ran ", short }), style);
+        const reason = try neverRanReason(scratch, record) orelse "";
         return .{ .display = phrase, .body = phrase, .suffix = "", .reason = reason };
     };
     const split_failure = splitFailedPhrase(status_phrase, row.detail);
@@ -2401,6 +2415,8 @@ fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Summary
     // next call, so the row says only that it failed; Ctrl+O shows the
     // error. A command or a subagent says why, since how it ended is part of
     // the story, and so does a failure the turn ended on.
+    // The "never ran" row returned before this point, so its reason is already
+    // on its own line.
     const says_why = if (row.detail) |record|
         isShellCommandCall(scratch, record) or record.activity_kind == .subagent or row.ends_turn
     else
@@ -7289,7 +7305,7 @@ test "shell calls that never ran because their request was wrong read as the mod
     const alone = try groupTextForTest(alloc, entries[0..1], details[0..1]);
     defer alloc.free(alone);
     errdefer std.debug.print("alone group:\n{s}\n", .{alone});
-    try std.testing.expectEqualStrings("● Couldn't run ls, fx help", std.mem.trim(u8, alone, "\n"));
+    try std.testing.expectEqualStrings("● Never ran ls, fx help · Choose either profile or shell., 1 more field ✗", std.mem.trim(u8, alone, "\n"));
 
     // Before another command, the header counts neither a command nor a
     // failure for it, as for any call the model got wrong.
@@ -7304,7 +7320,7 @@ test "shell calls that never ran because their request was wrong read as the mod
     defer alloc.free(before_other);
     errdefer std.debug.print("before another command:\n{s}\n", .{before_other});
     try std.testing.expectEqualStrings("● Ran a command ✓", firstLineForTest(before_other));
-    try std.testing.expect(std.mem.find(u8, before_other, "├ Couldn't run ls, fx help") != null);
+    try std.testing.expect(std.mem.find(u8, before_other, "├ Never ran ls, fx help") != null);
     try std.testing.expect(std.mem.find(u8, before_other, "failed") == null);
 
     // A refused request the turn ended on still shows under collapse, like
@@ -7322,16 +7338,17 @@ test "shell calls that never ran because their request was wrong read as the mod
     defer alloc.free(expanded);
     errdefer std.debug.print("expanded:\n{s}\n", .{expanded});
     try std.testing.expect(std.mem.find(u8, firstLineForTest(expanded), "failed") == null);
-    // The row the turn ended on says why, as core counted it.
-    try std.testing.expect(std.mem.find(u8, expanded, "└ Couldn't run ls, fx help · 2 invalid fields") != null);
-    try std.testing.expect(std.mem.find(u8, expanded, "Choose either") == null);
+    // The row names the field the refusal rejected, not just how many there
+    // were: a count is not something the user or the model can act on.
+    try std.testing.expect(std.mem.find(u8, expanded, "└ Never ran ls, fx help · Choose either profile or shell., 1 more field") != null);
+    try std.testing.expect(std.mem.find(u8, expanded, "Choose either") != null);
 
     // A refused request the turn ended on, alone, says why on its one row.
     const alone_last = [_]TranscriptEntry{ entries[1], other[2] };
     const alone_last_text = try groupTextForTest(alloc, &alone_last, details[1..2]);
     defer alloc.free(alone_last_text);
     errdefer std.debug.print("alone, last:\n{s}\n", .{alone_last_text});
-    try std.testing.expectEqualStrings("● Couldn't run ls, fx help · 1 invalid field", firstLineForTest(alone_last_text));
+    try std.testing.expectEqualStrings("● Never ran ls, fx help · Choose either profile or shell. ✗", firstLineForTest(alone_last_text));
 }
 
 test "repeated runs of one command share a row that keeps the earlier failures" {

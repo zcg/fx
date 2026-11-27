@@ -394,6 +394,15 @@ pub const TranscriptEntry = union(enum) {
         }
     }
 
+    /// Puts a row the display clear hid back on screen. A clear is a view of
+    /// the conversation, not a second one: the rows are still in the notebook
+    /// and the next clear hides them again.
+    pub fn showInline(self: *TranscriptEntry) void {
+        switch (self.*) {
+            inline else => |*payload| payload.inline_hidden = false,
+        }
+    }
+
     pub fn id(self: TranscriptEntry) u32 {
         return switch (self) {
             .raw_bytes => |e| e.id,
