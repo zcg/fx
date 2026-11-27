@@ -2026,6 +2026,21 @@ pub fn applySettingsCatalogChange(app: anytype, change: settings_catalog.Change)
                 runtime_changed,
             );
         },
+        .show_full_commands => {
+            const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
+            const runtime_changed = enabled != app.shell.show_full_commands;
+            if (runtime_changed) {
+                app.shell.show_full_commands = enabled;
+                app.shell.markTranscriptStructureDirty();
+                app.shell.render_requests.request(.transcript);
+            }
+            try persistUserPreferences(
+                app,
+                "show full commands",
+                .{ .show_full_commands = enabled },
+                runtime_changed,
+            );
+        },
         .slash_menu_categories => {
             const enabled = parseOnOff(change.value) orelse return error.InvalidSettingsCatalogValue;
             const runtime_changed = enabled != app.input_runtime.slash_menu_categories;

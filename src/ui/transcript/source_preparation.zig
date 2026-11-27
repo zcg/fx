@@ -1603,6 +1603,7 @@ fn buildCompactTranscriptProjectionInterruptible(
             .text_style = ui_render.statusline_style,
             .reset_style = "\x1b[0m",
             .failure_style = ui_render.failure_style,
+            .show_full_commands = showFullCommands(self),
         },
         self.command_output_render.styles,
         checkpoint,
@@ -1710,6 +1711,17 @@ fn buildCommandOutputOverridesInterruptible(
         }
     }
     return overrides;
+}
+
+/// Whether a shell row names the command it ran. The setting defaults to on,
+/// so a reader can tell what ran; turning it off restores the program-name
+/// form, such as "Ran npm, grep".
+fn showFullCommands(self: anytype) bool {
+    const Shell = @TypeOf(self.*);
+    return if (comptime @hasField(Shell, "show_full_commands"))
+        self.show_full_commands
+    else
+        true;
 }
 
 fn collapseToolCalls(self: anytype) bool {

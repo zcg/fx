@@ -39,6 +39,7 @@ pub const SettingId = enum {
     sound_level,
     startup_scrollback,
     prompt_history,
+    show_full_commands,
 };
 
 pub const Spec = struct {
@@ -65,6 +66,7 @@ pub const Snapshot = struct {
     statusline_workspace: bool = false,
     slash_menu_categories: bool = true,
     collapse_tool_calls: bool = false,
+    show_full_commands: bool = true,
     session_titles: bool = true,
     startup_scrollback: bool = true,
     prompt_history: bool = true,
@@ -83,6 +85,7 @@ pub const Snapshot = struct {
             .statusline_workspace => onOff(self.statusline_workspace),
             .slash_menu_categories => onOff(self.slash_menu_categories),
             .collapse_tool_calls => onOff(self.collapse_tool_calls),
+            .show_full_commands => onOff(self.show_full_commands),
             .session_titles => onOff(self.session_titles),
             .startup_scrollback => onOff(self.startup_scrollback),
             .prompt_history => onOff(self.prompt_history),
@@ -280,6 +283,7 @@ const specs = [_]Spec{
     .{ .id = .sound_level, .category = .notifications, .label = "Sound level", .description = "Choose off, on, or max sounds and terminal bells" },
     .{ .id = .startup_scrollback, .category = .advanced, .label = "Startup scrollback", .description = "Restore terminal output when fx starts" },
     .{ .id = .prompt_history, .category = .advanced, .label = "Prompt history", .description = "Save accepted prompts and slash commands for composer history" },
+    .{ .id = .show_full_commands, .category = .interface, .label = "Show full commands", .description = "Show the command a shell call ran instead of only its program names" },
 };
 
 const on_off_options = [_][]const u8{ "off", "on" };
@@ -393,6 +397,7 @@ fn staticOptionsFor(id: SettingId) []const []const u8 {
         .session_titles,
         .startup_scrollback,
         .prompt_history,
+        .show_full_commands,
         => &on_off_options,
         .sound_level => &sound_level_options,
         .permission_mode => &permission_options,

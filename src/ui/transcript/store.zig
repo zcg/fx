@@ -878,7 +878,10 @@ pub fn resetVisualEpoch(self: anytype, alloc: Allocator, welcome: []const u8) !v
     // the user was reading are unreachable until they start a new screen.
     var cleared_entry_count: usize = 0;
     for (self.notebook.entries.items) |entry| {
-        if (entry == .raw_bytes and entry.raw_bytes.inline_hidden) cleared_entry_count += 1;
+        cleared_entry_count += @intFromBool(switch (entry) {
+            .raw_bytes => |raw| raw.inline_hidden,
+            inline else => |payload| payload.inline_hidden,
+        });
     }
     if (comptime @hasField(@TypeOf(self.*), "cleared_display_entries")) {
         self.cleared_display_entries = cleared_entry_count;
@@ -925,12 +928,24 @@ pub fn restoreClearedDisplay(self: anytype, alloc: Allocator) !bool {
 
     var restored: usize = 0;
     for (shadow.notebook.entries.items) |*entry| {
-        if (entry.* != .raw_bytes or !entry.raw_bytes.inline_hidden) continue;
+        // Every entry kind carries `inline_hidden`, and a clear hides the
+        // conversation as user turns, assistant turns, notices, and tool rows.
+        // Restoring only `raw_bytes` would put back just the tool rows, which
+        // is exactly the half-conversation users report: their prompts and the
+        // replies gone, the command lines still there.
+        const hidden = switch (entry.*) {
+            .raw_bytes => |raw| raw.inline_hidden,
+            inline else => |payload| payload.inline_hidden,
+        };
+        if (!hidden) continue;
         // The welcome line the clear wrote belongs to the cleared view; the
-        // restored conversation already has its own beginning.
-        if (entry.raw_bytes.class == .welcome) continue;
+        // restored conversation already has its own start.
+        if (entry.* == .raw_bytes and entry.raw_bytes.class == .welcome) continue;
         entry.showInline();
-        entry.raw_bytes.cleared_display = false;
+        switch (entry.*) {
+            .raw_bytes => |*raw| raw.cleared_display = false,
+            else => {},
+        }
         restored += 1;
     }
     if (restored == 0) return false;

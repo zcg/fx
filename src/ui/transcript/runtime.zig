@@ -4801,6 +4801,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "transcript_archive_boundary",
     "transcript_archive_land_index",
     "collapse_tool_calls",
+    "show_full_commands",
     "painting",
     "footer_viewport",
     "extra_input_rows",
@@ -4998,6 +4999,9 @@ pub const TranscriptRuntime = struct {
     /// When enabled, compact transcript tool groups render only their summary
     /// header while the full transcript retains every individual tool call.
     collapse_tool_calls: bool = false,
+    /// Whether a shell row names the command it ran. Off, a multi-step or
+    /// long command reads as its program names, such as "Ran npm, grep".
+    show_full_commands: bool = true,
     painting: bool = false,
     /// Renderer-local cache state set by transcript mutations. The same
     /// mutation must request `.transcript`; this flag never authorizes a
@@ -5251,6 +5255,7 @@ pub const TranscriptRuntime = struct {
         self.replaceable_row = source.replaceable_row;
         self.command_output_render = source.command_output_render;
         self.collapse_tool_calls = source.collapse_tool_calls;
+        self.show_full_commands = source.show_full_commands;
         self.full_transcript = source.full_transcript;
         self.transcript_band_dirty = source.transcript_band_dirty;
         self.cleared_display_entries = source.cleared_display_entries;

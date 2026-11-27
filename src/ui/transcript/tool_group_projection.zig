@@ -142,6 +142,9 @@ pub const SummaryStyle = struct {
     reset_style: []const u8 = "",
     /// A failed call's ✗ and the words that say it failed.
     failure_style: []const u8 = "",
+    /// Whether a shell row names the command it ran. Off, a multi-step or long
+    /// command reads as its program names, such as "Ran npm, grep".
+    show_full_commands: bool = true,
 };
 
 const BuildStats = struct {
@@ -2351,6 +2354,38 @@ const StoryRowText = struct {
     reason: []const u8 = "",
 };
 
+/// One row for a command group that names the command as it was written, so a
+/// reader can tell what ran. It stays one row: text that does not fit the
+/// terminal is cut with an ellipsis rather than wrapped, because a long command
+/// or a long pipeline would otherwise fill the screen the reply needs. Null
+/// when the group has no single command to show, and the caller then falls
+/// back to the program-name form.
+fn fullCommandRowText(
+    scratch: std.mem.Allocator,
+    row: *const StoryRow,
+    label: []const u8,
+    cols: u16,
+) !?StoryRowText {
+    // Several commands run back to back read as their programs: one row of
+    // their full text would be noise, and the group header already counts them.
+    if (row.combined.items.len != 1) return null;
+    const record = row.combined.items[0];
+    const source = storyArgString(scratch, record, "command") orelse record.command_display orelse return null;
+    const command = std.mem.trim(u8, source, " \t\r\n");
+    if (command.len == 0) return null;
+    // The row is one line: a command holding a newline is cut at its first
+    // line so the result never becomes several rows of the transcript.
+    const one_line = if (std.mem.findScalar(u8, command, '\n')) |end| command[0..end] else command;
+    const safe = try terminalSafeText(scratch, one_line);
+    // A row that keeps its command one line long: what does not fit the
+    // terminal is cut with an ellipsis instead of wrapping, so a long pipeline
+    // never pushes the reply off the screen.
+    const budget: u16 = if (cols > 4 + label.len) cols - 4 - @as(u16, @intCast(label.len)) else 1;
+    const shown = try clipSummary(scratch, safe, budget);
+    const phrase = try std.mem.concat(scratch, u8, &.{ label, shown });
+    return .{ .display = phrase, .body = phrase, .suffix = "" };
+}
+
 /// One row's phrase: the recorded status of its latest call, then how many
 /// calls share the row. A command that passed after failing says so, so the
 /// earlier failures stay in the story.
@@ -2358,6 +2393,9 @@ fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Summary
     if (rowListsNames(row)) return nameListRowText(scratch, row, cols);
     if (row.identity.kind == .commands) {
         const label = try commandRowLabel(scratch, row.entry, row.detail) orelse "Ran ";
+        if (style.show_full_commands) {
+            if (try fullCommandRowText(scratch, row, label, cols)) |full| return full;
+        }
         var steps = try combinedCommandSteps(scratch, row.combined.items);
         var display = try std.mem.concat(scratch, u8, &.{ label, try formatShortCommand(scratch, steps, style.text_style) });
         // A narrow row leaves out its oldest steps first, so the newest stays
@@ -2400,6 +2438,10 @@ fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Summary
         edit
     else if (agent_phrase) |agent|
         agent
+    else if (style.show_full_commands)
+        try fullSingleCommandPhrase(scratch, full_phrase, row.detail, cols) orelse
+            try shortenCommandPhrase(scratch, full_phrase, row.detail, style.text_style) orelse
+            try highlightCommandPhrase(scratch, full_phrase, row.detail, style.text_style) orelse full_phrase
     else if (try shortenCommandPhrase(scratch, full_phrase, row.detail, style.text_style)) |short|
         short
     else
@@ -3692,6 +3734,31 @@ fn withoutHereDocBodies(scratch: std.mem.Allocator, command: []const u8) std.mem
 /// command does not fill the row, and colors each step. `base_style` is the
 /// row's text style, as for highlightCommandPhrase. The full command stays in
 /// Ctrl+O and in approval prompts. Null when the row keeps its full command.
+/// One command's phrase with the whole command in it, cut to one row. Null
+/// when the phrase is not a command row or holds no command text, and the
+/// caller then keeps the program-name form.
+fn fullSingleCommandPhrase(
+    scratch: std.mem.Allocator,
+    phrase: []const u8,
+    detail: ?*const ToolDetailRecord,
+    cols: u16,
+) !?[]const u8 {
+    const record = detail orelse return null;
+    if (record.activity_kind != .command) return null;
+    const display = record.command_display orelse return null;
+    if (display.len == 0 or phrase.len <= display.len or !std.mem.endsWith(u8, phrase, display)) return null;
+    const label = phrase[0 .. phrase.len - display.len];
+    if (label.len == 0 or label[label.len - 1] != ' ') return null;
+    // Prefer the command as the model sent it: the display folds its lines
+    // into one, which would turn a comment line into a comment on everything.
+    const source = storyArgString(scratch, record, "command") orelse display;
+    const one_line = if (std.mem.findScalar(u8, source, '\n')) |end| source[0..end] else source;
+    const safe = try terminalSafeText(scratch, std.mem.trim(u8, one_line, " \t\r\n"));
+    const budget: u16 = if (cols > 4 + label.len) cols - 4 - @as(u16, @intCast(label.len)) else 1;
+    const shown = try clipSummary(scratch, safe, budget);
+    return try std.mem.concat(scratch, u8, &.{ label, shown });
+}
+
 fn shortenCommandPhrase(
     scratch: std.mem.Allocator,
     phrase: []const u8,
@@ -3958,6 +4025,20 @@ fn build(
     cols: u16,
 ) !Projection {
     return buildWithStyleAndStats(alloc, entries, details, cols, null, false, .{}, .{}, .compact, null, null) catch |err| switch (err) {
+        error.InputPending => unreachable,
+        else => |other| return other,
+    };
+}
+
+/// `build` with the program-name command form, for tests that pin how a
+/// multi-step or long command reads when "Show full commands" is off.
+fn buildWithShortCommands(
+    alloc: std.mem.Allocator,
+    entries: []const TranscriptEntry,
+    details: []const ToolDetailRecord,
+    cols: u16,
+) !Projection {
+    return buildWithStyleAndStats(alloc, entries, details, cols, null, false, .{ .show_full_commands = false }, .{}, .compact, null, null) catch |err| switch (err) {
         error.InputPending => unreachable,
         else => |other| return other,
     };
@@ -5051,7 +5132,7 @@ test "a command still running when its call returned gets no check mark" {
     // The run joins the row of the command that ran, so it never moves to
     // a row of its own when its call returns. Its command has no exit status
     // yet, so the row keeps core's label and holds back the ✓.
-    var group = try build(alloc, &entries, &details, 120);
+    var group = try buildWithShortCommands(alloc, &entries, &details, 120);
     defer group.deinit(alloc);
     var painted: std.ArrayList(u8) = .empty;
     defer painted.deinit(alloc);
@@ -5069,7 +5150,7 @@ test "a command still running when its call returned gets no check mark" {
     try std.testing.expectEqualStrings("● Still running echo, sleep, printf", trimmed);
 
     // Alone, the row is the header, and it gets no ✓ either.
-    var single = try build(alloc, entries[1..], details[1..], 120);
+    var single = try buildWithShortCommands(alloc, entries[1..], details[1..], 120);
     defer single.deinit(alloc);
     try std.testing.expectEqualStrings(
         "● Still running \x1b[38;5;252msleep\x1b[39m, \x1b[38;5;252mprintf\x1b[39m",
@@ -5627,7 +5708,7 @@ test "completed command rows shell-highlight quoted strings without coloring the
         .command_process_presentation = .{ .exit_code = 0 },
     }};
 
-    var projection = try build(alloc, &entries, &details, 240);
+    var projection = try buildWithShortCommands(alloc, &entries, &details, 240);
     defer projection.deinit(alloc);
     const row = projection.entry_actions.items[0].override.bytes;
 
@@ -5669,11 +5750,11 @@ test "completed command rows reproject stored commands, then show their short fo
 
     // The frozen "..." row gets its full command back, and a command this
     // long shows in short form at every width.
-    var narrow = try build(alloc, &entries, &details, 80);
+    var narrow = try buildWithShortCommands(alloc, &entries, &details, 80);
     defer narrow.deinit(alloc);
     try std.testing.expectEqualStrings("● Ran \x1b[38;5;252mprintf\x1b[39m ✓", narrow.entry_actions.items[0].override.bytes);
 
-    var wide = try build(alloc, &entries, &details, 240);
+    var wide = try buildWithShortCommands(alloc, &entries, &details, 240);
     defer wide.deinit(alloc);
     try std.testing.expectEqualStrings("● Ran \x1b[38;5;252mprintf\x1b[39m ✓", wide.entry_actions.items[0].override.bytes);
 
@@ -5685,7 +5766,7 @@ test "completed command rows reproject stored commands, then show their short fo
             .outcome = .completed,
         },
     };
-    var legacy = try build(alloc, &entries, &legacy_details, 240);
+    var legacy = try buildWithShortCommands(alloc, &entries, &legacy_details, 240);
     defer legacy.deinit(alloc);
     try std.testing.expect(std.mem.endsWith(u8, legacy.entry_actions.items[0].override.bytes, "... ✓"));
 
@@ -5715,7 +5796,7 @@ test "completed command rows reproject stored commands, then show their short fo
             .command_process_presentation = .{ .exit_code = 0 },
         },
     };
-    var relative = try build(alloc, &relative_entries, &relative_details, 240);
+    var relative = try buildWithShortCommands(alloc, &relative_entries, &relative_details, 240);
     defer relative.deinit(alloc);
     // The `cd` step drops out of the short form.
     try std.testing.expectEqualStrings("● Ran \x1b[38;5;252mprintf\x1b[39m ✓", relative.entry_actions.items[0].override.bytes);
@@ -5738,7 +5819,7 @@ test "completed command rows reproject stored commands, then show their short fo
         .outcome = .completed,
         .command_process_presentation = .{ .exit_code = 0 },
     }};
-    var compatibility = try build(alloc, &compatibility_entries, &compatibility_details, 240);
+    var compatibility = try buildWithShortCommands(alloc, &compatibility_entries, &compatibility_details, 240);
     defer compatibility.deinit(alloc);
     try std.testing.expectEqualStrings("● Installed skill \x1b[38;5;252mprintf\x1b[39m ✓", compatibility.entry_actions.items[0].override.bytes);
 }
@@ -5783,7 +5864,7 @@ test "completed session and tty command rows reproject stored commands at the cu
         },
     };
 
-    var narrow = try build(alloc, &entries, &details, 80);
+    var narrow = try buildWithShortCommands(alloc, &entries, &details, 80);
     defer narrow.deinit(alloc);
     const narrow_rows = narrow.entry_actions.items[0].override.bytes;
     var narrow_lines = std.mem.splitScalar(u8, narrow_rows, '\n');
@@ -5798,7 +5879,7 @@ test "completed session and tty command rows reproject stored commands at the cu
     // Reprojection replaces the frozen ASCII marker before reclipping.
     try std.testing.expect(std.mem.find(u8, narrow_rows, "...") == null);
 
-    var wide = try build(alloc, &entries, &details, 400);
+    var wide = try buildWithShortCommands(alloc, &entries, &details, 400);
     defer wide.deinit(alloc);
     try std.testing.expectEqualStrings(
         "● Ran commands ✓\n" ++
@@ -5856,7 +5937,21 @@ fn paintedTreeTextForTest(
 /// The visible text of the group `build` makes from `entries`, one line per
 /// row, without colors. The caller owns the result.
 fn groupTextForTest(alloc: std.mem.Allocator, entries: []const TranscriptEntry, details: []const ToolDetailRecord) ![]u8 {
-    var group = try build(alloc, entries, details, 120);
+    return groupTextWithCommandsForTest(alloc, entries, details, true);
+}
+
+/// `groupTextForTest` with the command form chosen. Tests that pin the
+/// program-name rows pass `false`, which is the "Show full commands" off.
+fn groupTextWithCommandsForTest(
+    alloc: std.mem.Allocator,
+    entries: []const TranscriptEntry,
+    details: []const ToolDetailRecord,
+    full_commands: bool,
+) ![]u8 {
+    var group = if (full_commands)
+        try build(alloc, entries, details, 120)
+    else
+        try buildWithShortCommands(alloc, entries, details, 120);
     defer group.deinit(alloc);
     var painted: std.ArrayList(u8) = .empty;
     defer painted.deinit(alloc);
@@ -6136,7 +6231,7 @@ test "command reprojection keeps the row's own label across lifecycle states" {
             .outcome = case.outcome,
         }};
 
-        var projection = try build(alloc, &entries, &details, 240);
+        var projection = try buildWithShortCommands(alloc, &entries, &details, 240);
         defer projection.deinit(alloc);
         const row = projection.entry_actions.items[0].override.bytes;
 
@@ -7211,7 +7306,7 @@ test "commands one after the other share a row, and reads show the file by name"
     };
     const displays = [_][]const u8{ "rg -n retry src", "sed -n 1,40p src/a.zig", "rg -n backoff src", "rg -n missing src", "nl -ba src/b.zig" };
     for (displays, 1..) |display, index| details[index].command_display = @constCast(display);
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildWithShortCommands(alloc, &entries, &details, 120);
     defer projection.deinit(alloc);
     var rows = std.mem.splitScalar(u8, std.mem.trimEnd(u8, projection.entry_actions.items[0].override.bytes, "\n"), '\n');
     _ = rows.next();
@@ -7232,7 +7327,7 @@ test "commands one after the other share a row, and reads show the file by name"
     try std.testing.expect(rows.next() == null);
 
     // A clip inside the link closes it.
-    var narrow = try build(alloc, entries[0..1], details[0..1], 16);
+    var narrow = try buildWithShortCommands(alloc, entries[0..1], details[0..1], 16);
     defer narrow.deinit(alloc);
     const clipped = narrow.entry_actions.items[0].override.bytes;
     try std.testing.expect(!endsInsideLink(clipped));
@@ -7241,7 +7336,7 @@ test "commands one after the other share a row, and reads show the file by name"
     // A relative path shows the name with no link.
     const relative = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = "● Read desktop/src/window.ts\n", .class = .tool_status } }};
     const relative_details = [_]ToolDetailRecord{.{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"desktop/src/window.ts\"}"), .outcome = .completed }};
-    var plain = try build(alloc, &relative, &relative_details, 120);
+    var plain = try buildWithShortCommands(alloc, &relative, &relative_details, 120);
     defer plain.deinit(alloc);
     try std.testing.expectEqualStrings("● Read window.ts", std.mem.trimEnd(u8, plain.entry_actions.items[0].override.bytes, "\n"));
 }
@@ -7261,6 +7356,61 @@ fn storyCommandDetail(
         .outcome = .completed,
         .command_process_presentation = .{ .exit_code = exit_code },
     };
+}
+
+test "a command row names the command it ran, and clips rather than wraps" {
+    const alloc = std.testing.allocator;
+    const command = "gh api graphql -f query='query($owner:String!){repository(owner:$owner){name}}'";
+    const args = "{\"action\":\"run\",\"command\":\"" ++ command ++ "\"}";
+    const entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran " ++ command ++ "\n", .class = .tool_status } },
+    };
+    var details = [_]ToolDetailRecord{storyCommandDetail(1, args, 0, null)};
+    details[0].command_display = @constCast(command);
+    details[0].command_action_label = @constCast("Ran");
+
+    // On by default: the row says what ran, so a reader is never left guessing
+    // behind "Ran shell". It stays one line, however long the command is.
+    var shown = try buildStyled(alloc, &entries, &details, 120, .{}, .{});
+    defer shown.deinit(alloc);
+    const shown_text = std.mem.trimEnd(u8, shown.entry_actions.items[0].override.bytes, "\n");
+    try std.testing.expect(std.mem.find(u8, shown_text, "gh api graphql") != null);
+    try std.testing.expect(std.mem.findScalar(u8, shown_text, '\n') == null);
+
+    // A command wider than the terminal is cut with an ellipsis instead of
+    // wrapping, so it cannot push the reply off the screen.
+    var narrow = try buildStyled(alloc, &entries, &details, 40, .{}, .{});
+    defer narrow.deinit(alloc);
+    const narrow_text = std.mem.trimEnd(u8, narrow.entry_actions.items[0].override.bytes, "\n");
+    try std.testing.expect(std.mem.findScalar(u8, narrow_text, '\n') == null);
+    try std.testing.expect(std.mem.find(u8, narrow_text, "\u{2026}") != null);
+    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(narrow_text) <= 40);
+
+    // Off, the same row reads as its program names.
+    var off = try buildStyled(alloc, &entries, &details, 120, .{ .show_full_commands = false }, .{});
+    defer off.deinit(alloc);
+    const off_text = off.entry_actions.items[0].override.bytes;
+    try std.testing.expect(std.mem.find(u8, off_text, "-f query=") == null);
+}
+
+test "a command row keeps one command per row even when two ran" {
+    const alloc = std.testing.allocator;
+    const first = "sed -n 1,40p src/main.zig";
+    const second = "grep -rn \"fn main\" src";
+    const entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran " ++ first ++ "\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Ran " ++ second ++ "\n", .class = .tool_status } },
+    };
+    const details = [_]ToolDetailRecord{
+        storyCommandDetail(1, "{\"command\":\"" ++ first ++ "\"}", 0, null),
+        storyCommandDetail(2, "{\"command\":\"" ++ second ++ "\"}", 0, null),
+    };
+    var group = try buildStyled(alloc, &entries, &details, 120, .{}, .{});
+    defer group.deinit(alloc);
+    // Several commands keep the program-name form: one row of their full text
+    // would be noise, and the group header already counts them.
+    const text = group.entry_actions.items[0].override.bytes;
+    try std.testing.expect(std.mem.find(u8, text, "sed -n 1,40p") == null);
 }
 
 test "shell calls that never ran because their request was wrong read as the model's mistake" {
@@ -7291,7 +7441,7 @@ test "shell calls that never ran because their request was wrong read as the mod
 
     // The fixed request says which try it was; the refused ones get no row,
     // no count, and no "run" of their own.
-    const fixed = try groupTextForTest(alloc, &entries, &details);
+    const fixed = try groupTextWithCommandsForTest(alloc, &entries, &details, false);
     defer alloc.free(fixed);
     errdefer std.debug.print("fixed group:\n{s}\n", .{fixed});
     try std.testing.expect(std.mem.find(u8, fixed, "Ran ls, fx help · 3rd try") != null);
@@ -7302,7 +7452,7 @@ test "shell calls that never ran because their request was wrong read as the mod
 
     // A refused request the model did not fix reads as a call it got wrong,
     // by its steps, without the whole command or the reason.
-    const alone = try groupTextForTest(alloc, entries[0..1], details[0..1]);
+    const alone = try groupTextWithCommandsForTest(alloc, entries[0..1], details[0..1], false);
     defer alloc.free(alone);
     errdefer std.debug.print("alone group:\n{s}\n", .{alone});
     try std.testing.expectEqualStrings("● Never ran ls, fx help · Choose either profile or shell., 1 more field ✗", std.mem.trim(u8, alone, "\n"));
@@ -7316,7 +7466,7 @@ test "shell calls that never ran because their request was wrong read as the mod
     };
     var other_details = [_]ToolDetailRecord{ details[0], storyCommandDetail(4, "{\"action\":\"run\",\"command\":\"printf done\"}", 0, null) };
     other_details[1].command_display = @constCast("printf done");
-    const before_other = try groupTextForTest(alloc, &other, &other_details);
+    const before_other = try groupTextWithCommandsForTest(alloc, &other, &other_details, false);
     defer alloc.free(before_other);
     errdefer std.debug.print("before another command:\n{s}\n", .{before_other});
     try std.testing.expectEqualStrings("● Ran a command ✓", firstLineForTest(before_other));
@@ -7334,7 +7484,7 @@ test "shell calls that never ran because their request was wrong read as the mod
         errdefer std.debug.print("collapsed:\n{s}\n", .{header});
         try std.testing.expect(std.mem.find(u8, header, "· 1 failed") != null);
     }
-    const expanded = try groupTextForTest(alloc, &last, &last_details);
+    const expanded = try groupTextWithCommandsForTest(alloc, &last, &last_details, false);
     defer alloc.free(expanded);
     errdefer std.debug.print("expanded:\n{s}\n", .{expanded});
     try std.testing.expect(std.mem.find(u8, firstLineForTest(expanded), "failed") == null);
@@ -7345,7 +7495,7 @@ test "shell calls that never ran because their request was wrong read as the mod
 
     // A refused request the turn ended on, alone, says why on its one row.
     const alone_last = [_]TranscriptEntry{ entries[1], other[2] };
-    const alone_last_text = try groupTextForTest(alloc, &alone_last, details[1..2]);
+    const alone_last_text = try groupTextWithCommandsForTest(alloc, &alone_last, details[1..2], false);
     defer alloc.free(alone_last_text);
     errdefer std.debug.print("alone, last:\n{s}\n", .{alone_last_text});
     try std.testing.expectEqualStrings("● Never ran ls, fx help · Choose either profile or shell. ✗", firstLineForTest(alone_last_text));
@@ -7409,7 +7559,7 @@ test "a command that starts with a comment line shows the steps after it" {
     };
     var details = [_]ToolDetailRecord{storyCommandDetail(1, "{\"command\":\"# check that the build left the tree clean\\ngit status --short && git diff --stat\"}", 0, null)};
     details[0].command_display = @constCast(display);
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildWithShortCommands(alloc, &entries, &details, 120);
     defer projection.deinit(alloc);
     const row = projection.entry_actions.items[0].override.bytes;
     try std.testing.expect(std.mem.startsWith(u8, row, "● Ran \x1b[38;5;252mgit\x1b[39m status, \x1b[38;5;252mgit\x1b[39m diff ✓"));
@@ -7645,7 +7795,7 @@ test "a command row shows the short form and keeps its label" {
     };
     details[0].command_display = @constCast(command);
     details[0].command_action_label = @constCast("Ran");
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildWithShortCommands(alloc, &entries, &details, 120);
     defer projection.deinit(alloc);
     const bytes = projection.entry_actions.items[0].override.bytes;
     var lines = std.mem.splitScalar(u8, bytes, '\n');

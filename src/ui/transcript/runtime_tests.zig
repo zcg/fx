@@ -13393,6 +13393,32 @@ test "visual epoch puts the cleared conversation back when the clear is asked ag
     try std.testing.expect(!try runtime.restoreClearedDisplay(alloc));
 }
 
+test "visual epoch restores a cleared prompt and reply, not just its tool rows" {
+    const alloc = std.testing.allocator;
+    var runtime = lifecycleTestRuntime();
+    defer runtime.deinit(alloc);
+
+    // The conversation a user actually reads: their prompt, the reply, and a
+    // command row that ran between them.
+    _ = try runtime.appendRawTranscriptEntryClassified(alloc, "original welcome\n", .welcome);
+    _ = try runtime.appendUserTurnOwnedWithSkillTokens(alloc, .{ .text = try alloc.dupe(u8, "inspect the layout") }, &.{});
+    var metrics: Metrics = .{};
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "I will look at the transcript window first.");
+    _ = try runtime.appendRawTranscriptEntryClassified(alloc, "Ran cargo test\n", .tool_status);
+
+    try runtime.resetVisualEpoch(alloc, "welcome\n");
+    // The clear hides the prompt and the reply, so restoring them is what
+    // makes the conversation readable again. Restoring only raw rows left
+    // exactly the half-conversation this test pins: prompts and replies gone,
+    // the command line still there.
+    try std.testing.expect(try runtime.restoreClearedDisplay(alloc));
+
+    const items = runtime.notebook.transcript.items;
+    try std.testing.expect(std.mem.find(u8, items, "inspect the layout") != null);
+    try std.testing.expect(std.mem.find(u8, items, "I will look at the transcript window first.") != null);
+    try std.testing.expect(std.mem.find(u8, items, "Ran cargo test") != null);
+}
+
 test "visual epoch hide a live tool row when its turn finishes" {
     const alloc = std.testing.allocator;
     var runtime = lifecycleTestRuntime();
@@ -16552,6 +16578,9 @@ test "grouped completed command rows shell-highlight quoted strings over the row
     var runtime = TranscriptRuntime{
         .layout = transcriptTestLayout(100, 14, 10),
         .owned_top_row = 1,
+        // This pins the shell-highlighted short form, which "Show full
+        // commands" replaces with the command as it was written.
+        .show_full_commands = false,
     };
     defer runtime.deinit(alloc);
 
