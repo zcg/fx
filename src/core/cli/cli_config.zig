@@ -128,6 +128,7 @@ const Writable = enum {
     auto_upgrade,
     cache_warming,
     collapse_tool_calls,
+    show_full_commands,
     context,
     effort,
     fast_mode,
@@ -251,6 +252,7 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
         .auto_upgrade => patch.auto_upgrade = enabled,
         .cache_warming => patch.cache_warming = enabled,
         .collapse_tool_calls => patch.collapse_tool_calls = enabled,
+        .show_full_commands => patch.show_full_commands = enabled,
         .context => patch.context = enabled,
         .fast_mode => patch.fast_mode = enabled,
         .@"prompt_history.enabled" => patch.prompt_history_enabled = enabled,
@@ -471,17 +473,17 @@ pub const Effective = union(enum) {
 /// The keys `fx config` reads from the resolved state instead of the files.
 /// A test checks that each plain key is here or in `files_only_keys`.
 pub const resolved_keys = [_][]const u8{
-    "auto_compact_percent",  "auto_upgrade",             "cache_warming",
-    "collapse_tool_calls",   "context",                  "effort",
-    "fast_mode",             "first_call_tool_choice",   "max_agent_steps",
-    "max_tool_result_bytes", "permission_mode",          "prompt_history.enabled",
-    "provider",              "provider_order",           "provider_strict",
-    "review_effort",         "review_model",             "session_titles",
-    "slash_menu_categories", "sound.attention_required", "sound.max",
-    "sound.turn_end",        "startup_scrollback",       "status_line.context",
-    "status_line.session",   "status_line.workspace",    "subagent_max_children",
-    "subagent_max_depth",    "theme",                    "ultrafast_mode",
-    "update_channel",
+    "auto_compact_percent",   "auto_upgrade",          "cache_warming",
+    "collapse_tool_calls",    "context",               "effort",
+    "show_full_commands",     "fast_mode",             "first_call_tool_choice",
+    "max_agent_steps",        "max_tool_result_bytes", "permission_mode",
+    "prompt_history.enabled", "provider",              "provider_order",
+    "provider_strict",        "review_effort",         "review_model",
+    "session_titles",         "slash_menu_categories", "sound.attention_required",
+    "sound.max",              "sound.turn_end",        "startup_scrollback",
+    "status_line.context",    "status_line.session",   "status_line.workspace",
+    "subagent_max_children",  "subagent_max_depth",    "theme",
+    "ultrafast_mode",         "update_channel",
 };
 
 /// Keys `fx config` shows as the files set them: objects fx checks with its
@@ -508,6 +510,7 @@ pub fn effectiveValue(
     if (eql(u8, key, "auto_compact_percent")) return integer(arena, state.auto_compact_percent);
     if (eql(u8, key, "auto_upgrade")) return boolean(state.auto_upgrade);
     if (eql(u8, key, "collapse_tool_calls")) return boolean(state.collapse_tool_calls);
+    if (eql(u8, key, "show_full_commands")) return boolean(state.show_full_commands);
     if (eql(u8, key, "context")) return boolean(state.context_enabled);
     if (eql(u8, key, "effort")) return string(state.effort.label());
     if (eql(u8, key, "fast_mode")) return boolean(state.fast_mode);
