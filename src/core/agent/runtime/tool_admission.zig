@@ -165,6 +165,86 @@ const TerminalValidationDigestDecision = struct {
     repeated: bool,
 };
 
+/// Feeds `arguments_json` into `hasher` with object keys in a fixed order, so
+/// the same request written in another key order hashes the same. Values stay
+/// exactly as sent: two calls that differ in a command are two calls.
+///
+/// Unparsable arguments fall back to their own bytes, which is what the digest
+/// used before; a refusal for text that is not JSON is still the same refusal
+/// when it arrives twice unchanged.
+fn hashCanonicalArguments(
+    hasher: *std.crypto.hash.sha2.Sha256,
+    alloc: Allocator,
+    arguments_json: []const u8,
+) Allocator.Error!void {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            hasher.update(arguments_json);
+            return;
+        },
+    };
+    defer parsed.deinit();
+    try hashCanonicalValue(hasher, alloc, &parsed.value);
+}
+
+fn hashCanonicalValue(
+    hasher: *std.crypto.hash.sha2.Sha256,
+    alloc: Allocator,
+    value: *const std.json.Value,
+) Allocator.Error!void {
+    switch (value.*) {
+        .object => |object| {
+            hasher.update("{");
+            const keys = try alloc.alloc([]const u8, object.count());
+            defer alloc.free(keys);
+            var filled: usize = 0;
+            var iterator = object.iterator();
+            while (iterator.next()) |entry| {
+                keys[filled] = entry.key_ptr.*;
+                filled += 1;
+            }
+            std.mem.sort([]const u8, keys[0..filled], {}, struct {
+                fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                    return std.mem.lessThan(u8, a, b);
+                }
+            }.lessThan);
+            for (keys[0..filled]) |key| {
+                hasher.update(key);
+                hasher.update(":");
+                try hashCanonicalValue(hasher, alloc, object.getPtr(key).?);
+                hasher.update(",");
+            }
+            hasher.update("}");
+        },
+        .array => |array| {
+            hasher.update("[");
+            for (array.items) |*item| {
+                try hashCanonicalValue(hasher, alloc, item);
+                hasher.update(",");
+            }
+            hasher.update("]");
+        },
+        .string => |text| {
+            hasher.update("s:");
+            hasher.update(text);
+        },
+        .integer => |number| {
+            hasher.update("i:");
+            hasher.update(std.mem.asBytes(&number));
+        },
+        .float => |number| {
+            hasher.update("f:");
+            hasher.update(std.mem.asBytes(&number));
+        },
+        .bool => |flag| hasher.update(if (flag) "b:1" else "b:0"),
+        .null => hasher.update("n"),
+        .number_string => |text| {
+            hasher.update("r:");
+            hasher.update(text);
+        },
+    }
+}
 fn containsTerminalValidationDigest(
     digests: []const TerminalValidationDigest,
     wanted: TerminalValidationDigest,
@@ -220,8 +300,15 @@ pub const TerminalValidationRetryState = struct {
         // whole reply never repeated and the guard below never fired. The
         // call and the fields it named are the stable part
         // (docs/audit/2026-11-06-full-review.md section 7.5).
+        //
+        // "The call" is its meaning, not its byte order: a model that reorders
+        // the same keys has sent the same request, and two unrelated commands
+        // that happen to be refused for the same field are not a repeat. The
+        // arguments are therefore hashed with their object keys sorted, so the
+        // guard stops a model retrying one identical call instead of ending a
+        // turn that was making progress.
         var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-        hasher.update(call.arguments_json);
+        try hashCanonicalArguments(&hasher, alloc, call.arguments_json);
         for (correction.fields) |field| {
             hasher.update(&.{0});
             hasher.update(field);
@@ -550,6 +637,49 @@ test "shell request corrections stop after the complete repeated batch" {
         try state.observe(alloc, call, "ordinary successful neighboring result");
         try std.testing.expectEqual(index == 1, state.finishBatch());
     }
+}
+
+test "a refusal for a different call is progress, not a repeat" {
+    const alloc = std.testing.allocator;
+    const correction = "{\"error\":{\"code\":\"invalid_shell_request\",\"executed\":false,\"problems\":[\"action_2 is not accepted for run.\"]}}";
+    var state: TerminalValidationRetryState = .{};
+    defer state.deinit(alloc);
+
+    // A real turn sends many different commands that are all refused for one
+    // field. Each one is a new attempt; ending the turn on the second would
+    // stop a model that was still working, which is what a guard keyed on the
+    // refusal's wording did.
+    const first: ToolCall = .{ .id = "a", .name = "shell", .arguments_json = "{\"action\":\"run\",\"action_2\":\"x\",\"command\":\"sed -n 1,20p a.zig\"}" };
+    const second: ToolCall = .{ .id = "b", .name = "shell", .arguments_json = "{\"action\":\"run\",\"action_2\":\"x\",\"command\":\"sed -n 85,190p b.zig\"}" };
+
+    state.beginBatch();
+    try state.observe(alloc, first, correction);
+    try std.testing.expect(!state.finishBatch());
+
+    state.beginBatch();
+    try state.observe(alloc, second, correction);
+    try std.testing.expect(!state.finishBatch());
+}
+
+test "the same call in another key order is the same refusal" {
+    const alloc = std.testing.allocator;
+    const correction = "{\"error\":{\"code\":\"invalid_shell_request\",\"executed\":false,\"problems\":[\"action must be run, interact, or stop; put the shell command in command.\"]}}";
+    var state: TerminalValidationRetryState = .{};
+    defer state.deinit(alloc);
+
+    // The same request written in another key order is the same request: a
+    // model that only reorders its keys made no progress, so the guard stops
+    // it exactly as it stops a byte-identical retry.
+    const first: ToolCall = .{ .id = "a", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":1000}" };
+    const second: ToolCall = .{ .id = "b", .name = "shell", .arguments_json = "{\"yield_time_ms\":1000,\"command\":\"true\",\"action\":\"run\"}" };
+
+    state.beginBatch();
+    try state.observe(alloc, first, correction);
+    try std.testing.expect(!state.finishBatch());
+
+    state.beginBatch();
+    try state.observe(alloc, second, correction);
+    try std.testing.expect(state.finishBatch());
 }
 
 test "shell execution failures end the turn on the third unchanged step" {

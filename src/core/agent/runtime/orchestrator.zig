@@ -243,7 +243,8 @@ const repeated_terminal_validation_notice =
     "`invalid_shell_request` is the general refusal code, not a statement about the `shell` field: it covers a missing or unknown " ++
     "`action`, a `command` in the wrong field, and a field that belongs to a different action. " ++
     "`invalid_action_fields` means a named field belongs to another action and lists it in `invalid_fields`. " ++
-    "A `shell` object, when one is needed at all, has the shape {\"kind\":\"executable\",\"path\":\"bash\"} rather than a bare kind. " ++
+    "A `shell` object, when one is needed at all, has the shape {\"kind\":\"executable\",\"path\":\"bash\"} rather than a bare kind, " ++
+    "and omitting the `shell` field runs the default shell, which is usually what you want. " ++
     "Correct the named field, or send the call with only `action` and `command`, then continue with a follow-up prompt.";
 const repeated_shell_execution_failure_notice =
     "Repeated identical shell failures stopped the tool loop. The failed action was not retried again; inspect the environment or change the action before continuing.";

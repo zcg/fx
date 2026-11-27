@@ -496,8 +496,14 @@ fn request_correction(alloc: Allocator, args_json: []const u8, supports_tty: boo
             // the shape to send. `shell` is the one every model gets wrong: a
             // bare `"bash"` or a bare kind leaves it retrying the same mistake,
             // and only a literal example breaks that loop.
+            //
+            // The example names the shells by bare name rather than a fixed
+            // absolute path: `path` takes `bash` or `pwsh` and resolves them
+            // through detection, so an example holding `/bin/bash` sends a
+            // Windows model looking for a file that is not there, and the
+            // default shell needs no `shell` field at all.
             const repaired_shape: ?[]const u8 = comptime if (T == ShellInput)
-                "{\"kind\":\"executable\",\"path\":\"/bin/bash\"}"
+                "{\"kind\":\"executable\",\"path\":\"bash\"}"
             else
                 null;
             var type_reported = false;
@@ -543,7 +549,7 @@ fn request_correction(alloc: Allocator, args_json: []const u8, supports_tty: boo
                                 if (!right) try problems.append(arena, try arena.print("{s}.kind must be the string \"executable\"; the shell's own name belongs in {s}.path.", .{ field_name, field_name }));
                             }
                             if (value.object.get("path") == null) {
-                                try problems.append(arena, try arena.print("{s}.path is required: the shell's name, such as bash or pwsh, or its absolute path.", .{field_name}));
+                                try problems.append(arena, try arena.print("{s}.path is required here: the shell's name, such as bash or pwsh, or its absolute path. If the default shell is fine, omit the whole {s} field.", .{ field_name, field_name }));
                             }
                         }
                     } else {
