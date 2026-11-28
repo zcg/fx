@@ -103,6 +103,26 @@ pub fn actionFieldContract(action: Action) ActionFieldContract {
 /// before the call is stored or admitted, so permission admission and decode
 /// read the same arguments
 /// (`tests/tla/shell_command/ShellContract.tla` AdmissionConsistency).
+/// Whether text sent as `action` reads as a command rather than a mistyped
+/// action name. A command has whitespace or a path separator in it, while
+/// every action name is one word; a bare misspelling such as `runn` stays a
+/// refusal, because running it as a command would report "command not found"
+/// instead of naming the field that was wrong.
+fn looksLikeCommand(text: []const u8) bool {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len == 0) return false;
+    // Argument-delimiter leakage is its own refusal with its own repair; a
+    // value carrying those tokens is a mangled action name, not a command, and
+    // running it would report a shell error that hides the real problem.
+    if (std.mem.find(u8, trimmed, "<arg_key:") != null) return false;
+    if (std.mem.find(u8, trimmed, "<arg_value:") != null) return false;
+    for (trimmed) |byte| {
+        if (byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r') return true;
+        if (byte == '/' or byte == '\\') return true;
+    }
+    return false;
+}
+
 pub fn inferAction(object: std.json.ObjectMap) ?[]const u8 {
     if (object.get("action") != null) return null;
     return switch (fittingAction(object, .counted)) {
@@ -273,7 +293,43 @@ pub fn decode(
     args_json: []const u8,
 ) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
     if (try decode_input(ctx, args_json)) |input| return .{ .input = input };
+    // A command sent in `action` is a request the tool can run: the field only
+    // holds an action name, so text that reads as a command is that command in
+    // the wrong place. Repairing it here, before the refusal, is what keeps a
+    // model out of a refusal loop that ends the turn with nothing done.
+    if (try repairedCommandInAction(ctx.allocator, args_json)) |repaired| {
+        defer ctx.allocator.free(repaired);
+        if (try decode_input(ctx, repaired)) |input| return .{ .input = input };
+    }
     return .{ .failure = try request_correction(ctx.allocator, args_json, ctx.session_child_capability != null) };
+}
+
+/// The call rewritten so a command sent in `action` is in `command`, or null
+/// when the arguments need no such repair or cannot carry one.
+fn repairedCommandInAction(alloc: Allocator, args_json: []const u8) Allocator.Error!?[]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer mem_utils.deinit_arena(arena_state);
+    const arena = arena_state.allocator();
+    const raw = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    if (raw != .object) return null;
+    var object = raw.object;
+    const action = object.get("action") orelse return null;
+    if (action != .string or std.meta.stringToEnum(Action, action.string) != null) return null;
+    if (!looksLikeCommand(action.string)) return null;
+    // A call that also sent `command` is ambiguous about which text it meant;
+    // that one keeps the refusal so the model says what it wanted.
+    if (object.get("command") != null) return null;
+    try object.put(arena, "command", .{ .string = action.string });
+    try object.put(arena, "action", .{ .string = "run" });
+    // The rewritten call is built in the caller's allocator: it outlives this
+    // arena, and the caller frees it after the retry decode.
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    std.json.Stringify.value(std.json.Value{ .object = object }, .{}, &out.writer) catch return error.OutOfMemory;
+    return try out.toOwnedSlice();
 }
 
 fn decode_input(
@@ -442,17 +498,41 @@ fn request_correction(alloc: Allocator, args_json: []const u8, supports_tty: boo
                 try problems.append(arena, "Argument delimiter tokens leaked into action. Use separate JSON fields action and command from retry_with.");
                 break :blk .run;
             }
+            // A model that puts the whole command in `action` sends a request
+            // the tool refused on every step, so the turn ended with a
+            // validation notice instead of running anything. The field can
+            // only hold one of the action names, so a value that is not one of
+            // them and reads as a command is that command in the wrong field:
+            // move it where it belongs and run it.
+            if (looksLikeCommand(value.string)) {
+                if (object.get("command") == null) {
+                    try object.put(arena, "command", .{ .string = value.string });
+                    try object.put(arena, "action", .{ .string = "run" });
+                    try problems.append(arena, "Put the shell command in command, not in action; this call ran it as a run.");
+                    break :blk .run;
+                }
+                // Both fields hold text. The command field wins, because it is
+                // the one the action reads, and the stray action text is named.
+                try problems.append(arena, "action must be run, interact, or stop; its text was ignored because command was also sent.");
+                try object.put(arena, "action", .{ .string = "run" });
+                break :blk .run;
+            }
         }
         try problems.append(arena, "action must be run, interact, or stop; put the shell command in command.");
         return correction_json(alloc, problems.items, null);
     } else blk: {
-        try problems.append(arena, "action is required.");
-        const command = object.get("command") orelse return correction_json(alloc, problems.items, null);
-        if (command != .string or object.contains("session_id") or object.contains("chars") or object.contains("force")) {
-            return correction_json(alloc, problems.items, null);
+        // No action. A call that names one inferable action gets it; one that
+        // names nothing at all (an empty object, or fields that fit none) says
+        // so and states the two-field form to send, so a model that lost its
+        // arguments is told what to resend instead of repeating an empty call
+        // until the repeated-refusal guard ends the turn.
+        if (inferAction(object)) |inferred| {
+            try object.put(arena, "action", .{ .string = inferred });
+            try problems.append(arena, try arena.print("action is required; this call ran as {s}.", .{inferred}));
+            break :blk std.meta.stringToEnum(Action, inferred).?;
         }
-        try object.put(arena, "action", .{ .string = "run" });
-        break :blk .run;
+        try problems.append(arena, "action is required. Send {\"action\":\"run\",\"command\":\"<the command>\"}.");
+        return correction_json(alloc, problems.items, null);
     };
     elideEmptyFieldsOutsideAction(&object, action);
     var login_shell_buffer: [4096]u8 = undefined;
@@ -3011,11 +3091,55 @@ test "shell refusal names the shell field's own problem" {
     }
 }
 
+test "a command sent in action runs as a run instead of stopping the turn" {
+    const alloc = std.testing.allocator;
+    const ctx = tool_dispatch.DispatchContext{ .allocator = alloc };
+    // The shape that stopped real turns: the model puts the whole command in
+    // `action` and sends no `command`. Every step then hit the same refusal
+    // and the guard ended the turn having done nothing. The command belongs in
+    // `command`, so it is moved there and runs.
+    const decoded = try decode(ctx,
+        \\{"action": "gh api graphql -f query='query($owner:String!){repository(owner:$owner){name}}}'", "yield_time_ms": 10000}
+    );
+    switch (decoded) {
+        .input => |input| {
+            const value = input.as(OwnedInput).value;
+            try std.testing.expectEqual(Action.run, value.action);
+            try std.testing.expectEqualStrings(
+                "gh api graphql -f query='query($owner:String!){repository(owner:$owner){name}}}'",
+                value.command.?,
+            );
+            input.deinit(alloc);
+        },
+        .failure => |failure| {
+            defer alloc.free(failure);
+            std.debug.print("command in action refused: {s}\n", .{failure});
+            return error.TestUnexpectedResult;
+        },
+    }
+
+    // A misspelled action name is still a refusal: running `runn` as a command
+    // would answer "command not found" instead of naming the field that was
+    // wrong, and the model would keep guessing.
+    const mistyped = try decode(ctx,
+        \\{"action": "runn", "command": "true"}
+    );
+    switch (mistyped) {
+        .input => |input| {
+            input.deinit(alloc);
+            return error.TestUnexpectedResult;
+        },
+        .failure => |failure| {
+            defer alloc.free(failure);
+            try std.testing.expect(std.mem.find(u8, failure, "action must be run") != null);
+        },
+    }
+}
+
 test "shell request correction names the action field a real call got wrong" {
     const alloc = std.testing.allocator;
-    // The shape that stopped a real turn: the model put the command in
-    // `action` and sent no `command`, so the refusal must name `action` and
-    // say where the command belongs, rather than blaming a `shell` field.
+    // A command in `action` is repaired, not refused, and the repair says what
+    // it did so the trace explains why the call ran.
     const correction = try request_correction(alloc,
         \\{"action": "gh api graphql -f query='query($owner:String!){repository(owner:$owner){name}}}'", "yield_time_ms": 10000}
     , false);
