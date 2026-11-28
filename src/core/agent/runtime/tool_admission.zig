@@ -160,6 +160,25 @@ fn permissionActionId(call: ToolCall) PermissionActionId {
     return hash.finalResult();
 }
 
+/// Whether a refused shell call's arguments name nothing to do: an empty
+/// object, or one whose every value is null. A model that lost its arguments
+/// sends this, and the refusal already says what to send instead; treating it
+/// as a repeated retry would end a turn that was otherwise working.
+fn argumentsCarryNothing(alloc: Allocator, arguments_json: []const u8) bool {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch return false;
+    defer parsed.deinit();
+    const object = switch (parsed.value) {
+        .object => |value| value,
+        else => return false,
+    };
+    if (object.count() == 0) return true;
+    var iterator = object.iterator();
+    while (iterator.next()) |entry| {
+        if (entry.value_ptr.* != .null) return false;
+    }
+    return true;
+}
+
 const TerminalValidationDigestDecision = struct {
     append_current: bool,
     repeated: bool,
@@ -294,6 +313,12 @@ pub const TerminalValidationRetryState = struct {
             model_output,
         ) orelse return;
         defer if (correction.fields.len > 0) alloc.free(correction.fields);
+
+        // An empty call carries no request, so there is nothing for the guard
+        // to stop: it is not a retry of a command but a turn with no arguments
+        // at all, and ending the whole turn over it loses the work around it.
+        // The refusal tells the model what to send, and the turn continues.
+        if (argumentsCarryNothing(alloc, call.arguments_json)) return;
 
         // Hash what the refusal is about, not how it was worded. Each reply
         // carries a different explanation and byte count, so a digest of the
@@ -636,6 +661,25 @@ test "shell request corrections stop after the complete repeated batch" {
         }
         try state.observe(alloc, call, "ordinary successful neighboring result");
         try std.testing.expectEqual(index == 1, state.finishBatch());
+    }
+}
+
+test "an empty shell call does not end the turn" {
+    const alloc = std.testing.allocator;
+    const correction = "{\"error\":{\"code\":\"invalid_shell_request\",\"executed\":false,\"problems\":[\"action is required. Send {\\\"action\\\":\\\"run\\\",\\\"command\\\":\\\"<the command>\\\"}.\"]}}";
+    var state: TerminalValidationRetryState = .{};
+    defer state.deinit(alloc);
+
+    // A model that loses its arguments sends `{}`. That is not a retry of a
+    // command, and ending the turn over it throws away the work around it: the
+    // refusal already tells the model what to send, so the turn continues.
+    const empty: ToolCall = .{ .id = "empty", .name = "shell", .arguments_json = "{}" };
+    const also_empty: ToolCall = .{ .id = "nulls", .name = "shell", .arguments_json = "{\"action\":null,\"command\":null}" };
+    for (0..4) |_| {
+        state.beginBatch();
+        try state.observe(alloc, empty, correction);
+        try state.observe(alloc, also_empty, correction);
+        try std.testing.expect(!state.finishBatch());
     }
 }
 
