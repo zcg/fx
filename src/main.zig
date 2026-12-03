@@ -4186,8 +4186,17 @@ fn mainC(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) !v
             try writeStderrFast("fx: --help takes no further arguments\n");
             exitFast(2);
         }
-        try writeTopLevelHelpFast(raw_env);
-        exitFast(0);
+        // `fx help <command>` renders that command's spec, which the fast path
+        // does not carry, so it continues to the full launch. The bare help
+        // stays here: it is the cold-start benchmark.
+        if (!is_flag and cli_args.len == 1) {
+            try writeTopLevelHelpFast(raw_env);
+            exitFast(0);
+        }
+        if (is_flag) {
+            try writeTopLevelHelpFast(raw_env);
+            exitFast(0);
+        }
     }
     try runNonBenchmark(raw_args, raw_env, cli_args);
 }

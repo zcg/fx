@@ -1137,12 +1137,44 @@ fn runNoConfigIfRequestedWithDeps(
     command_catalog: CommandCatalog,
     deps: RunDeps,
 ) !bool {
-    if (args.len != 1 or !command_specs.matchesTopLevel(command_catalog, args[0], .help)) {
+    if (args.len == 0 or !command_specs.matchesTopLevel(command_catalog, args[0], .help)) {
         return false;
     }
     try writeTopLevelHelp(alloc, command_catalog, deps, version, .stdout);
     return true;
 }
+
+/// `fx help [command]`: the top-level help, or one command's help. A name that
+/// is not a command is a usage error, because `fx help sesions` printing the
+/// whole catalog hides the typo. `fx <command> --help` renders the same text
+/// from the same spec, so the two spellings cannot disagree.
+fn runHelpVerb(
+    alloc: Allocator,
+    cfg: Config,
+    deps: RunDeps,
+    args: []const [:0]const u8,
+) !RunResult {
+    if (args.len <= 1) {
+        try writeTopLevelHelp(alloc, cfg.command_catalog, deps, cfg.version, .stdout);
+        return .handled_success;
+    }
+    if (args.len > 2) {
+        try writeStderr(deps, help_usage);
+        return .{ .handled_exit = 2 };
+    }
+    const kind = command_specs.topLevelKindFromToken(cfg.command_catalog, args[1]) orelse {
+        const line = try alloc.print("fx: unknown command {s}; fx help lists them\n", .{args[1]});
+        defer alloc.free(line);
+        try writeStderr(deps, line);
+        return .{ .handled_exit = 2 };
+    };
+    const text = try command_specs.renderTopLevelCommandHelp(alloc, cfg.command_catalog, kind);
+    defer alloc.free(text);
+    try writeStdout(deps, text);
+    return .handled_success;
+}
+
+const help_usage = "usage: fx help [command]\n";
 
 const ProviderActivationCaller = enum {
     provider_command,
@@ -1665,8 +1697,7 @@ fn runNonInteractiveWithDeps(
     switch (parsed_command) {
         .interactive, .resume_session => unreachable,
         .help => {
-            try writeTopLevelHelp(alloc, cfg.command_catalog, deps, cfg.version, .stdout);
-            return .handled_success;
+            return runHelpVerb(alloc, cfg, deps, effective_args);
         },
         .ask => |rest| {
             try writeMcpProfileWarningIfPresent(alloc, cfg, deps);
