@@ -61,6 +61,9 @@ fn decodeFrameHeader(header: []const u8) !DecodedFrameHeader {
 const ReplayFile = union(enum) {
     saved: session_child_store.ManagedFile,
     ephemeral: std.Io.File,
+    /// A spool that could not be unlinked when it was opened (Windows), so it
+    /// is deleted when the handle closes instead.
+    spool: SpoolFile,
     /// A v2 session's kept replay: its blob's read-only file (D44, D49).
     blob: std.Io.File,
 
@@ -68,6 +71,7 @@ const ReplayFile = union(enum) {
         switch (self.*) {
             .saved => |*file| file.deinit(),
             .ephemeral, .blob => |file| file.close(io_mod.getIo()),
+            .spool => |*file| file.deinit(),
         }
         self.* = undefined;
     }
@@ -76,6 +80,7 @@ const ReplayFile = union(enum) {
         switch (self.*) {
             .saved => |*file| try file.writeAll(bytes),
             .ephemeral => |file| try file.writeStreamingAll(io_mod.getIo(), bytes),
+            .spool => |*file| try file.file.writeStreamingAll(io_mod.getIo(), bytes),
             .blob => return error.ReplayReadOnly,
         }
     }
@@ -84,16 +89,28 @@ const ReplayFile = union(enum) {
         switch (self.*) {
             .saved => |*file| try file.sync(),
             .ephemeral => |file| try file.sync(io_mod.getIo()),
+            .spool => |*file| try file.file.sync(io_mod.getIo()),
             .blob => return error.ReplayReadOnly,
         }
     }
 
     fn size(self: *ReplayFile) !usize {
-        const raw_size = switch (self.*) {
+        const raw_size: u64 = switch (self.*) {
             .saved => |*file| (try file.stat()).size,
             .ephemeral, .blob => |file| (try file.stat(io_mod.getIo())).size,
+            .spool => |*file| (try file.file.stat(io_mod.getIo())).size,
         };
         return std.math.cast(usize, raw_size) orelse error.ReplayTooLarge;
+    }
+
+    /// The open handle to stream into or copy from. `blob` is read-only and
+    /// never reaches this.
+    fn fileHandle(self: *ReplayFile) std.Io.File {
+        return switch (self.*) {
+            .ephemeral, .blob => |file| file,
+            .spool => |*file| file.file,
+            .saved => unreachable,
+        };
     }
 
     fn readRange(
@@ -105,6 +122,7 @@ const ReplayFile = union(enum) {
         return switch (self.*) {
             .saved => |*file| file.readRange(alloc, start, len),
             .ephemeral, .blob => |file| readFileRange(alloc, file, start, len),
+            .spool => |*file| readFileRange(alloc, file.file, start, len),
         };
     }
 
@@ -112,7 +130,25 @@ const ReplayFile = union(enum) {
         return switch (self.*) {
             .saved => |*file| file.readRangeInto(start, out),
             .ephemeral, .blob => |file| readFileRangeInto(file, start, out),
+            .spool => |*file| readFileRangeInto(file.file, start, out),
         };
+    }
+};
+
+/// A spool file that stays on disk under a name while it is open, because
+/// Windows refuses to delete a file another handle holds. It is deleted when
+/// the last handle closes, including a crash, because the name is known and an
+/// orphan sweep of the spool folder removes what a killed process left behind.
+const SpoolFile = struct {
+    file: std.Io.File,
+    path: []u8,
+    alloc: Allocator,
+
+    fn deinit(self: *SpoolFile) void {
+        self.file.close(io_mod.getIo());
+        std.Io.Dir.deleteFileAbsolute(io_mod.getIo(), self.path) catch {};
+        self.alloc.free(self.path);
+        self.* = undefined;
     }
 };
 
@@ -735,7 +771,7 @@ pub const Capture = struct {
         if (backing == .blobs) {
             // The spool's bytes become the blob, copied from the file; the
             // capture hashed the same bytes as it wrote them.
-            const hash = try backing.blobs.putBlobFile(spool.file.ephemeral, spool.framed_bytes);
+            const hash = try backing.blobs.putBlobFile(spool.file.fileHandle(), spool.framed_bytes);
             const expected = std.fmt.bytesToHex(digest, .lower);
             std.debug.assert(std.mem.eql(u8, &expected, &hash));
             const handle = try blobReplayHandle(alloc, hash);
@@ -899,7 +935,7 @@ fn createSpoolWithStem(
             const handle = try alloc.print("{s}.bin", .{stem});
             errdefer alloc.free(handle);
             break :blk .{
-                .file = .{ .ephemeral = try createUnlinkedFile(alloc, blob_spool_dir, stem) },
+                .file = try createBlobSpool(alloc, stem),
                 .handle = handle,
                 .framed_bytes = 0,
             };
@@ -922,6 +958,37 @@ fn createSpoolWithStem(
             };
         },
     };
+}
+
+/// The spool a v2 session's capture streams into before `putBlobFile` copies
+/// it out. POSIX unlinks the file as it opens it; Windows cannot delete a file
+/// another handle holds, so the spool gets a name in the system temporary
+/// folder and the handle deletes it when it closes.
+fn createBlobSpool(alloc: Allocator, stem: []const u8) !ReplayFile {
+    if (comptime builtin.target.os.tag == .windows) {
+        const temp_dir = io_mod.tempDir(alloc) catch return error.EphemeralReplayUnavailable;
+        defer alloc.free(temp_dir);
+        // `createSpoolWithStem` names the handle `{s}.bin` for this same stem.
+        var name_buffer: [64]u8 = undefined;
+        const name = std.mem.print(&name_buffer, "{s}.bin", .{stem}) catch
+            return error.ReplayNameCollision;
+        return .{ .spool = createNamedSpool(alloc, temp_dir, name) catch |err| switch (err) {
+            error.PathAlreadyExists => return error.ReplayNameCollision,
+            else => return err,
+        } };
+    }
+    return .{ .ephemeral = try createUnlinkedFile(alloc, blob_spool_dir, stem) };
+}
+
+/// Opens `name` in `dir` for the spool that a Windows capture streams into.
+fn createNamedSpool(alloc: Allocator, dir: []const u8, name: []const u8) !SpoolFile {
+    const full = try std.Io.Dir.path.join(alloc, &.{ dir, name });
+    errdefer alloc.free(full);
+    const file = try std.Io.Dir.createFileAbsolute(io_mod.getIo(), full, .{
+        .read = true,
+        .exclusive = true,
+    });
+    return .{ .file = file, .path = full, .alloc = alloc };
 }
 
 fn contentAddressedHandle(
