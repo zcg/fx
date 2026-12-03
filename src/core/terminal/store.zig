@@ -18,8 +18,16 @@ const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
+/// How much retained output one terminal session may keep on disk. Past this,
+/// its oldest checkpoint-covered journal segments are dropped.
 pub const per_session_payload_limit: u64 = 64 * 1024 * 1024;
-pub const profile_payload_limit: u64 = 512 * 1024 * 1024;
+
+/// How much retained terminal output the whole profile may keep. It must be
+/// large enough that several sessions at their own bounds do not starve each
+/// other: at the old 512 MiB, the ninth session at its 64 MiB bound would
+/// start evicting its neighbours' output to make room.
+pub const profile_payload_limit: u64 = 2 * 1024 * 1024 * 1024;
+
 const default_segment_bytes: u64 = 1024 * 1024;
 const max_record_bytes: usize = 1024 * 1024;
 const max_event_bytes: usize = 64 * 1024;
@@ -2849,7 +2857,12 @@ pub const DurableSession = struct {
             retained_after,
             @max(reserve, self.record.checkpoint_payload_bytes),
         ) catch return error.CapacityExceeded;
-        if (session_after > self.profile.options.per_session_limit) {
+        // A session's budget bounds what it keeps, not what it can run. When
+        // the new output would not fit, older journal segments already
+        // covered by the screen checkpoint are dropped until it does, so a
+        // long-running session keeps working while the disk stays bounded.
+        // Only a screen too large for the budget at all is refused.
+        while (session_after > self.profile.options.per_session_limit) {
             self.evict_live_covered_journals() catch
                 return error.CapacityExceeded;
             retained_after = std.math.add(
@@ -2862,25 +2875,31 @@ pub const DurableSession = struct {
                 retained_after,
                 @max(reserve, self.record.checkpoint_payload_bytes),
             ) catch return error.CapacityExceeded;
-            if (session_after > self.profile.options.per_session_limit) {
-                return error.CapacityExceeded;
-            }
         }
-        self.profile.ensure_profile_capacity(
-            appended_len,
-            self.record.session_id,
-        ) catch |err| switch (err) {
-            error.CapacityExceeded => {
-                self.evict_live_covered_journals() catch
-                    return error.CapacityExceeded;
-                try self.profile.ensure_profile_capacity(
-                    appended_len,
-                    self.record.session_id,
-                );
-            },
-            else => return err,
-        };
+        // The same rule across the whole profile: evict other sessions'
+        // completed output, and then this session's covered journals, until
+        // the append fits.
+        while (true) {
+            self.profile.ensure_profile_capacity(
+                appended_len,
+                self.record.session_id,
+            ) catch |err| switch (err) {
+                error.CapacityExceeded => {
+                    self.evict_live_covered_journals() catch {
+                        return error.CapacityExceeded;
+                    };
+                    continue;
+                },
+                else => return err,
+            };
+            break;
+        }
 
+        // Both eviction loops above can drop this session's covered journals,
+        // and the profile loop may run after `retained_after` was last derived.
+        // Take the baseline after them, so the check states what this append
+        // must add rather than a prediction an earlier loop invalidated.
+        const retained_before_write = self.record.journal_payload_bytes;
         var remaining = bytes;
         while (remaining.len != 0) {
             const current = self.record.journal_files[
@@ -2898,7 +2917,12 @@ pub const DurableSession = struct {
             try self.append_journal_chunk(remaining[0..write_len], now_ms);
             remaining = remaining[write_len..];
         }
-        std.debug.assert(self.record.journal_payload_bytes == retained_after);
+        const expected_retained = std.math.add(
+            u64,
+            retained_before_write,
+            appended_len,
+        ) catch return error.CapacityExceeded;
+        std.debug.assert(self.record.journal_payload_bytes == expected_retained);
     }
 
     pub fn begin_raw_gap(self: *DurableSession, now_ms: i64) !contracts.RawGap {
@@ -7731,6 +7755,39 @@ test "quota eviction selects oldest completed output before checkpoints and cove
     candidates[2].checkpoint_bytes = 0;
     selected = choose_eviction(&candidates, "active").?;
     try std.testing.expectEqual(EvictionClass.live_covered_journal, selected.class);
+}
+
+test "a session keeps appending after its payload budget is spent" {
+    const alloc = std.testing.allocator;
+    var options = test_options();
+    options.per_session_limit = 105 * 1024;
+    options.segment_bytes = 1024;
+    var fixture = try TestStoreFixture.init(alloc, options);
+    defer fixture.deinit();
+    var session = try fixture.create("terminal-append-past-budget");
+    defer session.deinit();
+    // Fill the budget with journal segments the screen checkpoint covers.
+    const block: [1000]u8 = @splat('x');
+    for (0..10) |index| try session.append(&block, @intCast(index + 2));
+    const payload = "checkpoint";
+    const envelope = contracts.CheckpointEnvelope{
+        .engine_schema_revision = 1,
+        .applied_cursor = session.record.output_cursor,
+        .payload_len = payload.len,
+        .checksum = contracts.checkpoint_checksum(payload),
+    };
+    try session.store_checkpoint(envelope, payload, 20);
+    // Output past the budget is kept by dropping older covered journals, not
+    // by refusing the write: a long-running session still runs.
+    const additional: [5000]u8 = @splat('y');
+    try session.append(&additional, 21);
+    try std.testing.expect(session.record.raw_gap != null);
+    try std.testing.expect(session.record.available_from.offset > 0);
+    try std.testing.expect(
+        session.record.journal_payload_bytes +
+            @max(session.record.checkpoint_payload_bytes, 0) <=
+            options.per_session_limit,
+    );
 }
 
 test "live quota evicts only journal segments covered by the pinned checkpoint" {
