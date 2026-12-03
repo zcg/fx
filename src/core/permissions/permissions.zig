@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const command_environment = @import("../execution/command_environment.zig");
@@ -1941,13 +1942,26 @@ fn hostFromAuthority(authority: []const u8) ?[]const u8 {
 fn displayPathTarget(alloc: std.mem.Allocator, workspace_root: []const u8, target_path: []const u8) ![]u8 {
     if (std.Io.Dir.path.isAbsolute(target_path) and pathing.pathInside(workspace_root, target_path)) {
         const relative = std.Io.Dir.path.relativeAlloc(alloc, "/", null, workspace_root, target_path) catch return alloc.dupe(u8, target_path);
-        if (relative.len == 0) {
-            alloc.free(relative);
-            return alloc.dupe(u8, ".");
-        }
-        return relative;
+        defer alloc.free(relative);
+        if (relative.len == 0) return alloc.dupe(u8, ".");
+        return ruleMatchPath(alloc, relative);
     }
     return alloc.dupe(u8, target_path);
+}
+
+/// The path a rule pattern is matched against, with `/` as its separator.
+/// Rule patterns are written with `/` (`src/**`), and Windows builds a relative
+/// path with `\\`, so a pattern would otherwise never match the file it names.
+/// A POSIX file name may contain a literal backslash, so the rewrite is Windows
+/// only. Memory belongs to `alloc`.
+pub fn ruleMatchPath(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    if (comptime builtin.target.os.tag != .windows) return alloc.dupe(u8, path);
+    if (std.mem.findScalar(u8, path, '\\') == null) return alloc.dupe(u8, path);
+    const owned = try alloc.dupe(u8, path);
+    for (owned) |*byte| {
+        if (byte.* == '\\') byte.* = '/';
+    }
+    return owned;
 }
 
 fn displayCommandTarget(alloc: std.mem.Allocator, workspace_root: []const u8, target_path: []const u8) ![]u8 {
@@ -3455,4 +3469,21 @@ test "a shell refresh resets remembered command grants only" {
     shell_snapshot.processOwner().recordShellGrant(command);
     try std.testing.expect(sessionGrantAllowed(&grants, "run_command", command));
     try std.testing.expectEqual(@as(usize, 2), liveSessionGrantCount(&grants));
+}
+
+test "a rule path uses / so a directory tree pattern matches on Windows" {
+    const alloc = std.testing.allocator;
+    // Windows builds a relative path with a backslash, while a rule names its
+    // directory with `/`. Without the rewrite, `src/**` never matched the file
+    // it names.
+    const windows_path = "src" ++ "\\" ++ "nested" ++ "\\" ++ "file.zig";
+    const rewritten = try ruleMatchPath(alloc, windows_path);
+    defer alloc.free(rewritten);
+    if (comptime builtin.target.os.tag == .windows) {
+        try std.testing.expectEqualStrings("src/nested/file.zig", rewritten);
+        try std.testing.expect(directoryTreePatternMatches("src/**", rewritten));
+    } else {
+        // A POSIX file name may contain a literal backslash, so it is left as is.
+        try std.testing.expectEqualStrings(windows_path, rewritten);
+    }
 }
