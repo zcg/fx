@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, HAS_API_KEY } from "../evals/eval-helpers";
+import { FX_BIN } from "../evals/eval-helpers";
 import { closeStatusPanel, lastTranscriptRow, panelSession, readPermissionsPanel, readStatusPanel, showsStatusPanel, waitForStatusPanel } from "./info-panel";
 import {
   FAKE_GATEWAY_MODEL,
@@ -24,7 +24,6 @@ import {
 } from "./tmux-helpers";
 
 const TMUX_SKIP = !tmuxAvailable();
-const SKIP = TMUX_SKIP || !HAS_API_KEY;
 const TIMEOUT = 30_000;
 
 let session: TmuxSession | null = null;
@@ -267,7 +266,7 @@ describe.skipIf(TMUX_SKIP)("tui: no-key slash commands", () => {
   );
 });
 
-describe.skipIf(SKIP)("tui: slash commands", () => {
+describe.skipIf(TMUX_SKIP)("tui: slash commands", () => {
   test(
     "/status shows the session, model, and permissions in a panel and Esc closes it",
     async () => {

@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, HAS_API_KEY } from "../evals/eval-helpers";
+import { FX_BIN } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -23,7 +23,6 @@ import {
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
 
-const SKIP = !tmuxAvailable() || !HAS_API_KEY;
 const SKIP_TMUX = !tmuxAvailable();
 const TIMEOUT = 30_000;
 
@@ -49,7 +48,7 @@ afterEach(async () => {
   if (session) { await session.kill(); session = null; }
 });
 
-describe.skipIf(SKIP)("tui: startup and exit", () => {
+describe.skipIf(SKIP_TMUX)("tui: startup and exit", () => {
   test(
     "fx launches and shows prompt",
     async () => {

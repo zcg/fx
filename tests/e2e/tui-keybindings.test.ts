@@ -1,11 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { HAS_API_KEY } from "../evals/eval-helpers";
 import {
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
 
-const LIVE_SKIP = !tmuxAvailable() || !HAS_API_KEY;
 const TIMEOUT = 30_000;
 
 let session: TmuxSession | null = null;
@@ -14,7 +12,7 @@ afterEach(async () => {
   if (session) { await session.kill(); session = null; }
 });
 
-describe.skipIf(LIVE_SKIP)("tui: key bindings", () => {
+describe.skipIf(!tmuxAvailable())("tui: key bindings", () => {
   test(
     "Ctrl+C twice exits the app",
     async () => {
