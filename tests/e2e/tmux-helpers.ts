@@ -1119,8 +1119,8 @@ export class TmuxSession {
         encoding: "utf-8",
         maxBuffer: TMUX_CAPTURE_MAX_BUFFER,
       });
-    } catch {
-      return "";
+    } catch (error) {
+      throw captureFailure("capture-pane", this.name, error);
     }
   }
 
@@ -1135,8 +1135,8 @@ export class TmuxSession {
           maxBuffer: TMUX_CAPTURE_MAX_BUFFER,
         },
       );
-    } catch {
-      return "";
+    } catch (error) {
+      throw captureFailure("capture-pane -S -", this.name, error);
     }
   }
 
@@ -1156,8 +1156,8 @@ export class TmuxSession {
           maxBuffer: TMUX_CAPTURE_MAX_BUFFER,
         },
       );
-    } catch {
-      return "";
+    } catch (error) {
+      throw captureFailure("capture-pane -e -S -", this.name, error);
     }
   }
 
@@ -1584,11 +1584,26 @@ function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+/**
+ * A capture that cannot read the pane is a failure, never an empty screen.
+ * Returning "" turned every `expect(pane).not.toContain(...)` into a test that
+ * passes when the session is gone, which is the one case worth reporting.
+ */
+export function captureFailure(what: string, session: string, error: unknown): Error {
+  const detail = error instanceof Error ? error.message : String(error);
+  return new Error(`tmux ${what} failed for session ${session}: ${detail}`);
+}
+
 export function tmuxAvailable(): boolean {
   try {
     execSync("tmux -V", { stdio: "pipe" });
     return true;
-  } catch {
+  } catch (error) {
+    // CI sets this so a missing tmux fails the run instead of skipping the
+    // whole TUI suite, which would report green without checking anything.
+    if (process.env.FX_REQUIRE_TMUX === "1") {
+      throw captureFailure("tmux -V (FX_REQUIRE_TMUX=1)", "-", error);
+    }
     return false;
   }
 }
