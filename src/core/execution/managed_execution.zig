@@ -1870,6 +1870,9 @@ fn testAuthority(input: StartCapturedInput) command_admission.CommandExecutionAu
 
 test "captured managed execution yields one handle and delivers ordered output once" {
     if (comptime builtin.target.os.tag == .wasi) return;
+    // It runs a POSIX shell command in /tmp, which this platform has no way to
+    // start or resolve.
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing_allocator.no_resize;
     var runtime = Runtime.init(alloc);
     defer runtime.deinit();
@@ -2225,6 +2228,9 @@ test "captured managed execution capacity rejects before spawn" {
 
 test "steering yield returns a captured command running and keeps it running" {
     if (comptime builtin.target.os.tag == .wasi) return;
+    // It runs a POSIX shell command in /tmp, which this platform has no way to
+    // start or resolve.
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var runtime = Runtime.init(alloc);
     defer runtime.deinit();
@@ -2384,6 +2390,9 @@ test "the steering grace falls back to the default for a bad test value" {
 
 test "captured managed execution exposes full output only by opaque replay handle" {
     if (comptime builtin.target.os.tag == .wasi) return;
+    // It runs a POSIX shell command in /tmp, which this platform has no way to
+    // start or resolve.
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var runtime = Runtime.init(alloc);
     defer runtime.deinit();
@@ -2534,6 +2543,9 @@ test "delivery reservation pins a tombstone across capacity eviction" {
 }
 
 test "terminal tombstone retains raw output behind an opaque replay handle" {
+    // It runs a POSIX shell command in /tmp, which this platform has no way to
+    // start or resolve.
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var runtime = Runtime.init(alloc);
     defer runtime.deinit();

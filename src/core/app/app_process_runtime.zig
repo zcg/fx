@@ -112,8 +112,8 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn formatToolExecutionError(alloc: std.mem.Allocator, tool_name: []const u8, err: anyerror) ![]u8 {
-            const error_detail = detailedErrorSummary(err);
-            const details: []const tool_result_errors.Detail = if (error_detail) |detail|
+            const detail_summary = detailedErrorSummary(err);
+            const details: []const tool_result_errors.Detail = if (detail_summary) |detail|
                 &[_]tool_result_errors.Detail{
                     .{ .name = "error", .value = .{ .string = @errorName(err) } },
                     .{ .name = "detail", .value = .{ .string = detail } },
@@ -125,7 +125,12 @@ pub fn Runtime(comptime App: type) type {
 
             return tool_result_errors.toolExecutionFailureJson(alloc, .{
                 .tool_name = tool_name,
-                .message = if (error_detail != null) "Tool execution failed while parsing or preparing data" else "Tool execution failed",
+                .message = if (err == error.MissingExecutionRuntime)
+                    "fx couldn't run this call because its execution runtime was missing"
+                else if (detail_summary != null)
+                    "Tool execution failed while parsing or preparing data"
+                else
+                    "Tool execution failed",
                 .details = details,
                 .suggestion = suggestionForError(err),
             });
@@ -133,6 +138,10 @@ pub fn Runtime(comptime App: type) type {
 
         fn detailedErrorSummary(err: anyerror) ?[]const u8 {
             return switch (err) {
+                // The tool never ran and no argument can change that. Saying so
+                // plainly stops the model from resending corrected arguments
+                // for a fault it cannot fix, and points a person at the cause.
+                error.MissingExecutionRuntime => "the tool's execution runtime was not available, so the call never ran",
                 error.StreamInterrupted => "provider response ended before completion",
                 error.UnexpectedEndOfInput => "incomplete JSON or internal response while parsing data",
                 error.SyntaxError => "invalid JSON syntax while parsing data",
@@ -152,6 +161,9 @@ pub fn Runtime(comptime App: type) type {
                 error.InvalidEnumTag, error.UnknownField => "Compare the input fields with the tool schema and retry with supported values.",
                 error.ImageTooLarge => "Use a smaller image or reduce the image before retrying.",
                 error.McpInputTimedOut => tool_result_errors.executionErrorSuggestion(err),
+                // Nothing about the arguments caused this, so there is nothing
+                // to correct; the same call succeeds once fx is wired again.
+                error.MissingExecutionRuntime => "This fault is in fx, not in the request. Retrying the same call later is safe.",
                 else => null,
             };
         }

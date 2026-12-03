@@ -40,8 +40,16 @@ pub const TerminalActionFieldCorrectionView = struct {
     /// The fields the refusal named, in the order it named them. Two refusals
     /// of the same call differ only in their wording, so the retry state hashes
     /// these instead of the whole reply (docs/audit/2026-11-06-full-review.md
-    /// section 7.5).
+    /// section 7.5). The slice is owned by the caller and released with
+    /// `deinitCorrectionView`; it is empty when nothing was named.
     fields: []const []const u8 = &.{},
+
+    /// Frees what reading the refusal allocated. A caller that parsed into an
+    /// arena can skip it, since the arena frees the slice with everything else.
+    pub fn deinit(self: TerminalActionFieldCorrectionView, alloc: Allocator) void {
+        for (self.fields) |field| alloc.free(field);
+        if (self.fields.len != 0) alloc.free(self.fields);
+    }
 };
 
 const terminal_action_field_error_code = "invalid_action_fields";
@@ -140,15 +148,17 @@ pub fn inspectTerminalActionFieldCorrection(
         if (executed != .bool or executed.bool) return null;
         const problems = error_value.get("problems") orelse return null;
         if (problems != .array or problems.array.items.len == 0) return null;
+        // The field text is copied out of `parsed`: that document is freed
+        // before this returns, so a slice pointing into it would dangle.
         var fields = try alloc.alloc([]const u8, problems.array.items.len);
-        errdefer alloc.free(fields);
         var filled: usize = 0;
+        errdefer {
+            for (fields[0..filled]) |field| alloc.free(field);
+            alloc.free(fields);
+        }
         for (problems.array.items) |problem| {
-            if (problem != .string) {
-                alloc.free(fields[0..filled]);
-                return null;
-            }
-            fields[filled] = problem.string;
+            if (problem != .string) return null;
+            fields[filled] = try alloc.dupe(u8, problem.string);
             filled += 1;
         }
         return .{ .invalid_field_count = problems.array.items.len, .fields = fields };
@@ -160,23 +170,19 @@ pub fn inspectTerminalActionFieldCorrection(
         .array => |value| value,
         else => return null,
     };
-    return .{
-        .invalid_field_count = invalid_fields.items.len,
-        .fields = blk: {
-            var fields = try alloc.alloc([]const u8, invalid_fields.items.len);
-            errdefer alloc.free(fields);
-            var filled: usize = 0;
-            for (invalid_fields.items) |field| {
-                if (field != .string) {
-                    alloc.free(fields[0..filled]);
-                    return null;
-                }
-                fields[filled] = field.string;
-                filled += 1;
-            }
-            break :blk fields;
-        },
-    };
+    // Copied for the same reason: `parsed` is freed before this returns.
+    var fields = try alloc.alloc([]const u8, invalid_fields.items.len);
+    var filled: usize = 0;
+    errdefer {
+        for (fields[0..filled]) |field| alloc.free(field);
+        alloc.free(fields);
+    }
+    for (invalid_fields.items) |field| {
+        if (field != .string) return null;
+        fields[filled] = try alloc.dupe(u8, field.string);
+        filled += 1;
+    }
+    return .{ .invalid_field_count = invalid_fields.items.len, .fields = fields };
 }
 
 pub const ToolOutputClassification = enum {

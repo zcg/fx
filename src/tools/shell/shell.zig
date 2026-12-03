@@ -135,6 +135,32 @@ pub fn inferAction(object: std.json.ObjectMap) ?[]const u8 {
     };
 }
 
+/// The action a call asks for, read the way `decode` reads its arguments:
+/// a command written into the action field names `run`, and a call that
+/// leaves the action out names the one action its fields fit. Admission
+/// uses this, so a call it approves as a command is exactly a call decode
+/// runs as one, and a call it approves as an ordinary terminal action is
+/// never one decode turns into a command.
+pub fn classifyAction(arena: Allocator, args_json: []const u8) ?[]const u8 {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch return null;
+    if (parsed != .object) return null;
+    var object = parsed.object;
+    const action_value = object.get("action") orelse return inferAction(object);
+    if (action_value != .string) return null;
+    if (std.meta.stringToEnum(Action, action_value.string)) |action| return @tagName(action);
+    // The decoder repairs these two shapes into a run: leaked argument
+    // delimiters, and a bare command in the action field. A value that is
+    // neither stays a refusal and must not be admitted as a command.
+    if (repairEncodedRunAction(arena, &object, action_value.string) catch false) return "run";
+    // A command in `action` is repaired only when the call sent no `command`:
+    // with both fields holding text the decoder refuses the call rather than
+    // guessing which one it meant, so admission must refuse it too. Reading it
+    // as a run here would let a call that never runs pass a command review.
+    if (object.get("command") != null) return null;
+    if (looksLikeCommand(action_value.string)) return "run";
+    return null;
+}
+
 const Fit = union(enum) { none, one: Action, several };
 
 /// Whether an empty field the action does not take stops the action from
@@ -2674,22 +2700,31 @@ fn runtimeFailure(
     err: anyerror,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    // A busy terminal client refuses a request without running it, so the
-    // same request can run again later.
-    const retryable = err == error.TerminalCapacityExceeded;
+    // The call may have changed state before it failed, so it is only
+    // retryable when fx refused it without running anything: a busy
+    // terminal client, or a capacity refusal that ran nothing.
+    const retryable = err == error.TerminalCapacityExceeded or
+        err == error.ExecutionCapacityExceeded;
+    if (retryable) {
+        return .{ .failure = try ctx.allocator.print(
+            "{{\"error\":{{\"tool\":\"shell\",\"code\":\"{s}\",\"retryable\":true,\"detail\":\"Only running commands hold the slots; fetching a finished result with action=interact, or action=stop, frees one.\"}}}}",
+            .{@errorName(err)},
+        ) };
+    }
     return .{ .failure = try ctx.allocator.print(
-        "{{\"error\":{{\"tool\":\"shell\",\"code\":\"{s}\",\"retryable\":{s}}}}}",
-        .{ @errorName(err), if (retryable) "true" else "false" },
+        "{{\"error\":{{\"tool\":\"shell\",\"code\":\"{s}\",\"retryable\":false}}}}",
+        .{@errorName(err)},
     ) };
 }
 
+/// A tool reached its executor without the runtime the call needs. That is a
+/// wiring fault in fx, not a request the model can correct, so it is raised
+/// to the runtime instead of answered with a refusal the model would retry.
 fn unavailable(
     ctx: tool_dispatch.DispatchContext,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
-    return .{ .failure = try ctx.allocator.dupe(
-        u8,
-        "{\"error\":{\"tool\":\"shell\",\"code\":\"unavailable\",\"retryable\":false}}",
-    ) };
+    _ = ctx;
+    return error.MissingExecutionRuntime;
 }
 
 fn resolveCwd(
@@ -2918,14 +2953,19 @@ test "shell request correction suggests only unambiguous repairs without executi
                 return error.TestUnexpectedResult;
             },
         };
-        defer alloc.free(failure);
-        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, failure, .{});
-        defer parsed.deinit();
+        // Freed per iteration: a `defer` here would run only when the whole
+        // test returns, leaking one copy per case.
+        var parsed = std.json.parseFromSlice(std.json.Value, alloc, failure, .{}) catch |err| {
+            alloc.free(failure);
+            return err;
+        };
         const detail = parsed.value.object.get("error").?.object;
         try std.testing.expectEqualStrings("invalid_shell_request", detail.get("code").?.string);
         try std.testing.expect(!detail.get("executed").?.bool);
         try std.testing.expect(detail.get("problems").?.array.items.len > 0);
-        try std.testing.expect((try tool_result_errors.inspectTerminalActionFieldCorrection(alloc, failure)) != null);
+        const correction_view = try tool_result_errors.inspectTerminalActionFieldCorrection(alloc, failure);
+        defer if (correction_view) |view| view.deinit(alloc);
+        try std.testing.expect(correction_view != null);
         if (case.retry) |expected| {
             const json = try std.json.Stringify.valueAlloc(alloc, detail.get("retry_with").?, .{});
             defer alloc.free(json);
@@ -2941,6 +2981,8 @@ test "shell request correction suggests only unambiguous repairs without executi
         } else {
             try std.testing.expect(detail.get("retry_with") == null);
         }
+        parsed.deinit();
+        alloc.free(failure);
     }
 }
 
@@ -3036,6 +3078,90 @@ test "shell request correction bounds feedback and preserves input bytes" {
     const tty = try request_correction(alloc, "{\"command\":\"true\",\"tty\":true}", true);
     defer alloc.free(tty);
     try std.testing.expect(std.mem.find(u8, tty, "retry_with") != null);
+}
+
+test "a command written into the action field is classified as a run" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The shape that broke a real session: the model put the whole command in
+    // `action`. Decode repairs it into a run, so admission must read it as a
+    // run too; otherwise the call is approved as an ordinary terminal action
+    // and the command executor refuses it as a wiring fault.
+    try std.testing.expectEqualStrings(
+        "run",
+        classifyAction(arena, "{\"action\":\"ls -la /tmp\"}").?,
+    );
+    try std.testing.expectEqualStrings(
+        "run",
+        classifyAction(arena, "{\"action\":\"git status\"}").?,
+    );
+    // A call that already names an action is left as it is.
+    try std.testing.expectEqualStrings("run", classifyAction(arena, "{\"action\":\"run\",\"command\":\"ls\"}").?);
+    try std.testing.expectEqualStrings("interact", classifyAction(arena, "{\"action\":\"interact\",\"session_id\":\"shell-1\"}").?);
+    try std.testing.expectEqualStrings("stop", classifyAction(arena, "{\"action\":\"stop\",\"session_id\":\"shell-1\"}").?);
+    // A call with no action names the one its fields fit.
+    try std.testing.expectEqualStrings("run", classifyAction(arena, "{\"command\":\"ls\"}").?);
+    // A bare misspelling stays a refusal, and so does a call with no action.
+    try std.testing.expect(classifyAction(arena, "{\"action\":\"runn\"}") == null);
+    try std.testing.expect(classifyAction(arena, "{}") == null);
+    // Two fields hold text: decode refuses rather than guessing which command
+    // was meant, so admission reads no action and the call is never approved
+    // as a command it would not run.
+    try std.testing.expect(classifyAction(arena, "{\"action\":\"ls -la\",\"command\":\"pwd\"}") == null);
+    // Leaked delimiters with a command beside them stay a refusal: the decoder
+    // will not repair a call whose command field is already set, so neither
+    // does admission.
+    try std.testing.expect(classifyAction(arena, "{\"action\":\"run<arg_key:aa>command</arg_key:aa><arg_value:aa>ls</arg_value:aa>\",\"command\":\"pwd\"}") == null);
+}
+
+test "admission and decode name the same action for every shape" {
+    const alloc = std.testing.allocator;
+    const ctx = tool_dispatch.DispatchContext{ .allocator = alloc };
+    // The invariant this guards: admission classifies a call with the tool's
+    // own decoder, so a call it approves as a command is exactly a call decode
+    // runs as one, and a call it reads as another action is exactly one decode
+    // will not run as a command.
+    const cases = [_]struct { args: []const u8, action: ?[]const u8 }{
+        .{ .args = "{\"action\":\"run\",\"command\":\"ls\"}", .action = "run" },
+        .{ .args = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}", .action = "interact" },
+        .{ .args = "{\"action\":\"stop\",\"session_id\":\"shell-1\"}", .action = "stop" },
+        // A command in the action field: decode repairs it, so classification
+        // must read a run rather than a refusal or another action.
+        .{ .args = "{\"action\":\"ls -la\"}", .action = "run" },
+        .{ .args = "{\"action\":\"git status\"}", .action = "run" },
+        // Both fields hold text: decode refuses rather than guessing which
+        // command was meant, so classification must read no action.
+        .{ .args = "{\"action\":\"ls -la\",\"command\":\"pwd\"}", .action = null },
+        // A bare misspelling is refused by both.
+        .{ .args = "{\"action\":\"runn\"}", .action = null },
+        .{ .args = "{}", .action = null },
+        // Argument-delimiter leakage decodes as a run.
+        .{ .args = "{\"action\":\"run<arg_key:aa>command</arg_key:aa><arg_value:aa>ls</arg_value:aa>\"}", .action = "run" },
+    };
+    for (cases) |case| {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        const named = classifyAction(arena_state.allocator(), case.args);
+        // Free the classification arena before decode allocates, so a leak in
+        // either one is attributable to the case that caused it.
+        arena_state.deinit();
+        switch (try decode(ctx, case.args)) {
+            .failure => |failure| {
+                defer alloc.free(failure);
+                if (named) |n| std.debug.print("DIVERGE args={s} named={s} refused={s}\\n", .{ case.args, n, failure[0..@min(failure.len, 120)] });
+                try std.testing.expectEqual(@as(?[]const u8, null), named);
+            },
+            .input => |input| {
+                defer input.deinit(alloc);
+                const action = input.as(OwnedInput).value.action;
+                // Decode either runs the call or refuses it; where it runs,
+                // classification must name the same action it runs.
+                try std.testing.expectEqualStrings(@tagName(action), named orelse case.args);
+                try std.testing.expectEqualStrings(@tagName(action), case.action.?);
+            },
+        }
+    }
 }
 
 test "shell refusal names the shell field's own problem" {
@@ -3386,7 +3512,14 @@ test "shell decoder runs a call that names the login shell" {
     var login_shell_buffer: [4096]u8 = undefined;
     const login = shell_resolver.configuredLoginShellInto(&login_shell_buffer) orelse return error.SkipZigTest;
     const ctx = tool_dispatch.DispatchContext{ .allocator = alloc };
-    const args = try std.mem.concat(alloc, u8, &.{ "{\"action\":\"run\",\"command\":\"true\",\"profile\":\"clean\",\"shell\":{\"kind\":\"executable\",\"path\":\"", login, "\"},\"tty\":false}" });
+    // The path is written with JSON escaping: a Windows login shell is a
+    // backslash path, and pasting it raw makes the arguments unreadable.
+    const escaped_login = try std.json.Stringify.valueAlloc(alloc, login, .{});
+    defer alloc.free(escaped_login);
+    const args = try alloc.print(
+        "{{\"action\":\"run\",\"command\":\"true\",\"profile\":\"clean\",\"shell\":{{\"kind\":\"executable\",\"path\":{s}}},\"tty\":false}}",
+        .{escaped_login},
+    );
     defer alloc.free(args);
     const input = try decodeOrFail(ctx, args);
     defer input.deinit(alloc);
@@ -4106,6 +4239,9 @@ test "running shell snapshot leaves continuation intent to the caller" {
 
 test "registered shell empty observation waits through one managed execution" {
     if (comptime @import("builtin").target.os.tag == .wasi) return;
+    // It runs `sleep` through a POSIX shell in /tmp: there is no such
+    // path or program on Windows.
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var runtime = managed_execution.Runtime.init(alloc);
     defer runtime.deinit();
