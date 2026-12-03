@@ -2831,7 +2831,7 @@ test "tools and calls go through the owner thread, from several threads at once"
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.command, .args = f.args }};
     var r: Runtime = undefined;
     try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
     defer r.deinit();
@@ -2865,7 +2865,7 @@ test "a cancelled call ends, and stopping ends a call that never answers" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.command, .args = f.args }};
     var r: Runtime = undefined;
     try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
     var stopped = false;
@@ -2909,8 +2909,8 @@ test "while a retired host's servers stop, nothing starts a server, and a cancel
     try f.init();
     defer f.deinit();
     const configs = [_]mcp_contract.McpServerConfig{
-        .{ .name = "fake", .command = f.server },
-        .{ .name = "late", .command = f.server },
+        .{ .name = "fake", .command = f.command, .args = f.args },
+        .{ .name = "late", .command = f.command, .args = f.args },
     };
     var r: Runtime = undefined;
     try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
@@ -2967,7 +2967,7 @@ test "a call held while a retired host's servers stop ends when cancelled, and i
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.command, .args = f.args }};
     var r: Runtime = undefined;
     try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
     defer r.deinit();
@@ -3015,7 +3015,7 @@ test "a replaced runtime still in use serves its calls, and holds the others unt
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.command, .args = f.args }};
     var old: Runtime = undefined;
     try old.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
     var old_up = true;
@@ -3052,6 +3052,20 @@ test "a replaced runtime still in use serves its calls, and holds the others unt
 }
 
 /// Server `name`'s process id, as the fake server says it.
+/// The same server with one argument changed, so a reload restarts it. On
+/// Windows the command is the shell and the script must stay its first
+/// argument, so the change is an argument after it; the storage lives for
+/// the call that builds the config.
+var changed_args_buf: [2][]const u8 = undefined;
+fn changedArgs(f: *const Fixture) []const []const u8 {
+    if (comptime @import("builtin").target.os.tag == .windows) {
+        changed_args_buf = .{ f.args[0], "--new" };
+        return &changed_args_buf;
+    }
+    changed_args_buf = .{ "--new", "" };
+    return changed_args_buf[0..1];
+}
+
 fn pidOf(r: *Runtime, a: Allocator, name: []const u8) ![]const u8 {
     const result = try r.call(a, name, "echo", "{\"text\":\"pid\"}", null, null);
     if (result != .result) return error.TestUnexpectedResult;
@@ -3067,10 +3081,10 @@ test "a reload keeps a server whose config is the same on its process, and resta
     var one = [_]mcp_contract.McpEnvVar{.{ .key = @constCast("MODE"), .value = @constCast("one") }};
     var two = [_]mcp_contract.McpEnvVar{.{ .key = @constCast("MODE"), .value = @constCast("two") }};
     const before = [_]mcp_contract.McpServerConfig{
-        .{ .name = "same", .command = f.server, .env = &one },
-        .{ .name = "args", .command = f.server },
-        .{ .name = "env", .command = f.server, .env = &one },
-        .{ .name = "gone", .command = f.server },
+        .{ .name = "same", .command = f.command, .args = f.args, .env = &one },
+        .{ .name = "args", .command = f.command, .args = f.args },
+        .{ .name = "env", .command = f.command, .args = f.args, .env = &one },
+        .{ .name = "gone", .command = f.command, .args = f.args },
     };
     var r: Runtime = undefined;
     try r.start(testing.allocator, testing.io, &before, &f.inherited, f.options());
@@ -3087,10 +3101,10 @@ test "a reload keeps a server whose config is the same on its process, and resta
     // The config is read afresh, so each environment is a new map; the same
     // variables still count as the same server.
     const after = [_]mcp_contract.McpServerConfig{
-        .{ .name = "added", .command = f.server },
-        .{ .name = "same", .command = f.server, .env = &one },
-        .{ .name = "args", .command = f.server, .args = &.{"--new"} },
-        .{ .name = "env", .command = f.server, .env = &two },
+        .{ .name = "added", .command = f.command, .args = f.args },
+        .{ .name = "same", .command = f.command, .args = f.args, .env = &one },
+        .{ .name = "args", .command = f.command, .args = changedArgs(&f) },
+        .{ .name = "env", .command = f.command, .args = f.args, .env = &two },
     };
     const done = try r.reload(&after, &f.inherited);
     try testing.expectEqualSlices(bool, &.{ false, true, false, false }, done.kept);
@@ -3111,7 +3125,7 @@ test "a reload keeps a server whose config is the same on its process, and resta
     // Taking only an added server drops nothing.
     var more: [5]mcp_contract.McpServerConfig = undefined;
     @memcpy(more[0..4], &after);
-    more[4] = .{ .name = "late", .command = f.server };
+    more[4] = .{ .name = "late", .command = f.command, .args = f.args };
     try testing.expect(!(try r.reload(&more, &f.inherited)).dropped);
     try testing.expectEqualStrings(same, try pidOf(&r, a, "same"));
 }
@@ -3121,8 +3135,8 @@ test "a reload ends a call on a server it drops, and a call on a server it keeps
     try f.init();
     defer f.deinit();
     const before = [_]mcp_contract.McpServerConfig{
-        .{ .name = "kept", .command = f.server },
-        .{ .name = "gone", .command = f.server },
+        .{ .name = "kept", .command = f.command, .args = f.args },
+        .{ .name = "gone", .command = f.command, .args = f.args },
     };
     var r: Runtime = undefined;
     try r.start(testing.allocator, testing.io, &before, &f.inherited, f.options());
@@ -3160,7 +3174,7 @@ test "a reload ends a call on a server it drops, and a call on a server it keeps
     const gone_thread = try std.Thread.spawn(.{}, Caller.run, .{ &gone, &r });
     std.Io.sleep(testing.io, .fromMilliseconds(300), .awake) catch {};
 
-    const after = [_]mcp_contract.McpServerConfig{.{ .name = "kept", .command = f.server }};
+    const after = [_]mcp_contract.McpServerConfig{.{ .name = "kept", .command = f.command, .args = f.args }};
     _ = try r.reload(&after, &f.inherited);
     gone_thread.join();
     try testing.expectEqual(engine.Outcome.cancelled, gone.ended.?.outcome);
@@ -3181,7 +3195,7 @@ test "a changed server's new process starts only once the old one is gone" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-    const before = [_]mcp_contract.McpServerConfig{.{ .name = "slow-exit", .command = f.server, .args = &.{"linger"} }};
+    const before = [_]mcp_contract.McpServerConfig{.{ .name = "slow-exit", .command = f.command, .args = &.{"linger"} }};
     var r: Runtime = undefined;
     try r.start(testing.allocator, testing.io, &before, &f.inherited, f.options());
     defer r.deinit();
@@ -3190,7 +3204,7 @@ test "a changed server's new process starts only once the old one is gone" {
     const a = arena.allocator();
     const old = try std.fmt.parseInt(std.posix.pid_t, try pidOf(&r, a, "slow-exit"), 10);
 
-    const after = [_]mcp_contract.McpServerConfig{.{ .name = "slow-exit", .command = f.server, .args = &.{ "linger", "again" } }};
+    const after = [_]mcp_contract.McpServerConfig{.{ .name = "slow-exit", .command = f.command, .args = &.{ "linger", "again" } }};
     const reloaded_ms = std.Io.Clock.awake.now(testing.io).toMilliseconds();
     _ = try r.reload(&after, &f.inherited);
     const new = try std.fmt.parseInt(std.posix.pid_t, try pidOf(&r, a, "slow-exit"), 10);
@@ -3204,7 +3218,7 @@ test "an answer to a withdrawn 2025 question reaches no one, and the next questi
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.command, .args = f.args }};
     var options = f.options();
     options.questions = .{ .form = true };
     var r: Runtime = undefined;
@@ -3246,7 +3260,7 @@ test "a question no call can show is answered cancel, and the server goes on" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.command, .args = f.args }};
     var options = f.options();
     options.questions = .{ .form = true };
     var r: Runtime = undefined;
@@ -3275,7 +3289,7 @@ test "saved credentials load on the owner thread, and statuses wait for them" {
         // A credential saved for another URL is not this server's.
         .{ .name = "moved", .transport = .http, .url = "https://new.example.invalid/mcp" },
         .{ .name = "none", .transport = .http, .url = "https://none.example.invalid/mcp" },
-        .{ .name = "fake", .command = f.server },
+        .{ .name = "fake", .command = f.command, .args = f.args },
         .{ .name = "team", .transport = .http, .url = "https://team.example.invalid/mcp", .source = .workspace, .scope = .workspace, .workspace_admission = .approved },
         .{ .name = "repo", .transport = .http, .url = "https://repo.example.invalid/mcp", .source = .workspace, .scope = .workspace, .workspace_admission = .approved },
     };
@@ -3302,9 +3316,9 @@ test "held servers say why, and unknown names and stdio logins are refused" {
     try f.init();
     defer f.deinit();
     const configs = [_]mcp_contract.McpServerConfig{
-        .{ .name = "fake", .command = f.server },
-        .{ .name = "off", .command = f.server, .enabled = false },
-        .{ .name = "pending", .command = f.server, .source = .workspace, .workspace_admission = .pending },
+        .{ .name = "fake", .command = f.command, .args = f.args },
+        .{ .name = "off", .command = f.command, .args = f.args, .enabled = false },
+        .{ .name = "pending", .command = f.command, .args = f.args, .source = .workspace, .workspace_admission = .pending },
     };
     var r: Runtime = undefined;
     try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());

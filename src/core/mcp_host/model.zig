@@ -979,8 +979,8 @@ test "a subagent made before its parent's server starts may use the server's too
     try f.init();
     defer f.deinit();
     const configs = [_]mcp_contract.McpServerConfig{
-        .{ .name = "fake", .command = f.server },
-        .{ .name = "off", .command = f.server, .enabled = false },
+        .{ .name = "fake", .command = f.command, .args = f.args },
+        .{ .name = "off", .command = f.command, .args = f.args, .enabled = false },
     };
     var r: Runtime = undefined;
     try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
@@ -1017,7 +1017,7 @@ test "an instance's server filter allows the tools of its servers and refuses th
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.command, .args = f.args }};
     var r: Runtime = undefined;
     try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
     defer r.deinit();
@@ -1054,7 +1054,7 @@ test "an MCP server's tools reach the model under fx's names" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.command, .args = f.args }};
     var r: Runtime = undefined;
     try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
     defer r.deinit();
@@ -1121,9 +1121,9 @@ test "a reload keeps a kept server's list and the bindings made from it, until a
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-    const fake: mcp_contract.McpServerConfig = .{ .name = "fake", .command = f.server };
-    const gone: mcp_contract.McpServerConfig = .{ .name = "gone", .command = f.server };
-    const late: mcp_contract.McpServerConfig = .{ .name = "late", .command = f.server };
+    const fake: mcp_contract.McpServerConfig = .{ .name = "fake", .command = f.command, .args = f.args };
+    const gone: mcp_contract.McpServerConfig = .{ .name = "gone", .command = f.command, .args = f.args };
+    const late: mcp_contract.McpServerConfig = .{ .name = "late", .command = f.command, .args = f.args };
     var r: Runtime = undefined;
     try r.start(testing.allocator, testing.io, &.{ fake, gone }, &f.inherited, f.options());
     defer r.deinit();

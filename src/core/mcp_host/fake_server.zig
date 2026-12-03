@@ -51,6 +51,12 @@ pub const Fixture = struct {
     tmp: testing.TmpDir,
     home: []u8,
     server: []u8,
+    /// The program to spawn: the script itself where it can be executed,
+    /// and the shell that reads it where it cannot.
+    command: []u8,
+    /// Arguments after `command`: the script, when a shell runs it.
+    args: []const []const u8,
+    server_arg: [1][]const u8,
     inherited: std.process.Environ.Map,
 
     pub fn init(f: *Fixture) !void {
@@ -60,11 +66,22 @@ pub const Fixture = struct {
         f.home = try io_mod.dirRealpathAlloc(testing.allocator, f.tmp.dir, ".");
         errdefer testing.allocator.free(f.home);
         f.server = try std.Io.Dir.path.join(testing.allocator, &.{ f.home, "server" });
+        // Windows starts a program through its extension, and this fixture has
+        // none: it is a shell script. There the shell runs it explicitly.
+        if (comptime @import("builtin").target.os.tag == .windows) {
+            f.command = try testing.allocator.dupe(u8, "sh");
+            f.server_arg = .{f.server};
+            f.args = &f.server_arg;
+        } else {
+            f.command = try testing.allocator.dupe(u8, f.server);
+            f.args = &.{};
+        }
         f.inherited = .init(testing.allocator);
     }
 
     pub fn deinit(f: *Fixture) void {
         f.inherited.deinit();
+        testing.allocator.free(f.command);
         testing.allocator.free(f.server);
         testing.allocator.free(f.home);
         f.tmp.cleanup();

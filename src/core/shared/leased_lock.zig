@@ -66,11 +66,14 @@ pub fn writeStamp(file: std.Io.File, now_ms: i64, scope: []const u8) void {
 /// The stamp the holder of lock file `name` wrote, or null when there is none to read.
 pub fn readStamp(dir: *io_mod.VerifiedDir, name: []const u8) ?i64 {
     const io = io_mod.getIo();
+    // `resolve_beneath` is refused on Windows, so it is asked for only where
+    // the platform enforces it; the file is still opened without following a
+    // link and without allowing a directory under it.
     var file = dir.dir.openFile(io, name, .{
         .mode = .read_only,
         .allow_directory = false,
         .follow_symlinks = false,
-        .resolve_beneath = true,
+        .resolve_beneath = @import("builtin").target.os.tag != .windows,
     }) catch return null;
     defer file.close(io);
     var bytes: [8]u8 = undefined;
