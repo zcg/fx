@@ -260,12 +260,25 @@ fn earlierFrom(arena: Allocator, store: ?Store, earlier: ?[]const u8) !?summariz
 /// count as user messages.
 fn turnsFrom(arena: Allocator, history: []const types.HistoryTurn, append_messages: AppendMessages) ![]const summarize.Turn {
     var turns: std.ArrayList(summarize.Turn) = .empty;
-    var messages: std.ArrayList(types.ChatMessage) = .empty;
-    for (history, 0..) |turn, index| {
-        if (turn == .compacted_summary) continue;
-        messages.clearRetainingCapacity();
-        try append_messages(arena, &messages, history[index .. index + 1]);
-        var projected = messages.items;
+    var history_index: usize = 0;
+    while (history_index < history.len) {
+        if (history[history_index] == .compacted_summary) {
+            history_index += 1;
+            continue;
+        }
+        // Project as far as this turn and no further. The projection reads the
+        // turns around a resume to decide which resumes a later one replaced
+        // and which interruption a resume continued, so the whole prefix is
+        // its input; the previous turn's messages are subtracted, because the
+        // projection can skip a turn it replaced.
+        var messages: std.ArrayList(types.ChatMessage) = .empty;
+        try append_messages(arena, &messages, history[0 .. history_index + 1]);
+        var previous: std.ArrayList(types.ChatMessage) = .empty;
+        if (history_index > 0) {
+            try append_messages(arena, &previous, history[0..history_index]);
+        }
+        const this_turn: []const types.ChatMessage = messages.items[previous.items.len..];
+        var projected: []const types.ChatMessage = this_turn;
         var user: []const u8 = "";
         if (projected.len > 0 and projected[0].role == .user and projected[0].context_origin == .user_turn and !projected[0].restored_steering) {
             user = try userTurnText(arena, projected[0]);
@@ -274,6 +287,7 @@ fn turnsFrom(arena: Allocator, history: []const types.HistoryTurn, append_messag
         var items: std.ArrayList(summarize.Item) = .empty;
         for (projected) |message| try appendItems(arena, &items, message);
         try turns.append(arena, .{ .user = user, .items = items.items });
+        history_index += 1;
     }
     return turns.items;
 }
