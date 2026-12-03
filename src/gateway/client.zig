@@ -697,6 +697,10 @@ fn fetchGatewayJsonAtUrlCore(
 /// About fifty times today's model catalog. A larger response fails rather
 /// than growing memory without bound.
 const max_gateway_json_bytes: usize = 16 * 1024 * 1024;
+/// A non-success response body is a diagnostic, so it is read with a cap: a
+/// provider that streams an error page must not grow this process without
+/// bound.
+const max_error_body_bytes: usize = 64 * 1024;
 
 /// Returns the caller-owned body, or `error.GatewayJsonResponseTooLarge` when
 /// it exceeds `max_bytes`.
@@ -2269,11 +2273,22 @@ fn streamGatewayCompletionCoreWithOptions(
             else
                 null;
             debug_trace.logf("stream", "http status={d} attempt={d}", .{ @backingInt(status), attempt + 1 });
+            // A failure body is a diagnostic, so it is bounded: a body past
+            // the cap is cut and marked, not accumulated until the process
+            // runs out of memory.
             var err_out: std.Io.Writer.Allocating = .init(alloc);
             defer err_out.deinit();
             var err_buf: [4096]u8 = undefined;
             const err_reader = response.reader(&err_buf);
-            _ = err_reader.streamRemaining(&err_out.writer) catch {};
+            const err_body = err_reader.allocRemaining(alloc, .limited(max_error_body_bytes)) catch |err| switch (err) {
+                error.StreamTooLong => null,
+                else => null,
+            };
+            if (err_body) |body| {
+                defer alloc.free(body);
+                try err_out.writer.writeAll(body);
+                if (body.len == max_error_body_bytes) try err_out.writer.writeAll(" [... truncated]");
+            }
             if (cancel_flag.load(.seq_cst)) return error.Cancelled;
             if (retry_delay_ns) |delay_ns| {
                 debug_trace.eventf("gateway", "http_status_retry", trace_ctx, "attempt={d} status={d} delay_ms={d}", .{
