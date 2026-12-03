@@ -703,6 +703,17 @@ fn sensitiveAutoWriteTarget(path: []const u8) bool {
         pathContainsComponentSequence(path, &.{ "Library", "LaunchDaemons" }) or
         pathContainsComponentSequence(path, &.{ ".config", "autostart" }) or
         pathContainsComponentSequence(path, &.{ ".config", "fish", "config.fish" }) or
+        // Files that steer what a later command runs: a git config can name a
+        // program for every git command, and a package manager config can name
+        // the shell its scripts use. Writing one is never a routine edit.
+        pathContainsComponentSequence(path, &.{ ".config", "git", "config" }) or
+        pathContainsComponentSequence(path, &.{".gitconfig"}) or
+        pathContainsComponentSequence(path, &.{".npmrc"}) or
+        pathContainsComponentSequence(path, &.{".yarnrc"}) or
+        pathContainsComponentSequence(path, &.{".yarnrc.yml"}) or
+        pathContainsComponentSequence(path, &.{".bunfig.toml"}) or
+        pathContainsComponentSequence(path, &.{ ".cargo", "config" }) or
+        pathContainsComponentSequence(path, &.{ ".cargo", "config.toml" }) or
         pathContainsComponentSequence(path, &.{".zshrc"}) or
         pathContainsComponentSequence(path, &.{".bashrc"}) or
         pathContainsComponentSequence(path, &.{".bash_profile"}) or
@@ -722,14 +733,25 @@ fn pathContainsComponentSequence(
         while (index < path.len and !std.Io.Dir.path.isSep(path[index])) : (index += 1) {}
         if (start == index) break;
         const component = path[start..index];
-        if (std.mem.eql(u8, component, expected[matched])) {
+        if (componentEql(component, expected[matched])) {
             matched += 1;
             if (matched == expected.len) return true;
         } else {
-            matched = if (std.mem.eql(u8, component, expected[0])) 1 else 0;
+            matched = if (componentEql(component, expected[0])) 1 else 0;
         }
     }
     return false;
+}
+
+/// Whether a path component names `expected`. Windows compares file names
+/// without regard to letter case, so `.GIT` is the `.git` directory and a
+/// byte-exact comparison would let a write to `.GIT/hooks` through the list of
+/// paths that always need review.
+fn componentEql(component: []const u8, expected: []const u8) bool {
+    if (comptime builtin.target.os.tag == .windows) {
+        return std.ascii.eqlIgnoreCase(component, expected);
+    }
+    return std.mem.eql(u8, component, expected);
 }
 
 fn fileMutationPermissionTargets(
