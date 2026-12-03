@@ -132,8 +132,13 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
     const stat = file.stat(zio) catch |err| {
         return readFileFailure(ctx.allocator, err, target);
     };
-    const truncated_by_size = stat.size > max_snapshot_file_bytes;
-    const read_len: usize = @intCast(@min(stat.size, max_snapshot_file_bytes));
+    // The configured read budget is a ceiling over the built-in one, so a
+    // smaller configured value bounds how much one read may take. Snapshot
+    // freshness still covers the larger built-in bound, because it exists to
+    // notice a file changed after fx showed part of it.
+    const size_budget = @min(max_snapshot_file_bytes, ctx.max_read_file_bytes);
+    const truncated_by_size = stat.size > size_budget;
+    const read_len: usize = @intCast(@min(stat.size, size_budget));
     const content = try arena.alloc(u8, read_len);
     var read_buf: [8192]u8 = undefined;
     var reader = file.reader(zio, &read_buf);
