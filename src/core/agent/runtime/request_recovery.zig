@@ -580,8 +580,17 @@ pub const RequestRecovery = struct {
             .succeeded => if (self.record_live) {
                 _ = self.saveLocked(.clear);
             },
-            // The turn ends cancelled, which ends its record too.
-            .cancelled => self.recovery_shown = false,
+            // A cancelled turn is not resumed: the user ended it, and the
+            // next launch must not offer to send it again. Clearing here,
+            // rather than when the turn reaches disk, keeps that true even
+            // when the turn fails to persist or fx quits first.
+            .cancelled => {
+                self.recovery_shown = false;
+                if (self.record_live) {
+                    _ = self.saveLocked(.clear);
+                    self.record = null;
+                }
+            },
         };
         return plan.send;
     }
