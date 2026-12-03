@@ -1232,9 +1232,29 @@ export class TmuxSession {
    * stable.
    */
   async capturePaneGrid(): Promise<string[]> {
+    const size = this.paneSize();
+    return this.paneRows(size.rows);
+  }
+
+  /**
+   * The first `rows` pane rows, each padded to the pane width or cut to it.
+   * A caller that needs the geometry it asserted on passes the size it waited
+   * for; the plain grid asks the pane for its size now.
+   */
+  async paneRows(rows: number): Promise<string[]> {
     const raw = await this.capturePane();
-    if (raw.length === 0) return [];
-    return raw.replace(/\n$/, "").split("\n");
+    const size = this.paneSize();
+    const lines = raw.split("\n");
+    if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+    // Pad to the pane width, so a positional assertion compares the same cells
+    // whatever the terminal left unsent, and take exactly `rows` rows, so a
+    // short capture cannot pass a check that expected a row at the bottom.
+    const grid: string[] = [];
+    for (let row = 0; row < rows; row += 1) {
+      const line = lines[row] ?? "";
+      grid.push(line.length >= size.cols ? line.slice(0, size.cols) : line.padEnd(size.cols, " "));
+    }
+    return grid;
   }
 
   /**
