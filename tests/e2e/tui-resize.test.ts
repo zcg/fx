@@ -3691,6 +3691,22 @@ describe.skipIf(SKIP)("tui: resize", () => {
   );
 
   test(
+    "a pane narrower than a footer row stays alive",
+    async () => {
+      const stderrPath = createStderrPath("narrow-footer");
+      session = await launchAt(80, 24, { stderrPath });
+      // Three columns and one row: the narrowest pane whose height still holds
+      // the footer. fx has a row minimum and no column minimum, so this is the
+      // direction nothing else covers.
+      await session.resizeWindow(3, 1, 500);
+      expect(session.paneStatus().dead).toBe(false);
+      expect(session.isPaneAlive()).toBe(true);
+      expectEmptyStderr(stderrPath);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "active soft-wrapped input survives tiny valid resize",
     async () => {
       const stderrPath = createStderrPath("active-soft");
