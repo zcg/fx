@@ -486,21 +486,49 @@ fn copyBinary(src_path: []const u8, dest_path: []const u8) !void {
 
     const stat = src.stat(zio) catch return error.ReplaceFailed;
 
-    std.Io.Dir.deleteFileAbsolute(zio, dest_path) catch {};
-
-    var dest = std.Io.Dir.createFileAbsolute(zio, dest_path, .{}) catch return error.ReplaceFailed;
-    defer dest.close(zio);
+    // The new binary is written beside the old one and renamed over it, the
+    // same way the session store replaces a file. Deleting the installed
+    // binary first would lose it whenever the copy could not finish, which is
+    // exactly what this fallback exists to survive.
+    var dest_dir = std.Io.Dir.cwd();
+    const parent = std.Io.Dir.path.dirname(dest_path);
+    var opened: ?std.Io.Dir = null;
+    defer if (opened) |*dir| dir.close(zio);
+    if (parent) |path| {
+        opened = std.Io.Dir.openDirAbsolute(zio, path, .{}) catch return error.ReplaceFailed;
+        dest_dir = opened.?;
+    }
+    const temp_name = std.Io.Dir.path.basename(dest_path);
+    var temp_buf: [std.Io.Dir.max_name_bytes + 16]u8 = undefined;
+    const staged_name = std.mem.print(&temp_buf, "{s}.new", .{temp_name}) catch return error.ReplaceFailed;
+    var staged = dest_dir.createFile(zio, staged_name, .{ .truncate = true }) catch return error.ReplaceFailed;
+    var staged_open = true;
+    defer if (staged_open) staged.close(zio);
 
     var rbuf: [8192]u8 = undefined;
     var r = src.readerStreaming(zio, &rbuf);
     var transfer_buf: [64 * 1024]u8 = undefined;
     while (true) {
-        const n = r.interface.readSliceShort(&transfer_buf) catch return error.ReplaceFailed;
+        const n = r.interface.readSliceShort(&transfer_buf) catch {
+            dest_dir.deleteFile(zio, staged_name) catch {};
+            return error.ReplaceFailed;
+        };
         if (n == 0) break;
-        dest.writeStreamingAll(zio, transfer_buf[0..n]) catch return error.ReplaceFailed;
+        staged.writeStreamingAll(zio, transfer_buf[0..n]) catch {
+            staged.close(zio);
+            staged_open = false;
+            dest_dir.deleteFile(zio, staged_name) catch {};
+            return error.ReplaceFailed;
+        };
     }
+    io_mod.setPermissions(staged, stat.permissions) catch {};
+    staged.close(zio);
+    staged_open = false;
 
-    io_mod.setPermissions(dest, stat.permissions) catch {};
+    dest_dir.rename(zio, staged_name, dest_dir, temp_name) catch {
+        dest_dir.deleteFile(zio, staged_name) catch {};
+        return error.ReplaceFailed;
+    };
 }
 
 fn writeTempFile(dir: std.Io.Dir, name: []const u8, content: []const u8) !void {
