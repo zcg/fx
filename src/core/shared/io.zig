@@ -2045,14 +2045,32 @@ fn windowsWriteAll(fd: std.posix.fd_t, bytes: []const u8) !void {
         while (read_total < bytes.len) {
             const remaining = bytes[read_total..];
             const width = utf8Width(remaining[0]);
-            if (width == 0 or width > remaining.len) return error.Unexpected;
+            if (width == 0 or width > remaining.len) {
+                // A tool's output can carry a byte that is not UTF-8, and a
+                // frame shows whatever fx is asked to show. The console takes
+                // only UTF-16, so an undecodable byte becomes the replacement
+                // character and the frame still reaches the screen. Failing
+                // here would abandon a frame the console already partly has.
+                if (used + 1 > max_wide) break;
+                wide_buffer[used] = 0xFFFD;
+                used += 1;
+                read_total += 1;
+                continue;
+            }
             var scratch: [4]u16 = undefined;
-            const units = std.unicode.utf8ToUtf16Le(&scratch, remaining[0..width]) catch return error.Unexpected;
+            const units = std.unicode.utf8ToUtf16Le(&scratch, remaining[0..width]) catch {
+                if (used + 1 > max_wide) break;
+                wide_buffer[used] = 0xFFFD;
+                used += 1;
+                read_total += width;
+                continue;
+            };
             if (units == 0 or used + units > max_wide) break;
             @memcpy(wide_buffer[used..][0..units], scratch[0..units]);
             used += units;
             read_total += width;
         }
+        // The loop above always produces at least one unit when bytes remain.
         if (used == 0) return error.Unexpected;
         var written: u32 = 0;
         if (windows_console_write.WriteConsoleW(fd, &wide_buffer, @intCast(used), &written, null) == 0) {
