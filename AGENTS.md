@@ -48,7 +48,8 @@ Build and test commands:
 
 ```bash
 zig build              # build the binary
-zig build test         # run all unit tests
+zig build test         # run all unit tests (on Windows: add -Dwindows-tests,
+                       # because the suites model POSIX descriptors and signals)
 zig build run          # build and run
 zig fmt src/           # format all source files
 zig fmt --check src/   # the formatting check CI runs
