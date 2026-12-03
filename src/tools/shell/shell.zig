@@ -3149,7 +3149,6 @@ test "admission and decode name the same action for every shape" {
         switch (try decode(ctx, case.args)) {
             .failure => |failure| {
                 defer alloc.free(failure);
-                if (named) |n| std.debug.print("DIVERGE args={s} named={s} refused={s}\\n", .{ case.args, n, failure[0..@min(failure.len, 120)] });
                 try std.testing.expectEqual(@as(?[]const u8, null), named);
             },
             .input => |input| {
