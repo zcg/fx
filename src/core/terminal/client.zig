@@ -14,6 +14,7 @@ const host_target = @import("../hosts/target.zig");
 const contracts = @import("contracts.zig");
 const operation = @import("operation.zig");
 const native_session = @import("native_session.zig");
+const managed_execution_contract = @import("../execution/managed_execution_contract.zig");
 const terminal_store = @import("store.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -27,9 +28,16 @@ const Allocator = std.mem.Allocator;
 const max_active_requests: usize = 32;
 const queue_capacity: usize = 16;
 const outcome_capacity: usize = 32;
-// macOS GUI apps commonly inherit 256 descriptors, below what the 64-session
-// terminal budget needs.
-const desired_file_descriptor_limit: u64 = 1024;
+// macOS GUI apps commonly inherit 256 descriptors, far below what the
+// terminal session budget needs: each session holds a PTY pair and its pipes.
+// The budget is sized for every terminal session at once, rounded up, so a
+// full session budget never runs out of descriptors.
+const desired_file_descriptor_limit: u64 = blk: {
+    const sessions = managed_execution_contract.max_live_entries;
+    const per_session = 8;
+    const needed = sessions * per_session;
+    break :blk if (needed < 4096) 4096 else needed;
+};
 
 pub const AdmissionError =
     contracts.RequestValidationError ||
@@ -1149,6 +1157,10 @@ test "terminal file descriptor target is bounded by the hard limit" {
         @as(?u64, null),
         fileDescriptorLimitTarget(desired_file_descriptor_limit, 4096),
     );
+    // Every terminal session the runtime may hold at once must fit under the
+    // limit it asks for, with room for the pipes beside each PTY pair.
+    try std.testing.expect(desired_file_descriptor_limit >=
+        managed_execution_contract.max_live_entries * 4);
 }
 
 test "ordered mutations run in ticket order" {

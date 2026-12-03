@@ -216,6 +216,10 @@ pub const DispatchError = std.json.ParseError(std.json.Scanner) || error{
     PathOutsideWorkspace,
     WorkspaceUnavailable,
     Cancelled,
+    /// A tool's own execution runtime was missing when it was called. This is
+    /// a wiring fault, never something the model can fix by changing its
+    /// arguments, so it must not be reported as a tool refusal.
+    MissingExecutionRuntime,
 };
 
 /// Core-owned execution backend used by the registered run_command callback.
@@ -450,6 +454,12 @@ pub const CapturedCommandFn = *const fn (ToolInput) bool;
 /// Names the action a model call without one means, or null when it is not
 /// exactly one. See `Tool.infer_action_fn`.
 pub const InferActionFn = *const fn (std.json.ObjectMap) ?[]const u8;
+/// Reads a call's arguments as the tool will decode them and names the action
+/// it asks for, or null when the call asks for none. It sees every field the
+/// decoder repairs, such as a command written into the action field, so
+/// admission and decode classify the call the same way. See
+/// `Tool.classify_action_fn`.
+pub const ClassifyActionFn = *const fn (arena: std.mem.Allocator, args_json: []const u8) ?[]const u8;
 pub const ProcessLocalFn = *const fn (ToolInput) bool;
 
 pub const ToolboxDescription = union(enum) {
@@ -559,6 +569,10 @@ pub const Tool = struct {
     /// it out before the call is stored or admitted, so admission and decode
     /// read the same arguments.
     infer_action_fn: ?InferActionFn = null,
+    /// Names the action the call asks for after the decoder's own repairs,
+    /// such as a command moved out of the action field. Admission reads this
+    /// so it never classifies a call as something decode would not run.
+    classify_action_fn: ?ClassifyActionFn = null,
     process_local_fn: ?ProcessLocalFn = null,
     cancel_if_requested_after_call: bool = false,
     run_command_compatibility: ?RunCommandCompatibility = null,

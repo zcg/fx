@@ -1,8 +1,18 @@
 const std = @import("std");
 const command_contract = @import("command_contract.zig");
 
-pub const max_live_entries: usize = 64;
-pub const max_tombstones: usize = 32;
+/// How many executions may be live at once. It is a bound against runaway
+/// fan-out, not against ordinary work: a session that runs a burst of
+/// parallel commands and moves on keeps its slots reusable through the
+/// finished-result reclamation in `managed_execution.Runtime`, so this value
+/// only has to cover what is genuinely running at one moment.
+pub const max_live_entries: usize = 128;
+
+/// How many delivered results stay readable after their execution ended, so
+/// a model can read back what a command printed. Past this many, the oldest
+/// delivered result is dropped; `Runtime` also evicts one earlier when a new
+/// command needs the slot and nothing is reading it.
+pub const max_tombstones: usize = 64;
 pub const default_yield_time_ms: u32 = 30_000;
 pub const max_yield_time_ms: u32 = 30_000;
 pub const default_wait_ceiling_ms: u32 = 5_000;
@@ -259,7 +269,8 @@ test "stop is idempotent and terminal states absorb later effects" {
 }
 
 test "capacity and zero yield decisions happen before effects" {
-    try std.testing.expectEqual(@as(usize, 64), max_live_entries);
+    try std.testing.expectEqual(@as(usize, 128), max_live_entries);
+    try std.testing.expectEqual(@as(usize, 64), max_tombstones);
     try std.testing.expectEqual(Admission.admit, decideAdmission(max_live_entries - 1));
     try std.testing.expectEqual(Admission.capacity_exhausted, decideAdmission(max_live_entries));
     try std.testing.expectEqual(Presentation.return_running, initialPresentation(0));

@@ -372,6 +372,10 @@ fn isCapturedCommandCall(
 ) Allocator.Error!bool {
     if (tool.executor_kind == .run_command) return true;
     const expected_action = tool.captured_command_action orelse return false;
+    if (tool.classify_action_fn) |classify| {
+        const named = classify(alloc, call.arguments_json) orelse return false;
+        return std.mem.eql(u8, named, expected_action);
+    }
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, call.arguments_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,

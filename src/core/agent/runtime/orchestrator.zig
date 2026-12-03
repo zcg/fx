@@ -1413,6 +1413,7 @@ fn normalized_terminal_request_arguments(
     alloc: Allocator,
     arguments_json: []const u8,
     infer_action: ?tool_dispatch.InferActionFn,
+    classify_action: ?tool_dispatch.ClassifyActionFn,
 ) Allocator.Error!?[]u8 {
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1440,12 +1441,73 @@ fn normalized_terminal_request_arguments(
             changed = true;
         }
     }
+    // A call whose action is the command itself is repaired by the decoder
+    // into a run. Writing that repair here means admission, storage, and
+    // decode all read the same action, so a call approved as a command is a
+    // call decode runs as one. The tool's own classifier decides, so this
+    // rewrite cannot drift from what decode accepts.
+    if (classify_action) |classify| {
+        if (rewriteMisplacedCommandAction(arena, &args.object, classify)) changed = true;
+    }
     if (!changed) return null;
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     std.json.Stringify.value(args, .{}, &out.writer) catch return error.OutOfMemory;
     return try out.toOwnedSlice();
+}
+
+/// Moves a command written into the action field into `command`, the shape
+/// the decoder runs, and returns whether the arguments changed. A call that
+/// already names an action is left alone, and so is text the tool's
+/// classifier refuses, so decode still reports what was wrong with the field.
+fn rewriteMisplacedCommandAction(
+    arena: Allocator,
+    object: *std.json.ObjectMap,
+    classify: tool_dispatch.ClassifyActionFn,
+) bool {
+    const action_value = object.get("action") orelse return false;
+    if (action_value != .string) return false;
+    // A call that still names a real action needs no repair.
+    if (!looksLikeTerminalCommandText(action_value.string)) return false;
+    if (object.get("command") != null) return false;
+    const command = action_value.string;
+    object.put(arena, "command", .{ .string = command }) catch return false;
+    object.put(arena, "action", .{ .string = "run" }) catch return false;
+    // The classifier must now agree the call asks for a run; if it does not,
+    // put the call back exactly as the model sent it and let decode refuse.
+    var probe: std.Io.Writer.Allocating = .init(arena);
+    defer probe.deinit();
+    std.json.Stringify.value(std.json.Value{ .object = object.* }, .{}, &probe.writer) catch {
+        _ = object.orderedRemove("command");
+        object.put(arena, "action", .{ .string = command }) catch {};
+        return false;
+    };
+    const named = classify(arena, probe.written()) orelse {
+        _ = object.orderedRemove("command");
+        object.put(arena, "action", .{ .string = command }) catch {};
+        return false;
+    };
+    if (!std.mem.eql(u8, named, "run")) {
+        _ = object.orderedRemove("command");
+        object.put(arena, "action", .{ .string = command }) catch {};
+        return false;
+    }
+    return true;
+}
+
+/// Whether text reads as a shell command rather than an action name: it has
+/// whitespace or a path separator in it. A bare misspelling stays a refusal.
+fn looksLikeTerminalCommandText(text: []const u8) bool {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len == 0) return false;
+    if (std.mem.find(u8, trimmed, "<arg_key:") != null) return false;
+    if (std.mem.find(u8, trimmed, "<arg_value:") != null) return false;
+    for (trimmed) |byte| {
+        if (byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r') return true;
+        if (byte == '/' or byte == '\\') return true;
+    }
+    return false;
 }
 
 fn managed_subagent_action(action: []const u8) ?[]const u8 {
@@ -1572,6 +1634,7 @@ fn normalize_terminal_request_tool_calls(
             alloc,
             call.arguments_json,
             tool.infer_action_fn,
+            tool.classify_action_fn,
         ) orelse continue;
         if (normalized == null) {
             normalized = alloc.dupe(ToolCall, source) catch |err| {
@@ -1720,6 +1783,7 @@ test "terminal model write input normalizes every atomic payload" {
         const normalized = (try normalized_terminal_request_arguments(
             alloc,
             case.model,
+            null,
             null,
         )).?;
         defer alloc.free(normalized);
@@ -2301,7 +2365,7 @@ fn fuzzRequestWrapperText(_: void, smith: *std.testing.Smith) !void {
     if (expected) |json| try std.testing.expectEqualStrings(json, replayed.?);
 
     // Shell intake unwraps the same wrappers.
-    const shell = try normalized_terminal_request_arguments(alloc, args_json, null);
+    const shell = try normalized_terminal_request_arguments(alloc, args_json, null, null);
     defer if (shell) |json| alloc.free(json);
     try std.testing.expectEqual(expected == null, shell == null);
 
@@ -2343,6 +2407,7 @@ test "terminal request normalization reads a wrapper written as JSON text" {
         alloc,
         "{\"request\":\"{\\\"action\\\":\\\"run\\\",\\\"command\\\":\\\"printf ok\\\"}\"}",
         null,
+        null,
     )).?;
     defer alloc.free(run);
     try std.testing.expectEqualStrings("{\"action\":\"run\",\"command\":\"printf ok\"}", run);
@@ -2350,6 +2415,7 @@ test "terminal request normalization reads a wrapper written as JSON text" {
     const write = (try normalized_terminal_request_arguments(
         alloc,
         "{\"request\":\"{\\\"action\\\":\\\"write\\\",\\\"session_id\\\":\\\"terminal-a\\\",\\\"input\\\":{\\\"keys\\\":[\\\"enter\\\"]}}\"}",
+        null,
         null,
     )).?;
     defer alloc.free(write);
@@ -2368,13 +2434,13 @@ test "terminal request normalization reads a wrapper written as JSON text" {
     const deep = text_utils.repeat("{\"a\":", 300) ++ "1" ++ text_utils.repeat("}", 300);
     for ([_][]const u8{ "[1]", "x", "null", "", twice, deep }) |text| {
         const args_json = try std.json.Stringify.valueAlloc(arena, .{ .request = text }, .{});
-        try std.testing.expect(try normalized_terminal_request_arguments(alloc, args_json, null) == null);
+        try std.testing.expect(try normalized_terminal_request_arguments(alloc, args_json, null, null) == null);
     }
     const beside = try std.json.Stringify.valueAlloc(arena, .{
         .request = "{\"action\":\"run\",\"command\":\"true\"}",
         .yield_time_ms = 1000,
     }, .{});
-    try std.testing.expect(try normalized_terminal_request_arguments(alloc, beside, null) == null);
+    try std.testing.expect(try normalized_terminal_request_arguments(alloc, beside, null, null) == null);
 }
 
 test "terminal request normalization unwraps only exact eligible native calls" {

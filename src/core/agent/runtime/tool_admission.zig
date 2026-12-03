@@ -16,6 +16,7 @@ const test_builtin_tools = if (builtin.is_test)
 else
     struct {};
 const io_mod = @import("../../shared/io.zig");
+const managed_execution_contract = @import("../../execution/managed_execution_contract.zig");
 
 const runtime_deps = @import("deps.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
@@ -31,8 +32,12 @@ const ToolExecutionResult = runtime_tool_contracts.ToolExecutionResult;
 
 const TerminalValidationDigest = [std.crypto.hash.sha2.Sha256.digest_length]u8;
 const PermissionActionId = [std.crypto.hash.sha2.Sha256.digest_length]u8;
-const max_turn_review_holds: usize = 64;
-const max_turn_unavailable_attempts: usize = 64;
+/// Room for every action one turn may judge. A turn can call more tools than
+/// the runtime holds executions at once, so this tracks the larger of the
+/// two rather than a hand-picked number below it: running out here would
+/// silently reload the reviewer for actions already judged.
+const max_turn_review_holds: usize = @max(128, managed_execution_contract.max_live_entries);
+const max_turn_unavailable_attempts: usize = max_turn_review_holds;
 const max_consecutive_malformed_argument_batches: usize = 3;
 
 const CachedReviewHold = struct {
@@ -312,7 +317,7 @@ pub const TerminalValidationRetryState = struct {
             alloc,
             model_output,
         ) orelse return;
-        defer if (correction.fields.len > 0) alloc.free(correction.fields);
+        defer correction.deinit(alloc);
 
         // An empty call carries no request, so there is nothing for the guard
         // to stop: it is not a retry of a command but a turn with no arguments
@@ -613,10 +618,13 @@ test "terminal validation retry state retains independent batch corrections" {
         .conflicts = &.{},
     });
     defer alloc.free(correction_t);
+    // A call with no arguments is deliberately not counted: the guard exists
+    // for a model resending a command, and nothing was sent. This test is
+    // about two different corrections, so the call carries an action.
     const call: ToolCall = .{
         .id = "terminal-call",
         .name = "shell",
-        .arguments_json = "{}",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"true\"}",
     };
 
     var state: TerminalValidationRetryState = .{};
@@ -933,8 +941,10 @@ test "turn review cache reuses only exact deterministic holds" {
     }) == null);
     try std.testing.expectEqual(@as(usize, 2), cache.holds.items.len);
 
-    var arguments_buffer: [128]u8 = undefined;
-    for (1..65) |index| {
+    var arguments_buffer: [160]u8 = undefined;
+    // Fill the cache to its bound, then check one more action is not kept.
+    const filled_before_overflow = max_turn_review_holds - 2;
+    for (1..filled_before_overflow + 1) |index| {
         const arguments = try std.mem.print(
             &arguments_buffer,
             "{{\"action\":\"run\",\"command\":\"rm -rf generated-{d}\"}}",
@@ -958,7 +968,7 @@ test "turn review cache reuses only exact deterministic holds" {
     const overflow_arguments = try std.mem.print(
         &arguments_buffer,
         "{{\"action\":\"run\",\"command\":\"rm -rf generated-{d}\"}}",
-        .{@as(usize, 64)},
+        .{max_turn_review_holds},
     );
     try std.testing.expect(cache.cached(.{
         .id = "overflow",
@@ -1425,6 +1435,9 @@ test "turn file mutation denial follows canonical action rather than call identi
 }
 
 test "preserved external file denial stops equivalent retry before effects or disclosure" {
+    // It resolves a path outside the workspace and compares it with the
+    // workspace by prefix, which only means what it says where both are POSIX.
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
