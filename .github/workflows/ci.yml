@@ -176,7 +176,9 @@ jobs:
 
       - name: Smoke test fresh binary
         shell: bash
-        run: scripts/smoke-binary.sh zig-out/bin/fx.exe
+        # A debug build on Windows installs `fx-dev.exe`, because a running
+        # `fx.exe` cannot be replaced, so the release name is never written here.
+        run: scripts/smoke-binary.sh zig-out/bin/fx-dev.exe
 
       - name: Save Zig cache
         uses: ./.github/actions/save-zig-cache
