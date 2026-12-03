@@ -1189,7 +1189,24 @@ export class TmuxSession {
     execSync(`${this.tmuxCommand()} resize-window -t ${this.name} -x ${cols} -y ${rows}`, {
       stdio: "pipe",
     });
+    await this.waitForPaneSize(cols, rows);
     await sleep(settleMs);
+  }
+
+  /**
+   * Waits until tmux reports the size the resize asked for, so the assertions
+   * that follow read a pane fx has been told about. The fixed sleep that
+   * follows covers fx's debounce, which the process applies after SIGWINCH.
+   */
+  async waitForPaneSize(cols: number, rows: number, timeoutMs = 2_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const size = this.paneSize();
+      if (size.cols === cols && size.rows === rows) return;
+      await sleep(20);
+    }
+    const size = this.paneSize();
+    throw new Error(`tmux pane ${this.name} stayed ${size.cols}x${size.rows}; wanted ${cols}x${rows}`);
   }
 
   /**
