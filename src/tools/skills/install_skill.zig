@@ -139,7 +139,11 @@ pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
 }
 
 pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
-    return false;
+    // The install clones a repository and replaces whatever skills directory
+    // the source names, deleting the copy it replaced when the move succeeds.
+    // There is no undo: the previous directory is gone and the clone ran
+    // repository code in a program fx does not own.
+    return true;
 }
 
 fn expectDecodeFailure(args_json: []const u8, expected: []const u8) !void {
