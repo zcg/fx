@@ -723,7 +723,7 @@ pub const Runtime = struct {
             }
         } else if (contract.decideAdmission(
             self.liveCountLocked() + self.pending_admissions,
-        ) == .capacity_exhausted) {
+        ) == .capacity_exhausted and !self.reclaimForAdmissionLocked()) {
             self.mutex.unlock(zio);
             return error.ExecutionCapacityExceeded;
         }
@@ -751,7 +751,7 @@ pub const Runtime = struct {
         if (self.shutting_down) return error.RuntimeStopping;
         if (contract.decideAdmission(
             self.liveCountLocked() + self.pending_admissions,
-        ) == .capacity_exhausted) {
+        ) == .capacity_exhausted and !self.reclaimForAdmissionLocked()) {
             return error.ExecutionCapacityExceeded;
         }
         self.pending_admissions += 1;
@@ -1322,10 +1322,18 @@ pub const Runtime = struct {
         }
         const live_count = self.liveCountLocked() + self.pending_admissions;
         if (contract.decideAdmission(live_count) == .capacity_exhausted) {
-            return error.ExecutionCapacityExceeded;
+            if (!self.reclaimForAdmissionLocked()) {
+                debug_trace.logf(
+                    "managed-execution",
+                    "admission refused: {d} live executions and no finished one to reclaim",
+                    .{live_count},
+                );
+                return error.ExecutionCapacityExceeded;
+            }
         }
         self.evictOldestTombstoneLocked();
-        const slot = self.emptySlotLocked() orelse return error.ExecutionCapacityExceeded;
+        const slot = self.emptySlotLocked() orelse
+            return error.ExecutionCapacityExceeded;
         const entry = try Entry.init(self, input);
         self.entries[slot] = entry;
         if (comptime builtin.single_threaded) {
@@ -1600,6 +1608,60 @@ pub const Runtime = struct {
             if (entry == null) return index;
         }
         return null;
+    }
+
+    /// Frees slots until admission fits, evicting the oldest delivered result
+    /// first. A delivered result is a finished execution whose result fx handed
+    /// to the model; keeping every one of those forever is what made a long
+    /// session eventually refuse every new command.
+    ///
+    /// A live command is never evicted, and neither is a result someone is
+    /// still reading: an entry with an operation on it stays.
+    /// Returns whether admission fits afterwards.
+    fn reclaimForAdmissionLocked(self: *Runtime) bool {
+        while (contract.decideAdmission(
+            self.liveCountLocked() + self.pending_admissions,
+        ) == .capacity_exhausted or self.emptySlotLocked() == null) {
+            if (!self.evictOldestRetainedLocked()) return false;
+        }
+        return true;
+    }
+
+    /// Evicts the oldest delivered result so the slot admits the next command,
+    /// and returns whether one was evicted.
+    ///
+    /// Delivery is what turns a finished entry into a tombstone
+    /// (`commitEntryDelivery` calls `clearAuthorityLocked`), so a tombstone is
+    /// exactly an entry whose result fx already handed over. A finished entry
+    /// that is not a tombstone still holds output or a status its caller has not
+    /// read, and dropping it would lose what fx owes that caller.
+    fn evictOldestRetainedLocked(self: *Runtime) bool {
+        var oldest: ?*Entry = null;
+        for (self.entries) |candidate| {
+            const entry = candidate orelse continue;
+            if (entry.backend_state != .tombstone) continue;
+            if (entry.active_operations != 0) continue;
+            if (entry.pending_delete) continue;
+            if (oldest == null or
+                entry.tombstone_sequence.load(.seq_cst) <
+                    oldest.?.tombstone_sequence.load(.seq_cst))
+            {
+                oldest = entry;
+            }
+        }
+        const entry = oldest orelse return false;
+        debug_trace.logf(
+            "managed-execution",
+            "reclaimed a delivered execution to admit the next command execution={s}",
+            .{entry.execution_id},
+        );
+        // The worker thread is what made the entry terminal, and `deinit`
+        // asserts it has been joined. `releaseEntry` joins before it destroys
+        // for the same reason.
+        self.joinEntry(entry);
+        self.removeEntryLocked(entry);
+        entry.deinit();
+        return true;
     }
 
     fn evictOldestTombstoneLocked(self: *Runtime) void {
@@ -2047,6 +2109,85 @@ test "generated captured execution identities do not depend on provider call ids
     try runtime.commitDelivery(next.snapshot.execution_id, next.reservation_id);
 }
 
+test "a delivered captured execution frees its slot for the next command" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+    // Fill every live slot with a command that has finished and whose result
+    // was handed to the model. Nothing is looking at those results any more,
+    // so the next command must reuse their slots instead of being refused.
+    var ids: [contract.max_live_entries][32]u8 = undefined;
+    for (0..contract.max_live_entries) |index| {
+        const id = try std.mem.print(&ids[index], "managed-reclaim-{d}", .{index});
+        var input = StartCapturedInput{
+            .execution_id = id,
+            .command = "true",
+            .cwd = "/tmp",
+            .environment = .legacy,
+            .authority = undefined,
+            .max_output_bytes = 1024,
+            .timeout_ms = 1_000,
+            .command_artifact_dir = null,
+            .yield_time_ms = contract.max_yield_time_ms,
+        };
+        input.authority = testAuthority(input);
+        var started = try runtime.startCaptured(alloc, input);
+        defer started.deinit(alloc);
+        try std.testing.expect(started.snapshot.state != .running);
+        try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
+    }
+
+    var next = StartCapturedInput{
+        .execution_id = "managed-reclaim-next",
+        .command = "printf ran",
+        .cwd = "/tmp",
+        .environment = .legacy,
+        .authority = undefined,
+        .max_output_bytes = 1024,
+        .timeout_ms = 1_000,
+        .command_artifact_dir = null,
+        .yield_time_ms = contract.max_yield_time_ms,
+    };
+    next.authority = testAuthority(next);
+    var started = try runtime.startCaptured(alloc, next);
+    defer started.deinit(alloc);
+    try std.testing.expectEqualStrings("ran", started.snapshot.output_delta);
+    try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
+}
+
+test "a finished result nobody has read is never reclaimed" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+    // A command that prints nothing and finishes is still a result its caller
+    // has not read. An empty output buffer must not be mistaken for delivery,
+    // and reclaiming it would lose the exit status and then assert that its
+    // worker thread had been joined.
+    var input = StartCapturedInput{
+        .execution_id = "managed-reclaim-unread",
+        .command = "true",
+        .cwd = "/tmp",
+        .environment = .legacy,
+        .authority = undefined,
+        .max_output_bytes = 1024,
+        .timeout_ms = 1_000,
+        .command_artifact_dir = null,
+        // A zero yield publishes the result running, so the later delivery is
+        // the only thing that can make it a tombstone.
+        .yield_time_ms = 0,
+    };
+    input.authority = testAuthority(input);
+    var started = try runtime.startCaptured(alloc, input);
+    defer started.deinit(alloc);
+    try std.testing.expect(runtime.findEntryLocked(input.execution_id) != null);
+    // Nothing has read this result, so the slot is still owed to its caller.
+    try std.testing.expect(!runtime.evictOldestRetainedLocked());
+    try std.testing.expect(runtime.findEntryLocked(input.execution_id) != null);
+    try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
+}
+
 test "captured managed execution capacity rejects before spawn" {
     if (comptime builtin.target.os.tag == .wasi) return;
     const alloc = std.testing.allocator;
@@ -2057,6 +2198,9 @@ test "captured managed execution capacity rejects before spawn" {
         runtime.releaseTtyCapacity();
         reservations -= 1;
     };
+    // Reservations stand in for commands that are still starting or running.
+    // A live command is never reclaimed, so once they fill every slot the
+    // next one is refused rather than silently dropped.
     for (0..contract.max_live_entries) |_| {
         try runtime.reserveTtyCapacity();
         reservations += 1;
