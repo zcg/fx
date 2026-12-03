@@ -1510,6 +1510,42 @@ fn requestPermissionOutcomeResolved(
         try formatVisionPathPermissionLabel(arena, authority)
     else
         null;
+    // A vision path follows the same rule as a file tool's path: a rule that
+    // allows in-scope paths does not allow one outside the workspace, so a
+    // vision call cannot read an outside image while every file tool is limited
+    // to the workspace. `ask_only` alone only decides who reviews the call.
+    if (vision_path_authority != null) {
+        const scope = accessScope(input);
+        for (policy_targets) |target| {
+            if (scope.contains(target.path)) continue;
+            const decision = try permissions.ruleDecisionFor(
+                arena,
+                input.permission_rules,
+                input.workspace_root,
+                permission_name,
+                target.path,
+                target_kind,
+            );
+            if (decision == .deny) return .{ .decision = .policy_denied };
+            if (decision == .allow) continue;
+            if (input.permission_prompter == null) return .{
+                .decision = noninteractivePermissionRequired(call, "vision_path_outside_workspace"),
+                .denial_reason = .permission_required,
+                .requirement = .approval_required,
+            };
+            return bindVisionPathExecutionAuthority(
+                try promptPermissionOutcome(
+                    input,
+                    arena,
+                    call,
+                    null,
+                    vision_path_label,
+                    .approval_required,
+                ),
+                vision_path_authority,
+            );
+        }
+    }
     if (permission_mode == .yolo) {
         return bindVisionPathExecutionAuthority(try permissionOutcomeForDecision(
             input,
