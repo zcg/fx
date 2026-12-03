@@ -150,9 +150,17 @@ pub fn closeOnHangup(turn_running: bool) void {
     if (!turn_running) return;
     const saved = request_recovery.RequestRecovery.closeActive();
     debug_trace.logf("app", "event=closing cause=hangup records_saved={d} turn=left_open", .{saved});
-    // Windows has no SIGHUP and no signal handler to restore: the close is
-    // the saved record above, and the process ends with a hangup status.
+    // Windows has no SIGHUP: a closed window or a terminated console is a
+    // control event, and this path runs when fx reads that the terminal is
+    // gone. The console still exists long enough to take the restore, so write
+    // it here, as the console control handler does, and end with the status a
+    // hangup gives.
     if (comptime builtin.target.os.tag == .windows) {
+        const restore = if (tmux_restore_on_console_close)
+            tmux_abnormal_exit_restore
+        else
+            abnormal_exit_restore;
+        io_mod.writeFd(io_mod.stdoutHandle(), restore) catch {};
         std.c._exit(129);
     }
     if (io_mod.getenv("TMUX") != null) {
