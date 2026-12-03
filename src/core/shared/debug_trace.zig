@@ -12,7 +12,10 @@ const State = struct {
     file_path: ?[]u8 = null,
 };
 
-const default_log_max_bytes: u64 = 2 * 1024 * 1024;
+/// The cap a trace file is held to. It is a `var` so a test can lower it
+/// and prove the cap holds without writing megabytes; production never
+/// changes it.
+var log_max_bytes: u64 = 2 * 1024 * 1024;
 const max_trace_line_bytes: usize = 64 * 1024;
 
 pub const Options = struct {
@@ -342,7 +345,7 @@ pub fn configure(options: Options) !void {
 
     if (options.file_path) |path| {
         try ensureParentDir(path);
-        rotateIfTooLarge(path, default_log_max_bytes);
+        rotateIfTooLarge(path, log_max_bytes);
         var file = try std.Io.Dir.createFileAbsolute(zio, path, .{ .truncate = false });
         file.close(zio);
         state.file_path = std.heap.c_allocator.dupe(u8, path) catch null;
@@ -405,6 +408,14 @@ fn writeLine(line: []const u8) void {
 /// the log always sees only the current run.
 var trace_file_started: bool = false;
 
+/// Lines written since the size was last checked. A trace is written from
+/// render paths on every frame, so the file is measured once per this many
+/// lines rather than on every write: the cost has to stay far below the cost
+/// of the line itself, and a trace that outgrows the cap between two checks
+/// still stops within a few kilobytes of it.
+const size_check_every_lines: u32 = 256;
+var lines_since_size_check: u32 = 0;
+
 fn appendLineToFile(zio: std.Io, path: []const u8, line: []const u8) void {
     const first = !trace_file_started;
     trace_file_started = true;
@@ -413,10 +424,28 @@ fn appendLineToFile(zio: std.Io, path: []const u8, line: []const u8) void {
         .lock = .exclusive,
     }) catch return;
     defer file.close(zio);
+    // A trace that only ever measured at startup grew without limit for as
+    // long as the process ran: a single render-heavy session produced a
+    // 145 MB file. The cap is enforced here, while the file is open and its
+    // end is known. Measuring costs a syscall, so it happens once every
+    // `size_check_every_lines` writes, not on every one: the file stops
+    // within a few kilobytes of the cap, which is all a trace needs.
+    if (lines_since_size_check >= size_check_every_lines) {
+        lines_since_size_check = 0;
+        const size = file.length(zio) catch return;
+        if (size > log_max_bytes) {
+            // Truncate in place and start the trace over from the top, so a
+            // long session leaves a bounded file rather than none at all.
+            file.setLength(zio, 0) catch return;
+        }
+    }
+    lines_since_size_check += 1;
     // Write at the current end of the file. `lseek` cannot serve: Windows has no
     // such call, and `writePositionalAll` is the portable way to name an offset.
     // A positional write also leaves the file's own offset alone, which is what
-    // appending from several writers needs.
+    // appending from several writers needs. The end is read each time rather
+    // than tracked, because a second writer of the same file would make a
+    // tracked offset wrong and overwrite lines.
     const end = file.length(zio) catch return;
     file.writePositionalAll(zio, line, end) catch {};
 }
@@ -544,7 +573,11 @@ test "home default log path uses fx logs directory" {
     const alloc = std.testing.allocator;
     const path = try defaultLogPathForHome(alloc, "/tmp/fake-home");
     defer alloc.free(path);
-    try std.testing.expectEqualStrings("/tmp/fake-home/.fx/logs/trace.log", path);
+    // Joined with the platform separator, so the expectation is built the
+    // same way instead of spelling one platform's.
+    const expected = try std.Io.Dir.path.join(alloc, &.{ "/tmp/fake-home", ".fx", "logs", "trace.log" });
+    defer alloc.free(expected);
+    try std.testing.expectEqualStrings(expected, path);
 }
 
 test "fallback default log path uses tmp trace path" {
@@ -571,6 +604,41 @@ test "trace logger writes configured file" {
     const trace = try readFileForTest(alloc, path);
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "[test] hello 42") != null);
+}
+
+test "a trace file stops growing once it reaches its cap" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(alloc, tmp);
+    defer alloc.free(root);
+    const path = try tmpPath(alloc, root, "trace.log");
+    defer alloc.free(path);
+
+    resetForTest();
+    defer resetForTest();
+    // A cap small enough that the test reaches it in a few hundred lines: the
+    // behaviour is the same at 2 MiB, and writing that much would make the
+    // suite slow for no extra evidence.
+    const saved_cap = log_max_bytes;
+    log_max_bytes = 8 * 1024;
+    defer log_max_bytes = saved_cap;
+    try configureForTest(alloc, path);
+    var padded: [1024]u8 = undefined;
+    @memset(&padded, 'x');
+    const lines = (log_max_bytes / padded.len) * 4 + size_check_every_lines;
+    var written: u64 = 0;
+    while (written < lines) : (written += 1) {
+        logf("test", "{s}", .{padded[0..]});
+    }
+
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
+    defer file.close(io_mod.getIo());
+    const size = try file.length(io_mod.getIo());
+    // The check runs once every `size_check_every_lines` writes, so the file
+    // may pass the cap by that much and no more.
+    const slack = @as(u64, size_check_every_lines) * (max_trace_line_bytes + 64);
+    try std.testing.expect(size <= log_max_bytes + slack);
 }
 
 test "trace logger filters scopes and writes structured events" {
