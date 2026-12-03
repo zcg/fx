@@ -8,6 +8,11 @@ name: macOS
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled]
+  # A push to main reports the `macOS arm64` check on the merge commit, which is
+  # the commit a stable release waits for in release.yml. Without this trigger a
+  # merge produces no such check, so the release gate can never see it.
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       sdk_native:
@@ -41,12 +46,16 @@ jobs:
       - name: Decide whether this change needs macOS
         id: detect
         env:
-          MACOS_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && 'manual dispatch' || (contains(github.event.pull_request.labels.*.name, 'ci:macos') && 'ci:macos label' || '') }}
+          MACOS_REQUESTED: ${{ github.event_name != 'pull_request' && (github.event_name == 'workflow_dispatch' && 'manual dispatch' || 'push to main') || (contains(github.event.pull_request.labels.*.name, 'ci:macos') && 'ci:macos label' || '') }}
           SDK_NATIVE_REQUESTED: ${{ github.event_name == 'workflow_dispatch' && inputs.sdk_native || false }}
         run: |
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
             base="$(git merge-base origin/main HEAD)"
             scripts/detect-macos-need.sh "$base" HEAD
+          elif [ "$GITHUB_EVENT_NAME" = push ]; then
+            # The commit a push lands is compared with what main held before it,
+            # which is the same range its pull request run covered.
+            scripts/detect-macos-need.sh "$GITHUB_EVENT_BEFORE" HEAD
           else
             # The pull request merge commit's first parent is the base branch.
             scripts/detect-macos-need.sh HEAD^1 HEAD
