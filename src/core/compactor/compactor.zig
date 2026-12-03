@@ -268,7 +268,7 @@ fn turnsFrom(arena: Allocator, history: []const types.HistoryTurn, append_messag
         var projected = messages.items;
         var user: []const u8 = "";
         if (projected.len > 0 and projected[0].role == .user and projected[0].context_origin == .user_turn and !projected[0].restored_steering) {
-            user = projected[0].content orelse "";
+            user = try userTurnText(arena, projected[0]);
             projected = projected[1..];
         }
         var items: std.ArrayList(summarize.Item) = .empty;
@@ -285,6 +285,34 @@ fn legacyEarlier(arena: Allocator, store: ?Store, summary: []const u8) !?summari
     const ref = checkpoint.legacyStateRef(summary) orelse return null;
     const bytes = try records.readExact(arena, store orelse return null, ref.handle, ref.bytes) orelse return null;
     return checkpoint.parseLegacyState(arena, ref, bytes);
+}
+
+/// The text a user turn contributes to the summary. The attachments are folded
+/// in as a bounded note: a user message can be only an image, and dropping it
+/// would leave a turn the summary cannot explain while the conversation still
+/// refers to what was shown.
+fn userTurnText(arena: Allocator, message: types.ChatMessage) ![]const u8 {
+    const content = message.content orelse "";
+    if (message.images.len == 0) return content;
+    var out: std.Io.Writer.Allocating = .init(arena);
+    if (content.len > 0) {
+        try out.writer.writeAll(content);
+        try out.writer.writeByte('\n');
+    }
+    try out.writer.writeAll("[the user attached");
+    for (message.images, 0..) |image, index| {
+        if (index == 0) {
+            try out.writer.writeAll(" ");
+        } else {
+            try out.writer.writeAll(", ");
+        }
+        try out.writer.print("image #{d} ({s})", .{ index + 1, image.media_type });
+        if (image.path.len > 0) {
+            try out.writer.print(" named {s}", .{image.path});
+        }
+    }
+    try out.writer.writeAll("]");
+    return out.toOwnedSlice();
 }
 
 fn appendItems(arena: Allocator, items: *std.ArrayList(summarize.Item), message: types.ChatMessage) !void {
