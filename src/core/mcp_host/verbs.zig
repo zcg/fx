@@ -670,6 +670,10 @@ fn writeRow(w: *Writer, row: [4][]const u8, widths: [3]usize) !void {
 fn writeListJson(w: *Writer, statuses: []const Status, p: Paths) !void {
     var jw: std.json.Stringify = .{ .writer = w };
     try jw.beginObject();
+    // The same shape its own usage error reports, so a script can
+    // dispatch on one `kind` for this verb.
+    try jw.objectField("kind");
+    try jw.write("mcp_list");
     try jw.objectField("servers");
     try jw.beginArray();
     for (statuses) |s| {
@@ -728,24 +732,26 @@ fn findStatus(statuses: []const Status, name: []const u8) ?Status {
 }
 
 fn show(c: Context, arena: Allocator, name: []const u8, json: bool) !u8 {
-    const host = (try c.hosts.get(c.hosts.context, null)) orelse return missing(c, arena, name);
+    const host = (try c.hosts.get(c.hosts.context, null)) orelse return missingShown(c, arena, name, json);
     defer c.hosts.release(c.hosts.context, host);
     try writeNotes(c, host);
-    const server = findServer(host, name) orelse return missing(c, arena, name);
+    const server = findServer(host, name) orelse return missingShown(c, arena, name, json);
     const tools: []runtime_mod.Tool = switch (host.runtime.tools(arena, name, c.cancel) catch |err| switch (err) {
         error.Held => runtime_mod.ToolsResult{ .tools = &.{} },
         else => return err,
     }) {
         .tools => |t| t,
         .needs_login, .failed => &.{},
-        .unknown_server => return missing(c, arena, name),
+        .unknown_server => return missingShown(c, arena, name, json),
     };
     // A reload may have taken it out since: the host takes changes in place.
-    const status = findStatus(try host.runtime.statuses(arena), name) orelse return missing(c, arena, name);
+    const status = findStatus(try host.runtime.statuses(arena), name) orelse return missingShown(c, arena, name, json);
     const p = try paths(c, arena);
     if (json) {
         var jw: std.json.Stringify = .{ .writer = c.out };
         try jw.beginObject();
+        try jw.objectField("kind");
+        try jw.write("mcp_show");
         try writeStatusFields(&jw, status, p);
         try jw.objectField("version");
         try jw.write(status.version);
@@ -804,6 +810,31 @@ fn show(c: Context, arena: Allocator, name: []const u8, json: bool) !u8 {
 fn missing(c: Context, arena: Allocator, name: []const u8) !u8 {
     try c.err.print("No MCP server named {s}. {s} list shows them.\n", .{ try safe(arena, name), c.surface.prog() });
     return 1;
+}
+
+/// `show --json` reports a server that is not configured as the JSON
+/// other fx commands print for a failure, on stdout, so a script that
+/// asked for JSON reads why it failed instead of an empty stdout.
+fn missingJson(c: Context, arena: Allocator, name: []const u8) !u8 {
+    const safe_name = try safe(arena, name);
+    var jw: std.json.Stringify = .{ .writer = c.out };
+    try jw.beginObject();
+    try jw.objectField("kind");
+    try jw.write("mcp_show");
+    try jw.objectField("error");
+    try jw.write(try std.mem.concat(arena, u8, &.{ "No MCP server named ", safe_name, ". ", c.surface.prog(), " list shows them." }));
+    try jw.objectField("code");
+    try jw.write("UnknownMcpServer");
+    try jw.endObject();
+    try c.out.writeByte('\n');
+    return 1;
+}
+
+/// The refusal for a `show` that names no configured server, in the shape
+/// the caller asked for.
+fn missingShown(c: Context, arena: Allocator, name: []const u8, json: bool) !u8 {
+    if (json and c.surface == .cli) return missingJson(c, arena, name);
+    return missing(c, arena, name);
 }
 
 fn findServer(host: *Host, name: []const u8) ?@import("config.zig").Server {
