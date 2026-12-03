@@ -98,8 +98,10 @@ jobs:
   # same commit, named by SHA and not by branch: `Build & Test` covers the Linux
   # gate, `Shellcheck` the shell scripts, `E2E (deterministic)` and
   # `Startup Latency` the behavior and budget, and `macOS arm64` the platform
-  # check. A skipped or failed check keeps the release from publishing while
-  # still allowing a manual dispatch to validate.
+  # check. Only `success` publishes: a check that reported `skipped` did not run,
+  # so it proves nothing about this commit and blocks the release exactly as a
+  # failure does. A manual dispatch still runs check-version alone, so a release
+  # that is not ready can be validated without publishing.
   ci-gate:
     needs: check-version
     if: needs.check-version.outputs.publish == 'true'
@@ -135,7 +137,7 @@ jobs:
               echo "$name: $status $conclusion"
               if [ "$status" != "completed" ]; then
                 pending=1
-              elif [ "$conclusion" != "success" ] && [ "$conclusion" != "skipped" ]; then
+              elif [ "$conclusion" != "success" ]; then
                 failed+=("$name=$conclusion")
               fi
             done
