@@ -188,12 +188,16 @@ pub fn build(b: *std.Build) void {
         // Tests launch the installed fx binary, and the session boundary test
         // walks the source tree.
         // The session manager's own tests, as fx compiles it (no hooks).
-        const session_manager_tests = b.addTest(.{ .root_module = session_manager });
+        const session_manager_tests = b.addTest(.{
+            .root_module = session_manager,
+            .filters = if (test_filter) |filter| &.{filter} else &.{},
+        });
 
         const run_session_manager_tests = b.addRunArtifact(session_manager_tests);
         // And with its fault and trace hooks, whose tests fx's build leaves out.
         const session_manager_hook_tests = b.addTest(.{
             .root_module = sessionManagerModule(b, target, optimize, null, true, fuzz_corpora),
+            .filters = if (test_filter) |filter| &.{filter} else &.{},
         });
         session_manager_hook_tests.root_module.sanitize_thread = sanitize_thread;
         if (sanitize_thread and target.result.os.tag == .linux and
