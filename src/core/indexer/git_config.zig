@@ -549,6 +549,82 @@ pub const IgnoreSettings = struct {
     invalid: []const []const u8,
 };
 
+/// Settings that make git run a program named by configuration. A repository's
+/// own config decides what these name, so a command git runs without fx looking
+/// at it could start the program the repository chose instead of the command
+/// fx read. Returned keys are lowercase `section.name` or
+/// `section.subsection.name`; memory belongs to `arena`.
+pub fn programSettingNames(arena: Allocator, loaded: Loaded) Allocator.Error![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    for (loaded.entries) |loaded_entry| {
+        const entry = loaded_entry.entry;
+        if (!entryPicksProgram(&entry)) continue;
+        const name = if (entry.subsection) |subsection|
+            try std.mem.concat(arena, u8, &.{ entry.section, ".", subsection, ".", entry.name })
+        else
+            try std.mem.concat(arena, u8, &.{ entry.section, ".", entry.name });
+        var known = false;
+        for (names.items) |existing| {
+            if (std.mem.eql(u8, existing, name)) {
+                known = true;
+                break;
+            }
+        }
+        if (!known) try names.append(arena, name);
+    }
+    return names.toOwnedSlice(arena);
+}
+
+/// Whether this config entry, when set, would have git run a program or read a
+/// command from configuration: hooks, fsmonitor, diff and filter drivers, a
+/// signature verifier, ssh and remote-pack transports, an alias shell command,
+/// include and includeIf (which load more such keys), and credential helpers.
+/// Every name here is a setting git hands to a shell or to exec, so a command fx
+/// runs without review cannot be trusted while one is set in the repository's
+/// own config.
+fn entryPicksProgram(entry: *const Entry) bool {
+    const section = entry.section;
+    const name = entry.name;
+    if (std.mem.eql(u8, section, "alias")) return true;
+    if (std.mem.eql(u8, section, "include")) return std.mem.eql(u8, name, "path");
+    if (std.mem.eql(u8, section, "core")) {
+        return std.mem.eql(u8, name, "fsmonitor") or
+            std.mem.eql(u8, name, "hookspath") or
+            std.mem.eql(u8, name, "sshcommand") or
+            std.mem.eql(u8, name, "alternaterefscommand") or
+            std.mem.eql(u8, name, "gitproxy") or
+            std.mem.eql(u8, name, "editor") or
+            std.mem.eql(u8, name, "pager") or
+            std.mem.eql(u8, name, "askpass");
+    }
+    if (std.mem.eql(u8, section, "diff")) {
+        return std.mem.eql(u8, name, "command") or
+            std.mem.eql(u8, name, "textconv");
+    }
+    if (std.mem.eql(u8, section, "filter")) {
+        return std.mem.eql(u8, name, "clean") or
+            std.mem.eql(u8, name, "smudge") or
+            std.mem.eql(u8, name, "process");
+    }
+    if (std.mem.eql(u8, section, "merge")) return std.mem.eql(u8, name, "driver");
+    if (std.mem.eql(u8, section, "gpg")) {
+        return std.mem.eql(u8, name, "program") or
+            std.mem.eql(u8, name, "sshprogram");
+    }
+    if (std.mem.eql(u8, section, "credential")) return std.mem.eql(u8, name, "helper");
+    if (std.mem.eql(u8, section, "remote")) {
+        return std.mem.eql(u8, name, "uploadpack") or
+            std.mem.eql(u8, name, "receivepack") or
+            std.mem.eql(u8, name, "vcs");
+    }
+    if (std.mem.eql(u8, section, "url")) {
+        return std.mem.eql(u8, name, "insteadof") or
+            std.mem.eql(u8, name, "pushinsteadof");
+    }
+    if (std.mem.eql(u8, section, "submodule")) return std.mem.eql(u8, name, "update");
+    return false;
+}
+
 /// Settings that shape ignore decisions and index parsing, from config
 /// loaded in `values` mode. Memory belongs to `arena`.
 pub fn ignoreSettings(arena: Allocator, loaded: Loaded, context: *const Context) Allocator.Error!IgnoreSettings {

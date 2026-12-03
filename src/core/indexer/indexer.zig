@@ -52,12 +52,18 @@ pub const RepoFilters = struct {
     git_dir: ?[]const u8,
     /// Filter driver names with a `clean`, `smudge` or `process` command.
     names: []const []const u8,
+    /// Settings in the repository's own config that make git run a program
+    /// named by that config, such as `core.fsmonitor`, `core.sshCommand` or
+    /// `remote.origin.uploadpack`. Empty for an ordinary repository.
+    program_settings: []const []const u8,
 
     /// Frees memory owned by the allocator passed to `repoFilters`.
     pub fn deinit(self: RepoFilters, alloc: Allocator) void {
         if (self.git_dir) |git_dir| alloc.free(git_dir);
         for (self.names) |name| alloc.free(name);
         alloc.free(self.names);
+        for (self.program_settings) |name| alloc.free(name);
+        alloc.free(self.program_settings);
     }
 };
 
@@ -92,6 +98,7 @@ pub fn repoFilters(alloc: Allocator, workspace_root: []const u8) RepoFiltersErro
     }
 
     const names = try git_config.filterDriverNames(arena, loaded);
+    const program_settings = try git_config.programSettingNames(arena, loaded);
     const git_dir: ?[]const u8 = if (found) |repository| try alloc.dupe(u8, repository.git_dir) else null;
     errdefer if (git_dir) |path| alloc.free(path);
     const owned = try alloc.alloc([]const u8, names.len);
@@ -104,7 +111,19 @@ pub fn repoFilters(alloc: Allocator, workspace_root: []const u8) RepoFiltersErro
         owned[copied] = try alloc.dupe(u8, name);
         copied += 1;
     }
-    return .{ .git_dir = git_dir, .names = owned };
+    const owned_programs = try alloc.alloc([]const u8, program_settings.len);
+    var programs_copied: usize = 0;
+    errdefer {
+        for (owned[0..copied]) |name| alloc.free(name);
+        alloc.free(owned);
+        for (owned_programs[0..programs_copied]) |name| alloc.free(name);
+        alloc.free(owned_programs);
+    }
+    for (program_settings) |name| {
+        owned_programs[programs_copied] = try alloc.dupe(u8, name);
+        programs_copied += 1;
+    }
+    return .{ .git_dir = git_dir, .names = owned, .program_settings = owned_programs };
 }
 
 test {
@@ -154,6 +173,10 @@ test "repoFilters returns the repository and its drivers and fails closed on unr
     try std.testing.expectEqualStrings(expected_git_dir, filters.git_dir.?);
     try std.testing.expectEqual(@as(usize, 1), filters.names.len);
     try std.testing.expectEqualStrings("x", filters.names[0]);
+    // The filter driver is a program the repository named, so it is also
+    // reported as a setting that makes git run one.
+    try std.testing.expectEqual(@as(usize, 1), filters.program_settings.len);
+    try std.testing.expectEqualStrings("filter.x.clean", filters.program_settings[0]);
 
     const bad = try std.Io.Dir.path.join(alloc, &.{ root, "bad" });
     defer alloc.free(bad);

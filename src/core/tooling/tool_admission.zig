@@ -8,6 +8,8 @@ const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const command_effect = @import("../shell_command/command_effect.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
+const safe_git = @import("../shell_command/safe_git.zig");
+const indexer = @import("../indexer/indexer.zig");
 const file_mutation = @import("file_mutation.zig");
 const file_mutation_contract = @import("file_mutation_contract.zig");
 const image_attachments = @import("../images/image_attachments.zig");
@@ -151,6 +153,13 @@ pub fn callUsesCommandAuthority(
     const tool = registry.lookup(call.name) orelse return false;
     if (tool.executor_kind == .run_command) return true;
     const expected_action = tool.captured_command_action orelse return false;
+    // A tool that can say how it will decode the call decides this, so a
+    // command the decoder repairs out of another field still gets command
+    // authority instead of the ordinary authority its raw action names.
+    if (tool.classify_action_fn) |classify| {
+        const named = classify(arena, call.arguments_json) orelse return false;
+        return std.mem.eql(u8, named, expected_action);
+    }
     const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
     const action = tool_args.optionalStringArg(args, "action") orelse return false;
     return std.mem.eql(u8, action, expected_action);
@@ -1250,7 +1259,8 @@ fn resolveOrdinaryPermissionOutcome(
                     arena,
                     command.command,
                     false,
-                ))
+                ) and
+                !try repoConfigRunsProgram(arena, command))
             {
                 return shellPermissionOutcome(
                     command,
@@ -2109,6 +2119,34 @@ fn withShellGrantEpoch(
         else => {},
     };
     return bound;
+}
+
+/// Whether the repository containing the command's working directory has a
+/// setting that makes git run a program named by that config. A command fx
+/// would otherwise run without review stops being review-free there, because
+/// git would read the repository's config and could run what it names instead
+/// of what fx read. Reading the config is data only: this never starts a process.
+fn repoConfigRunsProgram(
+    alloc: Allocator,
+    command: command_admission.CommandContext,
+) !bool {
+    if (!try command_effect.runsGitRepoConfig(alloc, command.command)) return false;
+    var filters = indexer.repoFilters(alloc, command.resolved_cwd) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // Unreadable or malformed repository config is not a reason to run
+        // without review.
+        error.RepoConfigUnavailable => return true,
+    };
+    defer filters.deinit(alloc);
+    if (filters.program_settings.len == 0) return false;
+    for (filters.program_settings) |name| {
+        debug_trace.logf(
+            "permission",
+            "event=auto_review_required reason=repository_program_setting setting={s}",
+            .{name},
+        );
+    }
+    return true;
 }
 
 fn shellPermissionOutcome(

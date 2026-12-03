@@ -49,6 +49,42 @@ pub fn knownReversibleAutoCommand(
     return true;
 }
 
+/// Whether `command` names a `git` program whose execution depends on the
+/// repository's own config. `git status`, `git fetch`, `git log` and the rest
+/// read that config in any environment, so a repository-scope setting that names
+/// a program (`core.fsmonitor`, `core.sshCommand`, `remote.*.uploadpack`) runs
+/// instead of the command fx read. `safe_git` turns those settings off for the
+/// git it runs itself; a command fx is about to run without review must not skip
+/// that, so it has to ask this.
+pub fn runsGitRepoConfig(
+    alloc: std.mem.Allocator,
+    command: []const u8,
+) std.mem.Allocator.Error!bool {
+    var argv = command_lex.tokenize_argv(alloc, std.mem.trim(u8, command, " \t")) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    defer argv.deinit(alloc);
+    var stage_start: usize = 0;
+    var index: usize = 0;
+    while (index <= argv.tokens.len) : (index += 1) {
+        const at_end = index == argv.tokens.len;
+        if (!at_end and !isStageSeparator(argv.tokens[index])) continue;
+        const stage = argv.tokens[stage_start..index];
+        stage_start = index + 1;
+        if (stage.len == 0) continue;
+        const executable = stage[0].value;
+        if (std.mem.eql(u8, executable, "git")) return true;
+        if (std.mem.findScalarLast(u8, executable, '/')) |slash| {
+            if (std.mem.eql(u8, executable[slash + 1 ..], "git")) return true;
+        }
+        if (std.mem.findScalarLast(u8, executable, '\\')) |backslash| {
+            if (std.mem.eql(u8, executable[backslash + 1 ..], "git")) return true;
+        }
+    }
+    return false;
+}
+
 /// The `&&` between two stages. Only a bare `&&` separates commands: the
 /// shell passes a quoted or escaped one, such as `'&&'` or `\&\&`, to the
 /// command as an argument, so it is one here too.

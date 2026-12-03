@@ -40,6 +40,10 @@ pub const Ready = struct {
     executable: []const u8,
     /// Filter drivers defined by repository-scope config.
     filter_names: []const []const u8,
+    /// Repository-scope settings that would make git run a program named by
+    /// that config. `prepare` reports them; the caller decides what a command
+    /// that fx would otherwise run without review may do with them.
+    program_settings: []const []const u8 = &.{},
 };
 
 pub const Prepared = union(enum) {
@@ -101,7 +105,11 @@ pub fn prepareWith(arena: Allocator, cwd: []const u8, checks: CheckRunner) Check
         .too_old => return refuse(.git_too_old, cwd),
         .unknown => return refuse(.git_version_unknown, cwd),
     }
-    const ready: Ready = .{ .executable = executable, .filter_names = filters.names };
+    const ready: Ready = .{
+        .executable = executable,
+        .filter_names = filters.names,
+        .program_settings = filters.program_settings,
+    };
     if (!try sameRepository(arena, ready, cwd, filters.git_dir, checks)) return refuse(.repository_mismatch, cwd);
     return .{ .ready = ready };
 }
