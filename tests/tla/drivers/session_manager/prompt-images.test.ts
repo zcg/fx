@@ -12,12 +12,13 @@
 import { expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { artifacts, binary, testEnvironment, worktree } from "../lib/context";
+import { artifacts, binary, targetModule, testEnvironment, worktree } from "../lib/context";
 import { runTlc, sha256File, TLA_ROOT } from "../lib/tlc";
+import { ignoresFileModes } from "../../../e2e/file-modes";
 
 const { fakeGatewayTitleDefault, TITLE_GENERATION_MARKER } = await import(join(worktree, "tests", "e2e", "tmux-helpers.ts"));
 const { solidPng } = await import(join(worktree, "tests", "e2e", "fixtures", "image-encoding.ts"));
-const { copyV1Fixture } = await import(join(worktree, "tests", "e2e", "saved-sessions.ts"));
+const { copyV1Fixture, parseEndedJsonlLines } = await targetModule("saved-sessions.ts");
 
 const TIMEOUT = 60_000;
 // Tagged for image input, so images go to the model inline.
@@ -132,8 +133,8 @@ function observeRequest(body: string, s: string, asked: string[], sessionDir: st
 /// The session's user item `at`, the last by default: each image by how the
 /// item keeps it, and the blobs the item lists.
 function observeWrite(sessionDir: string, s: string, label: (d: string) => string, at = -1): Line {
-  const items = readFileSync(join(sessionDir, "log.jsonl"), "utf8").split("\n").filter(Boolean)
-    .map(line => JSON.parse(line)).filter(line => line.kind === "item" && line.type === "user");
+  const records: any[] = parseEndedJsonlLines(readFileSync(join(sessionDir, "log.jsonl"), "utf8"));
+  const items = records.filter(line => line.kind === "item" && line.type === "user");
   const item = items.at(at);
   const refs: string[] = [], inline: string[] = [];
   for (const image of item.data.images as Array<Record<string, any>>) {
@@ -187,7 +188,7 @@ test("prompt images become blobs the notes name, across a resume (D89)", async (
   }
 }, TIMEOUT * 3);
 
-test("an image the session cannot save stays inline with no note, and a saved one keeps its note (D89)", async () => {
+test.skipIf(ignoresFileModes())("an image the session cannot save stays inline with no note, and a saved one keeps its note (D89)", async () => {
   const f = fixture("refused");
   try {
     const a = f.image("a.png", 20, 10), c = f.image("c.png", 12, 12);

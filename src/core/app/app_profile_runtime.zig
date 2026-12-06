@@ -174,11 +174,19 @@ pub const LaunchCompletion = struct {
         // A named effort keeps its label inline, so it is copied from here.
         const effort_value = defaults.effort_override orelse entry.effort orelse defaults.effort;
         const effort = try cellText(arena, effort_value.displayLabel(), 16);
+        const source_text = switch (entry.source) {
+            .project => "project",
+            .mod => if (entry.mod_name) |mod_name| blk: {
+                const raw = try arena.print("mod {s}", .{mod_name});
+                break :blk try cellText(arena, raw, 32);
+            } else "mod",
+            .home, .builtin => "",
+        };
         return .{
             model,
             effort,
             toolsText(entry),
-            if (entry.source == .project) "project" else "",
+            source_text,
         };
     }
 
@@ -281,6 +289,11 @@ test "a launch row shows the overrides fx started with, and a profile's control 
     const overridden = try LaunchCompletion.rowOf(arena, entry, .{ .model = "openai/gpt-5", .model_override = "openai/gpt-5.4-mini", .effort_override = .literal("low") });
     try std.testing.expectEqualStrings("gpt-5.4-mini", overridden[0]);
     try std.testing.expectEqualStrings("low", overridden[1]);
+    try std.testing.expectEqualStrings("project", overridden[3]);
+
+    const mod_entry: profiles.Entry = .{ .name = "m", .description = "", .source = .mod, .mod_name = "alpha" };
+    const mod_row = try LaunchCompletion.rowOf(arena, mod_entry, .{ .model = "openai/gpt-5" });
+    try std.testing.expectEqualStrings("mod alpha", mod_row[3]);
 }
 
 test "launch completion lists profiles only while the composer holds /launch" {
@@ -395,6 +408,7 @@ pub fn Runtime(comptime App: type) type {
         /// Traces how `agent`'s profile resolved: its ignored keys, prompt,
         /// and tools.
         pub fn reportProfile(app: *App, agent: *AppAgent, label: []const u8) !void {
+            if (!debug_trace.isScopeEnabled("profile")) return;
             const held = &agent.profile;
             for (held.profile.ignored) |ignored| {
                 debug_trace.eventf("profile", "profile_key_ignored", .{}, "name={s} key={s} reason={s}", .{
@@ -412,10 +426,11 @@ pub fn Runtime(comptime App: type) type {
                     try names.appendSlice(app.alloc, tool.name);
                 }
             } else try names.append(app.alloc, '*');
-            debug_trace.eventf("profile", "profile_resolved", .{}, "agent={s} name={s} source={s} prompt={s} tools={s}", .{
+            debug_trace.eventf("profile", "profile_resolved", .{}, "agent={s} name={s} source={s} mod={s} prompt={s} tools={s}", .{
                 label,
                 held.profile.name,
                 @tagName(held.profile.source),
+                held.profile.mod_name orelse "",
                 if (held.system_prompt == null) "fx" else @tagName(held.profile.prompt_mode),
                 names.items,
             });
@@ -456,4 +471,42 @@ test "a limited launch listing keeps the default profile first" {
     try std.testing.expect(std.mem.find(u8, completion.entries[0].description.?, "list limited") != null);
     // Builtins remain usable even when no folder entries can be read.
     try std.testing.expectEqual(@as(usize, 3), completion.entries.len);
+}
+
+test "reportProfile skips allocation when profile scope is disabled or filtered out" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+
+    const FakeApp = struct {
+        alloc: std.mem.Allocator,
+        main_agent: agents.Agent = .{},
+    };
+    const Rt = Runtime(FakeApp);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+
+    var failing_app: FakeApp = .{ .alloc = std.testing.failing_allocator };
+    try Rt.reportProfile(&failing_app, &failing_app.main_agent, "main");
+
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "mcp");
+    try Rt.reportProfile(&failing_app, &failing_app.main_agent, "main");
+    debug_trace.shutdown();
+    const filtered_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(filtered_trace);
+    try std.testing.expectEqualStrings("", filtered_trace);
+
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "profile");
+    var ok_app: FakeApp = .{ .alloc = alloc };
+    try Rt.reportProfile(&ok_app, &ok_app.main_agent, "main");
+    debug_trace.shutdown();
+    const enabled_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(enabled_trace);
+    try std.testing.expect(std.mem.find(u8, enabled_trace, "[profile] event=profile_resolved agent=main name=main ") != null);
 }

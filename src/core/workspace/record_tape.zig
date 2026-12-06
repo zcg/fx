@@ -1,6 +1,7 @@
 //! FX_RECORD tape writer and replay reader.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
@@ -125,6 +126,7 @@ pub const StartFailure = error{
     RecordingFileTooBig,
     RecordingAccessDenied,
     RecordingReadOnly,
+    RecordingPathUnsafe,
 };
 
 pub fn startFailure(err: anyerror) StartFailure {
@@ -135,6 +137,8 @@ pub fn startFailure(err: anyerror) StartFailure {
         // the terminal's privacy settings.
         error.AccessDenied, error.PermissionDenied => error.RecordingAccessDenied,
         error.ReadOnlyFileSystem => error.RecordingReadOnly,
+        // The path is a FIFO, a device, a folder, or a link that is not a regular file.
+        error.DurablePathUnsafe => error.RecordingPathUnsafe,
         else => error.RecordingStartFailed,
     };
 }
@@ -216,7 +220,7 @@ fn configureAutomatic(
         var random_bytes: [6]u8 = undefined;
         io_mod.getIo().random(&random_bytes);
         const random_hex = std.fmt.bytesToHex(random_bytes, .lower);
-        const path = try alloc.print("{s}/fx-record-{d}-{s}.fxtape", .{ root, nowMs(), random_hex });
+        const path = try fmt_rt.allocPrint(alloc, "{s}/fx-record-{d}-{s}.fxtape", .{ root, nowMs(), random_hex });
         defer alloc.free(path);
 
         configureWithOptions(alloc, path, initial_cols, initial_rows, fx_version, true, true, show_inline_notice) catch |err| switch (err) {
@@ -271,6 +275,15 @@ fn configureWithOptions(
 
 fn openTape(path: []const u8, exclusive: bool, private: bool) !std.Io.File {
     const zio = io_mod.getIo();
+    if (!exclusive) {
+        // The append open never waits on a FIFO and refuses anything that is not a
+        // regular file. The tape then starts empty, as a truncating create would.
+        var file = try io_mod.openRegularFileForAppendAbsolute(path, .follow);
+        errdefer file.close(zio);
+        try file.setLength(zio, 0);
+        return file;
+    }
+    // Exclusive: O_CREAT|O_EXCL refuses an existing path, a FIFO included, without opening it.
     if (std.Io.Dir.path.isAbsolute(path)) {
         if (private) {
             return std.Io.Dir.createFileAbsolute(zio, path, .{
@@ -1034,4 +1047,62 @@ test "an unusable recording path stops a debug recording, and a plain one runs o
 
     io_mod.setEnvironMap(&debug);
     try testing.expect(std.meta.isError(configureFromEnv(alloc, 80, 24, "vtest")));
+}
+
+test "explicit recording refuses a FIFO with no reader instead of blocking" {
+    const alloc = testing.allocator;
+    io_mod.resetEnvironForTest();
+    defer io_mod.resetEnvironForTest();
+    const fifo_c = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const path = try std.Io.Dir.path.join(alloc, &.{ dir, "tape.fxtape" });
+    defer alloc.free(path);
+    const path_z = try alloc.allocSentinel(u8, path.len, 0);
+    defer alloc.free(path_z);
+    @memcpy(path_z, path);
+    try testing.expectEqual(@as(c_int, 0), fifo_c.mkfifo(path_z, 0o600));
+
+    shutdown();
+    defer shutdown();
+    // The explicit FX_RECORD path is non-exclusive and not private. Opening a
+    // FIFO with no reader used to block here forever; it must be refused at once.
+    try testing.expectError(error.DurablePathUnsafe, configure(alloc, path, 80, 24, "vtest"));
+    try testing.expect(!state.enabled);
+}
+
+test "a FIFO named by FX_RECORD fails a strict start as RecordingPathUnsafe" {
+    const alloc = testing.allocator;
+    io_mod.resetEnvironForTest();
+    defer io_mod.resetEnvironForTest();
+    const fifo_c = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const path = try std.Io.Dir.path.join(alloc, &.{ dir, "strict.fxtape" });
+    defer alloc.free(path);
+    const path_z = try alloc.allocSentinel(u8, path.len, 0);
+    defer alloc.free(path_z);
+    @memcpy(path_z, path);
+    try testing.expectEqual(@as(c_int, 0), fifo_c.mkfifo(path_z, 0o600));
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("FX_RECORD", path);
+    try env.put("FX_DEBUG_RECORD", "1");
+    io_mod.setEnvironMap(&env);
+
+    shutdown();
+    defer shutdown();
+    // FX_DEBUG_RECORD makes the start strict, so the refusal reaches the caller.
+    // startFailure is what app_lifecycle maps it through for the startup message.
+    try testing.expectError(error.DurablePathUnsafe, configureFromEnv(alloc, 80, 24, "vtest"));
+    try testing.expect(startFailure(error.DurablePathUnsafe) == error.RecordingPathUnsafe);
 }

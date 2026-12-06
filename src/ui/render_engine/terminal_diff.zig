@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const types = @import("../../core/shared/types.zig");
 const ui_terminal = @import("../terminal/terminal.zig");
+const shared_theme = @import("../../core/shared/theme.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 /// Appends one line to a diagnostic file, without depending on `FX_TRACE`.
 ///
@@ -84,6 +85,11 @@ pub const FrameSinkWriteResultOps = struct {
 pub const FrameSink = struct {
     ctx: *anyopaque,
     write_frame: *const fn (ctx: *anyopaque, metrics: *Metrics, bytes: []const u8) FrameSinkWriteResult,
+    /// Owes a cut frame's cleanup that a busy terminal did not take: the sink
+    /// writes it after the bytes it already owes and before any later byte,
+    /// never in place of them (`transcript/io.zig` OwedBytes). False when the
+    /// sink cannot keep it; null for a sink that never does.
+    owe_bytes: ?*const fn (ctx: *anyopaque, bytes: []const u8) bool = null,
 };
 
 pub const FrameTerminalTransition = union(enum) {
@@ -106,10 +112,24 @@ pub const FrameReset = enum {
     none,
     clear,
     ris,
+    ris_without_paste_events,
 
     pub fn fromPlan(reset_terminal: bool, history_reset_uses_ris: bool) FrameReset {
+        return fromPlanWithPasteEvents(reset_terminal, history_reset_uses_ris, true);
+    }
+
+    pub fn fromPlanWithPasteEvents(
+        reset_terminal: bool,
+        history_reset_uses_ris: bool,
+        paste_events_enabled: bool,
+    ) FrameReset {
         if (!reset_terminal) return .none;
-        return if (history_reset_uses_ris) .ris else .clear;
+        if (!history_reset_uses_ris) return .clear;
+        return if (paste_events_enabled) .ris else .ris_without_paste_events;
+    }
+
+    fn isRis(self: FrameReset) bool {
+        return self == .ris or self == .ris_without_paste_events;
     }
 };
 pub const FrameCommitInput = struct {
@@ -118,6 +138,7 @@ pub const FrameCommitInput = struct {
     repaint_window: paint_plan.FrameRepaintWindow,
     synchronized_update: bool,
     history_reset_uses_ris: bool = false,
+    paste_events_enabled: bool = true,
     scroll_plan: frame_scroll_plan.FrameScrollPlan,
     document_append: frame_scroll_plan.FrameDocumentAppend = .{},
     terminal_transition: FrameTerminalTransition = .none,
@@ -137,6 +158,7 @@ pub const TerminalMovementSegment = struct {
     start: usize = 0,
     end: usize = 0,
     scroll_rows: u16 = 0,
+    skip: ?WireSkip = null,
 
     pub fn hasBytes(self: TerminalMovementSegment) bool {
         return self.end > self.start;
@@ -147,9 +169,83 @@ pub const TerminalMovementSegment = struct {
             .start = base + self.start,
             .end = base + self.end,
             .scroll_rows = self.scroll_rows,
+            .skip = if (self.skip) |gap| gap.absolute(base) else null,
         };
     }
 };
+
+/// Wire bytes `start..end`: the first `rows` row advances of a reset replay
+/// document that ends at `document_end` (`frame_scroll_plan.DocumentSkip`).
+pub const WireSkip = struct {
+    start: usize,
+    end: usize,
+    document_end: usize,
+    rows: u16,
+    resume_bytes: []const u8,
+
+    fn absolute(self: WireSkip, base: usize) WireSkip {
+        return .{
+            .start = base + self.start,
+            .end = base + self.end,
+            .document_end = base + self.document_end,
+            .rows = self.rows,
+            .resume_bytes = self.resume_bytes,
+        };
+    }
+};
+
+/// Feeds `bytes[start..end]` into `grid`, a grid with no scrollback, and
+/// leaves it as feeding every byte would. When the range holds the whole
+/// document of `skip`, the skipped rows are not fed: the grid makes their
+/// row advances without writing them (`Grid.skipRowAdvances`) and takes the
+/// presentation after them from `resume_bytes`. Only the cells of the rows
+/// up to the cursor then differ from a full feed, and the document's rows
+/// after the skip scroll all of them off: there are at least a screen of
+/// them (`documentWireSkip`), and a cut-off range never skips. Test builds
+/// also feed every byte into a copy and fail when the two differ.
+fn feedWithSkip(
+    grid: *vt_emulator.Grid,
+    bytes: []const u8,
+    start: usize,
+    end: usize,
+    skip: ?WireSkip,
+    stats: *vt_emulator.FeedStats,
+) !void {
+    const gap = skip orelse return grid.feedWithStats(bytes[start..end], stats);
+    if (gap.start < start or gap.document_end > end) return grid.feedWithStats(bytes[start..end], stats);
+
+    var oracle: ?vt_emulator.Grid = if (builtin.is_test) try grid.duplicate(grid.alloc) else null;
+    defer if (oracle) |*copy| copy.deinit();
+    var oracle_stats = stats.*;
+    if (oracle) |*copy| {
+        const counted = vt_emulator.test_fed_bytes;
+        defer vt_emulator.test_fed_bytes = counted;
+        try copy.feedWithStats(bytes[start..end], &oracle_stats);
+    }
+
+    try grid.feedWithStats(bytes[start..gap.start], stats);
+    if (canSkipDocumentRows(grid.*)) {
+        grid.skipRowAdvances(gap.rows, stats);
+        try grid.feedWithStats(gap.resume_bytes, stats);
+        try grid.feedWithStats(bytes[gap.end..end], stats);
+    } else {
+        try grid.feedWithStats(bytes[gap.start..end], stats);
+    }
+
+    if (oracle) |copy| {
+        if (!grid.sameVisibleState(copy) or !std.meta.eql(stats.*, oracle_stats)) return error.DocumentSkipMismatch;
+    }
+}
+
+/// Whether `grid` stands where a `DocumentSkip` starts: between sequences,
+/// at column 1 with the default presentation, wrapping as the document's
+/// rows were counted, in a scroll region that is the whole screen, so every
+/// row it leaves behind scrolls off.
+fn canSkipDocumentRows(grid: vt_emulator.Grid) bool {
+    return grid.appliesNextByteAtOnce() and grid.cursor_col == 1 and !grid.pending_wrap and
+        grid.autowrap and grid.current_style.eql(.{}) and
+        grid.scroll_top == 1 and grid.scroll_bottom == grid.rows;
+}
 
 pub const TerminalMovementSegments = struct {
     terminal_transition: TerminalMovementSegment = .{},
@@ -238,7 +334,7 @@ pub const PreparedTerminalMovement = struct {
             !std.meta.eql(self.scroll_rows, expected_rows) or
             !std.meta.eql(self.terminal_transition, terminal_transition) or
             self.reset != reset or
-            (self.reset == .ris) != (self.sync_prefix_offset > 0) or
+            self.reset.isRis() != (self.sync_prefix_offset > 0) or
             self.sync_prefix_offset > self.bytes.len or
             (self.hasDocumentAppend() and self.sync_prefix_offset > self.document_append_start) or
             self.reset_replay != reset_replay or
@@ -337,6 +433,8 @@ pub const FrameCommitResult = struct {
 const CleanupState = enum {
     none,
     complete,
+    /// The sink keeps the part the terminal did not take, and writes it first.
+    owed,
     failed,
 };
 
@@ -422,7 +520,11 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
     if (input.document_append.reset_replay and !input.surface.plan.reset_terminal) {
         return error.InvalidFrameScrollPlan;
     }
-    const reset = FrameReset.fromPlan(input.surface.plan.reset_terminal, input.history_reset_uses_ris);
+    const reset = FrameReset.fromPlanWithPasteEvents(
+        input.surface.plan.reset_terminal,
+        input.history_reset_uses_ris,
+        input.paste_events_enabled,
+    );
     var local_movement: ?PreparedTerminalMovement = null;
     defer if (local_movement) |*movement| movement.deinit(alloc);
     const movement = if (input.prepared_movement) |prepared|
@@ -485,7 +587,8 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
         terminal_scroll_rows == 0 and
         !full_repaint and
         changed_cells == 0 and
-        cursorMatches(previous_for_diff, target))
+        cursorMatches(previous_for_diff, target) and
+        themeForeground() == input.previous.default_foreground)
     {
         debug_trace.logf(
             "frame_commit",
@@ -531,13 +634,27 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
     );
 
     const sink_result = input.sink.write_frame(input.sink.ctx, input.metrics, wire_frame_bytes);
+    // A cut never splits a character: the cleanup sends the rest of the one
+    // the cut fell inside first, so the terminal shows the character the
+    // frame meant, and this frame counts those bytes as taken.
+    const character_rest = switch (sink_result) {
+        .complete => wire_frame_bytes[0..0],
+        .partial => |partial| cutCharacterRest(wire_frame_bytes, partial.accepted_bytes),
+    };
+    const terminal_result: FrameSinkWriteResult = switch (sink_result) {
+        .complete => .complete,
+        .partial => |partial| .{ .partial = .{
+            .accepted_bytes = partial.accepted_bytes + character_rest.len,
+            .err = partial.err,
+        } },
+    };
     const accepted_write = try acceptedFrameWrite(
         alloc,
         input.previous,
         target.cols,
         target.rows,
         wire_frame_bytes,
-        sink_result,
+        terminal_result,
         document_append_range,
         frame_movement_segments,
         complete_scroll_attribution,
@@ -582,6 +699,9 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
                 changed_cells,
                 full_repaint,
                 wire_frame_bytes,
+                partial.accepted_bytes,
+                partial.err,
+                character_rest,
                 accepted_write,
                 scroll_commit,
             );
@@ -824,10 +944,150 @@ fn composeWireFrame(
         }
     }
 
+    const terminal_foreground = if (movement.reset.isRis()) null else input.previous.default_foreground;
+    try writeThemeForeground(&wire_frame.writer, themeForeground(), terminal_foreground);
     try writeCursorPosition(&wire_frame.writer, target.*);
     if (input.synchronized_update) try wire_frame.writer.writeAll("\x1b[?2026l");
     if (target.cursor_visible) try wire_frame.writer.writeAll("\x1b[?25h");
     return prefix_len;
+}
+
+/// The default text color the active theme gives the terminal. A terminal
+/// without colors, as under NO_COLOR, keeps its own.
+fn themeForeground() ?u24 {
+    if (!vt_emulator.colors_enabled) return null;
+    const rgb = shared_theme.current().foreground orelse return null;
+    return (@as(u24, rgb.r) << 16) | (@as(u24, rgb.g) << 8) | rgb.b;
+}
+
+/// Gives the terminal the theme's default text color when it differs from
+/// `terminal_has`, the color the committed shadow says the terminal has. The
+/// shadow takes the color from these bytes only when the whole frame is
+/// written, so a cut write sends it again. A theme without one writes
+/// nothing, so its frames stay byte for byte what they were.
+fn writeThemeForeground(writer: *std.Io.Writer, wanted: ?u24, terminal_has: ?u24) std.Io.Writer.Error!void {
+    if (wanted == terminal_has) return;
+    const color = wanted orelse return writer.writeAll(ui_terminal.foreground_reset_sequence);
+    try ui_terminal.writeForeground(writer, .{ .r = @truncate(color >> 16), .g = @truncate(color >> 8), .b = @truncate(color) });
+}
+
+test "frames give the terminal a theme's foreground only when it has another" {
+    const moon: u24 = 0xc8d3f5;
+    var buf: [64]u8 = undefined;
+
+    var writer: std.Io.Writer = .fixed(&buf);
+    try writeThemeForeground(&writer, null, null);
+    try writeThemeForeground(&writer, moon, moon);
+    try std.testing.expectEqualStrings("", writer.buffered());
+
+    try writeThemeForeground(&writer, moon, null);
+    try std.testing.expectEqualStrings("\x1b]10;#c8d3f5\x1b\\", writer.buffered());
+
+    writer = .fixed(&buf);
+    try writeThemeForeground(&writer, null, moon);
+    try std.testing.expectEqualStrings(ui_terminal.foreground_reset_sequence, writer.buffered());
+}
+
+test "a theme's foreground is sent until a whole frame commits it, never without colors, and again after RIS" {
+    const alloc = std.testing.allocator;
+    const saved = shared_theme.current();
+    defer shared_theme.activate(saved);
+    var themed = saved;
+    themed.foreground = .{ .r = 0xc8, .g = 0x0d, .b = 0xf5 };
+    shared_theme.activate(themed);
+    const osc10 = "\x1b]10;#c80df5\x1b\\";
+
+    var shadow = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer shadow.deinit();
+    const texts = [_][]const u8{ "one", "two", "three", "four", "five" };
+    var targets: [texts.len]vt_emulator.Grid = undefined;
+    for (&targets, texts) |*target, text| {
+        target.* = try vt_emulator.Grid.init(alloc, 8, 4);
+        try target.feed(text);
+    }
+    defer for (&targets) |*target| target.deinit();
+
+    // A write cut before its color leaves the shadow without it, so the
+    // next frame sends it again.
+    var cut_sink = TestSink{ .fail_after_prefix = 4 };
+    defer cut_sink.deinit(alloc);
+    const cut = try flush_test_frame(&shadow, &cut_sink, .{ .surface_shadow = targets[0] });
+    try std.testing.expect(!cut.is_committed());
+    try std.testing.expectEqual(@as(?u24, null), shadow.default_foreground);
+
+    var sink = TestSink{};
+    defer sink.deinit(alloc);
+    try std.testing.expect((try flush_test_frame(&shadow, &sink, .{ .surface_shadow = targets[1] })).is_committed());
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, osc10) != null);
+    try std.testing.expectEqual(@as(?u24, 0xc80df5), shadow.default_foreground);
+
+    sink.bytes.clearRetainingCapacity();
+    try std.testing.expect((try flush_test_frame(&shadow, &sink, .{ .surface_shadow = targets[2] })).is_committed());
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b]10;") == null);
+
+    // RIS gives the terminal its own color back, with or without paste events.
+    var reset_plan = testPlan();
+    reset_plan.reset_terminal = true;
+    for ([_]bool{ true, false }) |paste_events| {
+        sink.bytes.clearRetainingCapacity();
+        try std.testing.expect((try flush_test_frame(&shadow, &sink, .{
+            .plan = reset_plan,
+            .surface_shadow = targets[3],
+            .history_reset_uses_ris = true,
+            .paste_events_enabled = paste_events,
+        })).is_committed());
+        try std.testing.expect(std.mem.find(u8, sink.bytes.items, osc10) != null);
+        try std.testing.expectEqual(@as(?u24, 0xc80df5), shadow.default_foreground);
+    }
+
+    // Without colors the terminal keeps its own text color.
+    defer vt_emulator.colors_enabled = true;
+    vt_emulator.colors_enabled = false;
+    var plain = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer plain.deinit();
+    var plain_sink = TestSink{};
+    defer plain_sink.deinit(alloc);
+    try std.testing.expect((try flush_test_frame(&plain, &plain_sink, .{ .surface_shadow = targets[4] })).is_committed());
+    try std.testing.expect(std.mem.find(u8, plain_sink.bytes.items, "\x1b]10;") == null);
+}
+
+test "a frame whose only change is the theme's text color still sends it" {
+    const alloc = std.testing.allocator;
+    const saved = shared_theme.current();
+    defer shared_theme.activate(saved);
+    var plain = saved;
+    plain.foreground = null;
+    shared_theme.activate(plain);
+
+    var shadow = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer shadow.deinit();
+    var target = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer target.deinit();
+    try target.feed("same");
+    var sink = TestSink{};
+    defer sink.deinit(alloc);
+    try std.testing.expect((try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target })).is_committed());
+
+    // The same cells in a theme with a text color: the color goes out.
+    var themed = plain;
+    themed.foreground = .{ .r = 0xc8, .g = 0x0d, .b = 0xf5 };
+    shared_theme.activate(themed);
+    sink.bytes.clearRetainingCapacity();
+    try std.testing.expect((try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target })).is_committed());
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b]10;#c80df5\x1b\\") != null);
+    try std.testing.expectEqual(@as(?u24, 0xc80df5), shadow.default_foreground);
+
+    // Back to a theme without one: the terminal gets its own color back.
+    shared_theme.activate(plain);
+    sink.bytes.clearRetainingCapacity();
+    try std.testing.expect((try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target })).is_committed());
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, ui_terminal.foreground_reset_sequence) != null);
+    try std.testing.expectEqual(@as(?u24, null), shadow.default_foreground);
+
+    // With nothing changed, the frame is still skipped.
+    sink.bytes.clearRetainingCapacity();
+    _ = try flush_test_frame(&shadow, &sink, .{ .surface_shadow = target });
+    try std.testing.expectEqual(@as(usize, 0), sink.bytes.items.len);
 }
 
 fn recoverPartialFrame(
@@ -835,12 +1095,24 @@ fn recoverPartialFrame(
     changed_cells: usize,
     full_repaint: bool,
     wire_frame: []const u8,
+    sink_accepted: usize,
+    sink_err: anyerror,
+    character_rest: []const u8,
     accepted_write: AcceptedFrameWrite,
     scroll_commit: frame_scroll_plan.FrameScrollCommit,
 ) !FrameCommitResult {
-    const cleanup = recoveryBytes(input.synchronized_update, input.previous.autowrap);
-    const cleanup_result = input.sink.write_frame(input.sink.ctx, input.metrics, cleanup);
-    _ = acceptedBytesForSinkResult(cleanup, cleanup_result) catch {
+    var cleanup_buf: CutCleanupBuffer = undefined;
+    const cleanup = cutCleanupWith(&cleanup_buf, character_rest, input.synchronized_update, input.previous.autowrap);
+    // A busy terminal that took none of the frame is as the bytes before it
+    // left it: there is nothing to clean up, and its cleanup would only go
+    // out after bytes it still owes. Any other failure still writes the
+    // cleanup, whose own failure ends fx.
+    const nothing_to_clean = sink_accepted == 0 and sink_err == error.WouldBlock;
+    const cleanup_result: FrameSinkWriteResult = if (nothing_to_clean)
+        .complete
+    else
+        input.sink.write_frame(input.sink.ctx, input.metrics, cleanup);
+    const cleanup_accepted = if (nothing_to_clean) 0 else acceptedBytesForSinkResult(cleanup, cleanup_result) catch {
         debug_trace.logf(
             "frame_commit",
             "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup={s}",
@@ -850,11 +1122,18 @@ fn recoverPartialFrame(
     };
     switch (cleanup_result) {
         .complete => {},
-        .partial => |partial| {
+        .partial => |partial| owed: {
+            // A busy terminal takes the rest later: the sink writes it before
+            // any later byte (the commit below traces `cleanup=owed`).
+            if (partial.err == error.WouldBlock) {
+                if (input.sink.owe_bytes) |owe| {
+                    if (owe(input.sink.ctx, cleanup[cleanup_accepted..])) break :owed;
+                }
+            }
             debug_trace.logf(
                 "frame_commit",
-                "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup={s} err={s}",
-                .{ wire_frame.len, accepted_write.accepted_bytes, accepted_write.applied_scroll_rows, @tagName(CleanupState.failed), @errorName(partial.err) },
+                "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup={s} cleanup_accepted={d} err={s}",
+                .{ wire_frame.len, accepted_write.accepted_bytes, accepted_write.applied_scroll_rows, @tagName(CleanupState.failed), cleanup_accepted, @errorName(partial.err) },
             );
             // The window is gone, so nothing can repair the frame: fx closes
             // as a hang-up does.
@@ -866,6 +1145,8 @@ fn recoverPartialFrame(
                 );
                 return error.TerminalHungUp;
             }
+            // Any other failure leaves the terminal in a state nothing can
+            // repair.
             return error.TerminalSyncRecoveryFailed;
         },
         .stalled => {
@@ -886,6 +1167,19 @@ fn recoverPartialFrame(
             };
         },
     }
+    // A frame that resets the terminal replays the whole flow, and while the
+    // reset is pending every next frame replays it all again from the start:
+    // on a terminal that cannot take it in one write that never ends. So a
+    // cut redraw ends fx, after its cleanup went out or is owed; only fill
+    // and live frames recover from a cut (FXC-3067).
+    if (input.surface.plan.reset_terminal) {
+        debug_trace.logf(
+            "frame_commit",
+            "wire_frame bytes={d} accepted_bytes={d} reset_cut=true",
+            .{ wire_frame.len, accepted_write.accepted_bytes },
+        );
+        return error.TerminalRedrawCut;
+    }
     try repairAcceptedScroll(
         input.surface.alloc,
         input.previous,
@@ -893,13 +1187,21 @@ fn recoverPartialFrame(
         input.surface.plan.layout.rows,
         scroll_commit.physical_terminal_scroll_rows,
     );
-    if (accepted_write.document_append_interrupted) {
-        return error.DocumentAppendInterrupted;
-    }
+    // A cut inside the history append is a partial write like any other:
+    // the rows that scrolled are counted from the bytes the terminal took
+    // (`attributeAcceptedTerminalScrollRows`), always a prefix of the
+    // history, and the rows after them stay owed
+    // (`tests/tla/flow_ledger/FlowLedger.tla` FramePartial).
     debug_trace.logf(
         "frame_commit",
-        "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup={s}",
-        .{ wire_frame.len, accepted_write.accepted_bytes, accepted_write.applied_scroll_rows, @tagName(CleanupState.complete) },
+        "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} append_interrupted={s} cleanup={s}",
+        .{
+            wire_frame.len,
+            accepted_write.accepted_bytes,
+            accepted_write.applied_scroll_rows,
+            if (accepted_write.document_append_interrupted) "true" else "false",
+            @tagName(if (nothing_to_clean) CleanupState.none else if (cleanup_accepted == cleanup.len) CleanupState.complete else CleanupState.owed),
+        },
     );
     return retry_result(
         .terminal_partial_write,
@@ -909,7 +1211,7 @@ fn recoverPartialFrame(
         .partial_write,
         changed_cells,
         full_repaint,
-        accepted_write.accepted_bytes + cleanup.len,
+        sink_accepted + cleanup_accepted,
         accepted_write.scroll_attribution,
         accepted_write.document_append_committed,
     );
@@ -952,6 +1254,72 @@ fn retry_result(
         .shadow_state = state,
         .next_invalidation = next_invalidation,
     };
+}
+
+/// A UTF-8 character is at most 4 bytes, so a cut leaves at most 3 of it.
+const max_character_rest_bytes = 3;
+/// The longest `recoveryBytes`.
+const max_recovery_bytes = 32;
+
+comptime {
+    for ([_]bool{ true, false }) |sync| for ([_]bool{ true, false }) |autowrap| {
+        if (recoveryBytes(sync, autowrap).len > max_recovery_bytes) @compileError("raise max_recovery_bytes");
+    };
+}
+
+/// The bytes of `wire` after `accepted` that finish the UTF-8 character the
+/// cut at `accepted` fell inside, or none when the cut fell between
+/// characters.
+fn cutCharacterRest(wire: []const u8, accepted: usize) []const u8 {
+    if (accepted == 0 or accepted >= wire.len) return wire[0..0];
+    var start = accepted;
+    while (start > 0 and accepted - start < max_character_rest_bytes and wire[start - 1] & 0xc0 == 0x80) start -= 1;
+    if (start == 0) return wire[0..0];
+    const length = std.unicode.utf8ByteSequenceLength(wire[start - 1]) catch return wire[0..0];
+    const end = @min(start - 1 + length, wire.len);
+    // Only continuation bytes finish it: a lead byte followed by anything
+    // else, such as `\xe2\r\n`, is a broken character, not a split one.
+    var rest_end = accepted;
+    while (rest_end < end and wire[rest_end] & 0xc0 == 0x80) rest_end += 1;
+    return wire[accepted..rest_end];
+}
+
+test "cutCharacterRest finishes only a character the cut split" {
+    try std.testing.expectEqualStrings("", cutCharacterRest("abc", 1));
+    try std.testing.expectEqualStrings("\x81", cutCharacterRest("e\xcc\x81x", 2));
+    try std.testing.expectEqualStrings("\x95\x8c", cutCharacterRest("\xe7\x95\x8cx", 1));
+    try std.testing.expectEqualStrings("\x8c", cutCharacterRest("\xe7\x95\x8cx", 2));
+    try std.testing.expectEqualStrings("", cutCharacterRest("\xe7\x95\x8cx", 3));
+    try std.testing.expectEqualStrings("", cutCharacterRest("\x1b[0m", 2));
+    try std.testing.expectEqualStrings("\x81", cutCharacterRest("\xc3\x81x", 1));
+    try std.testing.expectEqualStrings("\x9f\x98\x80", cutCharacterRest("\xf0\x9f\x98\x80x", 1));
+    try std.testing.expectEqualStrings("\x80", cutCharacterRest("\xf0\x9f\x98\x80x", 3));
+}
+
+test "cutCharacterRest takes no byte after a lead byte that is not a continuation byte" {
+    // A broken character before a line end: the cleanup must not carry the
+    // line end, which the frame did not write yet.
+    try std.testing.expectEqualStrings("", cutCharacterRest("ab\xe2\r\ncd", 3));
+    try std.testing.expectEqualStrings("\x83", cutCharacterRest("\xe2\x83\r\n", 1));
+    try std.testing.expectEqualStrings("", cutCharacterRest("\xf0\x9f\x1b[0m", 2));
+}
+
+pub const CutCleanupBuffer = [max_character_rest_bytes + max_recovery_bytes]u8;
+
+/// The bytes that end a write a busy terminal cut, so the next bytes find it
+/// in its ground state: the rest of the character the cut split, if any,
+/// then CAN and the resets (`recoveryBytes`). A frame commit sends them
+/// after a cut frame (`recoverPartialFrame`); so does a full-screen paint
+/// written outside it, such as the approval screen.
+pub fn cutCleanup(buf: *CutCleanupBuffer, wire: []const u8, accepted: usize, synchronized_update: bool, expected_autowrap: bool) []const u8 {
+    return cutCleanupWith(buf, cutCharacterRest(wire, accepted), synchronized_update, expected_autowrap);
+}
+
+fn cutCleanupWith(buf: *CutCleanupBuffer, character_rest: []const u8, synchronized_update: bool, expected_autowrap: bool) []const u8 {
+    const recovery = recoveryBytes(synchronized_update, expected_autowrap);
+    @memcpy(buf[0..character_rest.len], character_rest);
+    @memcpy(buf[character_rest.len..][0..recovery.len], recovery);
+    return buf[0 .. character_rest.len + recovery.len];
 }
 
 fn recoveryBytes(synchronized_update: bool, expected_autowrap: bool) []const u8 {
@@ -1088,12 +1456,13 @@ fn attributeAcceptedTerminalScrollRows(
         );
         cursor = segment_start;
         const segment_end = @min(document_append.end, accepted_len);
-        try feedAttributionRange(
+        try feedAttributionRangeSkipping(
             &simulated,
             wire_frame,
             cursor,
             segment_end,
             .document_append,
+            document_append.skip,
             &attribution,
         );
         cursor = segment_end;
@@ -1166,9 +1535,21 @@ fn feedAttributionRange(
     bucket: ScrollAttributionBucket,
     attribution: *FrameScrollAttribution,
 ) !void {
+    return feedAttributionRangeSkipping(simulated, wire_frame, start, end, bucket, null, attribution);
+}
+
+fn feedAttributionRangeSkipping(
+    simulated: *vt_emulator.Grid,
+    wire_frame: []const u8,
+    start: usize,
+    end: usize,
+    bucket: ScrollAttributionBucket,
+    skip: ?WireSkip,
+    attribution: *FrameScrollAttribution,
+) !void {
     if (end <= start) return;
     var stats: vt_emulator.FeedStats = .{};
-    try simulated.feedWithStats(wire_frame[start..end], &stats);
+    try feedWithSkip(simulated, wire_frame, start, end, skip, &stats);
     switch (bucket) {
         .control_prefix => attribution.control_prefix_scroll_rows +|= stats.scroll_rows,
         .document_append => attribution.document_append_scroll_rows +|= stats.scroll_rows,
@@ -1178,13 +1559,17 @@ fn feedAttributionRange(
     }
 }
 
+/// Whether `shadow` holds none of the state that a frame, or a write cut
+/// inside one, can leave and that the next frame's `cloneAuthoritativeShadow`
+/// does not carry: a parser inside a sequence or a character, an open
+/// synchronized update, a changed autowrap or cursor mode, or a presentation.
 fn authoritativeShadowHasSteadyState(
     shadow: vt_emulator.Grid,
     expected_autowrap: bool,
     expected_cursor_visible: bool,
 ) bool {
     return !shadow.defer_sync_updates and
-        !shadow.sync_active and
+        shadow.atControlSequenceBoundary() and
         shadow.autowrap == expected_autowrap and
         shadow.cursor_visible == expected_cursor_visible and
         shadow.current_style.eql(.{});
@@ -1529,13 +1914,16 @@ fn appendFrameReset(
     if (reset == .none) return 0;
     const start = bytes.written().len;
     var sync_prefix_offset: usize = 0;
-    if (reset == .ris) {
+    if (reset.isRis()) {
         try bytes.writer.writeAll("\x1bc");
-        try bytes.writer.writeAll(ui_terminal.interactive_mode_enable_sequence);
+        try bytes.writer.writeAll(ui_terminal.interactiveModeEnableSequenceWithPasteEvents(
+            null,
+            reset == .ris,
+        ));
         sync_prefix_offset = bytes.written().len;
     }
     try bytes.writer.writeAll("\x1b[0m\x1b[2J\x1b[3J\x1b[H");
-    const segment = try feedMovementSegment(bytes, post_movement, start);
+    const segment = try feedMovementSegment(bytes, post_movement, start, null);
     if (segment.scroll_rows != 0) return error.InvalidFrameScrollPlan;
     return sync_prefix_offset;
 }
@@ -1547,7 +1935,7 @@ fn appendTerminalTransition(
 ) !TerminalMovementSegment {
     const transition_start = bytes.written().len;
     try bytes.writer.writeAll(transition.sequence());
-    const transition_segment = try feedMovementSegment(bytes, post_movement, transition_start);
+    const transition_segment = try feedMovementSegment(bytes, post_movement, transition_start, null);
     if (transition_segment.scroll_rows != 0) return error.InvalidFrameScrollPlan;
     return transition_segment;
 }
@@ -1629,12 +2017,57 @@ fn appendDocumentMovement(
     if (document_append.start_pending_wrap) {
         try post_movement.writePendingWrapRestore(document_append.start_row, &bytes.writer);
     }
-    try bytes.writer.writeAll(document_append.bytes);
+    const document_start = bytes.written().len;
+    var wire_skip_len = if (document_append.skip) |skip| skip.len else 0;
+    if (vt_emulator.colors_enabled) {
+        try bytes.writer.writeAll(document_append.bytes);
+    } else {
+        // A skip ends between rows and between sequences
+        // (`frame_scroll_plan.DocumentSkip`), so the bytes before it lose
+        // their colors apart from the rest.
+        const split = @min(wire_skip_len, document_append.bytes.len);
+        try vt_emulator.writeWithoutColors(&bytes.writer, document_append.bytes[0..split]);
+        wire_skip_len = bytes.written().len - document_start;
+        try vt_emulator.writeWithoutColors(&bytes.writer, document_append.bytes[split..]);
+    }
+    const document_end = bytes.written().len;
     if (!autowrap_was_enabled) try bytes.writer.writeAll("\x1b[?7l");
 
-    const append_segment = try feedMovementSegment(bytes, post_movement, append_start);
+    const append_segment = try feedMovementSegment(
+        bytes,
+        post_movement,
+        append_start,
+        documentWireSkip(document_append, document_start, wire_skip_len, document_end, start_col, target_cols, target_rows),
+    );
     return .{
         .segment = append_segment,
+    };
+}
+
+/// The wire bytes of a reset replay's `DocumentSkip`, when the document is
+/// fed where the skip holds: at column 1, at the skip's width, on a screen
+/// that the rows after it fill.
+fn documentWireSkip(
+    document_append: frame_scroll_plan.FrameDocumentAppend,
+    document_start: usize,
+    wire_skip_len: usize,
+    document_end: usize,
+    start_col: u16,
+    target_cols: u16,
+    target_rows: u16,
+) ?WireSkip {
+    const skip = document_append.skip orelse return null;
+    if (!document_append.reset_replay or document_append.start_pending_wrap or start_col != 1 or
+        skip.cols != target_cols or skip.rows_after < target_rows or skip.len > document_append.bytes.len)
+    {
+        return null;
+    }
+    return .{
+        .start = document_start,
+        .end = document_start + wire_skip_len,
+        .document_end = document_end,
+        .rows = skip.rows,
+        .resume_bytes = skip.resume_bytes,
     };
 }
 
@@ -1651,7 +2084,7 @@ fn appendAlignmentScroll(
         try writeBandClears(&bytes.writer, clear_start_row, target_rows);
     }
     try writeTerminalScroll(&bytes.writer, alignment_scroll_rows, target_rows);
-    const alignment_segment = try feedMovementSegment(bytes, post_movement, alignment_start);
+    const alignment_segment = try feedMovementSegment(bytes, post_movement, alignment_start, null);
     if (!alignment_segment.hasBytes()) return alignment_segment;
 
     try validateAlignmentScrollRows(alignment_segment.scroll_rows, alignment_scroll_rows);
@@ -1662,6 +2095,7 @@ fn feedMovementSegment(
     bytes: *std.Io.Writer.Allocating,
     post_movement: *vt_emulator.Grid,
     start: usize,
+    skip: ?WireSkip,
 ) !TerminalMovementSegment {
     const end = bytes.written().len;
     if (end == start) return .{
@@ -1670,11 +2104,12 @@ fn feedMovementSegment(
         .scroll_rows = 0,
     };
     var stats: vt_emulator.FeedStats = .{};
-    try post_movement.feedWithStats(bytes.written()[start..end], &stats);
+    try feedWithSkip(post_movement, bytes.written(), start, end, skip, &stats);
     return .{
         .start = start,
         .end = end,
         .scroll_rows = stats.scroll_rows,
+        .skip = skip,
     };
 }
 
@@ -1799,13 +2234,30 @@ const TestSink = struct {
     hung_up: bool = false,
     invalid_progress: bool = false,
     write_calls: usize = 0,
+    /// The error of the first write's cut.
+    cut_err: anyerror = error.TestFrameWriteFailure,
+    /// The second write, the cleanup after a cut, takes this many bytes and
+    /// then fails with `second_err`.
+    second_accept: ?usize = null,
+    second_err: anyerror = error.WouldBlock,
+    /// The sink keeps bytes it is told it owes, as the terminal's does.
+    keeps_owed: bool = false,
+    owed: std.ArrayList(u8) = .empty,
 
     fn deinit(self: *TestSink, alloc: Allocator) void {
         self.bytes.deinit(alloc);
+        self.owed.deinit(alloc);
     }
 
     fn frameSink(self: *TestSink) FrameSink {
-        return .{ .ctx = self, .write_frame = writeFrame };
+        return .{ .ctx = self, .write_frame = writeFrame, .owe_bytes = if (self.keeps_owed) oweBytes else null };
+    }
+
+    fn oweBytes(ctx: *anyopaque, bytes: []const u8) bool {
+        const self: *TestSink = @ptrCast(@alignCast(ctx));
+        self.owed.clearRetainingCapacity();
+        self.owed.appendSlice(std.testing.allocator, bytes) catch return false;
+        return true;
     }
 
     fn writeFrame(ctx: *anyopaque, _: *Metrics, bytes: []const u8) FrameSinkWriteResult {
@@ -1814,6 +2266,13 @@ const TestSink = struct {
         if (self.hung_up) {
             return .{ .partial = .{ .accepted_bytes = 0, .err = error.TerminalHungUp } };
         }
+        if (self.write_calls == 2) if (self.second_accept) |taken| {
+            const accepted = @min(taken, bytes.len);
+            self.bytes.appendSlice(std.testing.allocator, bytes[0..accepted]) catch |err| {
+                return .{ .partial = .{ .accepted_bytes = 0, .err = err } };
+            };
+            return .{ .partial = .{ .accepted_bytes = accepted, .err = self.second_err } };
+        };
         if (self.fail_on_call == self.write_calls) {
             return .{ .partial = .{ .accepted_bytes = 0, .err = error.TestFrameWriteFailure } };
         }
@@ -1834,7 +2293,7 @@ const TestSink = struct {
                 self.bytes.appendSlice(std.testing.allocator, bytes[0..accepted]) catch |err| {
                     return .{ .partial = .{ .accepted_bytes = 0, .err = err } };
                 };
-                return .{ .partial = .{ .accepted_bytes = accepted, .err = error.TestFrameWriteFailure } };
+                return .{ .partial = .{ .accepted_bytes = accepted, .err = self.cut_err } };
             }
             if (self.fail) return .{ .partial = .{ .accepted_bytes = 0, .err = error.TestFrameWriteFailure } };
         }
@@ -1890,6 +2349,7 @@ fn flush_test_frame(
         ),
         .synchronized_update = options.synchronized_update orelse true,
         .history_reset_uses_ris = options.history_reset_uses_ris,
+        .paste_events_enabled = options.paste_events_enabled,
         .scroll_plan = frame_scroll_plan.merge(
             plan.layout.rows,
             1,
@@ -2040,8 +2500,14 @@ test "append pending wrap sink boundary controls and accepted prefixes" {
         try physical.feed(sink.bytes.items);
         try std.testing.expectEqualStrings(expected, physical.history.items);
 
-        // Every cut in the append segment is terminal, not a retryable suffix.
-        // After the segment, the receipt must prevent a second publication.
+        // A cut anywhere in the append segment is a partial write, as a cut
+        // elsewhere is: its receipt counts exactly the rows that reached
+        // scrollback, so the rest stay owed. After the segment, the receipt
+        // must prevent a second publication.
+        var seeded = try @import("../resize_tests.zig").PhysicalHistoryProbe.init(case.cols, 4);
+        defer seeded.deinit();
+        try seeded.feed(seed);
+        const seed_rows = std.mem.count(u8, seeded.history.items, "\n");
         const prefix_len = "\x1b[?2026h\x1b[?25l".len;
         const range = movement.documentAppendWireRange(prefix_len);
         for (range.start + 1..range.end + 1) |cut| {
@@ -2049,21 +2515,56 @@ test "append pending wrap sink boundary controls and accepted prefixes" {
             defer partial_previous.deinit();
             var partial_sink = TestSink{ .fail_after_prefix = cut };
             defer partial_sink.deinit(alloc);
-            const partial = flush_test_frame(&partial_previous, &partial_sink, .{ .plan = plan, .surface_shadow = movement.post_movement, .document_append = append, .scroll_rows = case.scroll, .prepared_movement = &movement });
-            if (cut < range.end) {
-                try std.testing.expectError(error.DocumentAppendInterrupted, partial);
-            } else {
-                const receipt = try partial;
-                try std.testing.expect(receipt.document_append_committed);
-                try std.testing.expectEqual(case.scroll, receipt.terminal_scroll_rows_applied());
-            }
+            const receipt = try flush_test_frame(&partial_previous, &partial_sink, .{ .plan = plan, .surface_shadow = movement.post_movement, .document_append = append, .scroll_rows = case.scroll, .prepared_movement = &movement });
+            try std.testing.expectEqual(ShadowCommitState.terminal_partial_write, receipt.state());
+            try std.testing.expectEqual(cut >= range.end, receipt.document_append_committed);
             var accepted = try @import("../resize_tests.zig").PhysicalHistoryProbe.init(case.cols, 4);
             defer accepted.deinit();
             try accepted.feed(seed);
             try accepted.feed(partial_sink.bytes.items);
             try std.testing.expect(std.mem.startsWith(u8, expected, accepted.history.items));
             try std.testing.expect(!accepted.grid.sync_active);
+            try std.testing.expectEqual(
+                std.mem.count(u8, accepted.history.items, "\n") - seed_rows,
+                receipt.terminal_scroll_rows_applied(),
+            );
+            if (cut >= range.end) try std.testing.expectEqual(case.scroll, receipt.terminal_scroll_rows_applied());
         }
+    }
+}
+
+test "a cleanup a busy terminal does not take is owed to it, not fatal" {
+    const alloc = std.testing.allocator;
+    const Case = struct { taken: usize, err: anyerror, keeps_owed: bool, expect: ?anyerror };
+    for ([_]Case{
+        // The terminal is busy: what it did not take goes out before the next frame.
+        .{ .taken = 0, .err = error.WouldBlock, .keeps_owed = true, .expect = null },
+        .{ .taken = 5, .err = error.WouldBlock, .keeps_owed = true, .expect = null },
+        // A sink that cannot keep them, or a real write error, still ends fx.
+        .{ .taken = 0, .err = error.WouldBlock, .keeps_owed = false, .expect = error.TerminalSyncRecoveryFailed },
+        .{ .taken = 0, .err = error.InputOutput, .keeps_owed = true, .expect = error.TerminalSyncRecoveryFailed },
+        .{ .taken = 0, .err = error.TerminalHungUp, .keeps_owed = true, .expect = error.TerminalHungUp },
+    }) |case| {
+        var previous = try vt_emulator.Grid.init(alloc, 8, 4);
+        defer previous.deinit();
+        const cleanup = recoveryBytes(true, previous.autowrap);
+        var sink = TestSink{
+            .fail_after_prefix = 10,
+            .cut_err = error.WouldBlock,
+            .second_accept = case.taken,
+            .second_err = case.err,
+            .keeps_owed = case.keeps_owed,
+        };
+        defer sink.deinit(alloc);
+        const result = flush_test_frame(&previous, &sink, .{});
+        if (case.expect) |expected| {
+            try std.testing.expectError(expected, result);
+            continue;
+        }
+        const receipt = try result;
+        try std.testing.expectEqual(ShadowCommitState.terminal_partial_write, receipt.state());
+        try std.testing.expectEqualStrings(cleanup[case.taken..], sink.owed.items);
+        try std.testing.expectEqual(@as(usize, 10 + case.taken), receipt.bytes_written);
     }
 }
 
@@ -2341,7 +2842,7 @@ test "normal-screen restore partial write retries to the committed frame" {
     try expect_grid_and_cursor_equal(uninterrupted, physical);
 }
 
-test "normal-screen reset replay recovers interrupted controls and accepted document bytes" {
+test "a cut anywhere in a normal-screen reset replay ends fx, after its cleanup" {
     const alloc = std.testing.allocator;
     const transition: FrameTerminalTransition = .{
         .restore_normal_screen = .{ .mouse_tracking_active = true },
@@ -2427,52 +2928,12 @@ test "normal-screen reset replay recovers interrupted controls and accepted docu
                 .prepared_movement = &movement,
                 .history_reset_uses_ris = reset == .ris,
             });
-            if (cut == document + 3) {
-                try std.testing.expectError(error.DocumentAppendInterrupted, failure);
-                try physical.feed(failing_sink.bytes.items);
-                try std.testing.expect(!physical.sync_active and physical.cursor_visible);
-                try std.testing.expectEqual(seed.autowrap, physical.autowrap);
-                continue;
-            }
-            const failed = try failure;
-            try std.testing.expectEqual(ShadowCommitState.terminal_partial_write, failed.state());
-            try std.testing.expectEqual(failing_sink.bytes.items.len, failed.bytes_written);
-            try std.testing.expectEqual(cut >= append_end, failed.document_append_applied());
-            try std.testing.expect(failed.terminal_scroll_rows_applied() <= complete.terminal_scroll_rows_applied());
+            // The next frame would replay the whole flow again, so a cut
+            // redraw ends fx; the cleanup still leaves the terminal out of
+            // synchronized output.
+            try std.testing.expectError(error.TerminalRedrawCut, failure);
             try physical.feed(failing_sink.bytes.items);
-
-            var retry_plan = plan;
-            try retry_plan.invalidation.append(failed.retry_invalidation().?);
-            retry_plan.footer_clean_allowed = false;
-            var retry_movement = try prepareTerminalMovementForFrame(
-                alloc,
-                &authoritative,
-                document_append,
-                0,
-                0,
-                8,
-                4,
-                0,
-                transition,
-                reset,
-            );
-            defer retry_movement.deinit(alloc);
-            var retry_sink = TestSink{};
-            defer retry_sink.deinit(alloc);
-            const retried = try flush_test_frame(&authoritative, &retry_sink, .{
-                .plan = retry_plan,
-                .surface_shadow = retry_movement.post_movement,
-                .document_append = document_append,
-                .terminal_transition = transition,
-                .prepared_movement = &retry_movement,
-                .history_reset_uses_ris = reset == .ris,
-            });
-            try std.testing.expect(retried.is_committed());
-            try physical.feed(retry_sink.bytes.items);
-            try expect_grid_and_cursor_equal(uninterrupted, authoritative);
-            try expect_grid_and_cursor_equal(uninterrupted, physical);
-            try std.testing.expectEqual(uninterrupted.autowrap, physical.autowrap);
-            try std.testing.expectEqual(uninterrupted.autowrap, authoritative.autowrap);
+            try std.testing.expect(!physical.sync_active);
         }
     }
 }
@@ -2946,14 +3407,50 @@ test "flushFrame uses RIS before a terminal history reset" {
         sink.bytes.items,
         ui_terminal.interactive_mode_enable_sequence,
     ) orelse return error.TestExpectedInteractiveModes;
+    const paste_events_on = std.mem.find(u8, sink.bytes.items, "\x1b[?5522h") orelse return error.TestExpectedPasteEventsOn;
     const sync_begin = std.mem.find(u8, sink.bytes.items, "\x1b[?2026h") orelse return error.TestExpectedSyncBegin;
     const cursor_hide = std.mem.find(u8, sink.bytes.items, "\x1b[?25l") orelse return error.TestExpectedCursorHide;
     const clear_scrollback = std.mem.find(u8, sink.bytes.items, "\x1b[3J") orelse return error.TestExpectedScrollbackClear;
     try std.testing.expect(ris < sync_begin);
     try std.testing.expect(ris < interactive_modes);
+    try std.testing.expect(ris < paste_events_on);
+    try std.testing.expect(paste_events_on < sync_begin);
     try std.testing.expect(interactive_modes < sync_begin);
     try std.testing.expect(sync_begin < cursor_hide);
     try std.testing.expect(cursor_hide < clear_scrollback);
+}
+
+test "flushFrame RIS omits paste events when disabled" {
+    var previous = try vt_emulator.Grid.init(std.testing.allocator, 8, 4);
+    defer previous.deinit();
+    try previous.feed("\x1b[1;1Hshell");
+
+    var plan = testPlan();
+    plan.reset_terminal = true;
+    var surface = try makeSurface(std.testing.allocator, previous, plan);
+    defer surface.deinit();
+
+    var sink = TestSink{};
+    defer sink.deinit(std.testing.allocator);
+    var metrics: Metrics = .{};
+    _ = try flushFrame(.{
+        .previous = &previous,
+        .surface = &surface,
+        .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(surface.plan, .{ .include_transcript = true }),
+        .synchronized_update = true,
+        .history_reset_uses_ris = true,
+        .paste_events_enabled = false,
+        .scroll_plan = testScrollPlan(0),
+        .sink = sink.frameSink(),
+        .metrics = &metrics,
+    });
+
+    try std.testing.expect(std.mem.find(
+        u8,
+        sink.bytes.items,
+        ui_terminal.interactiveModeEnableSequenceWithPasteEvents(null, false),
+    ) != null);
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b[?5522h") == null);
 }
 
 test "flushFrame emits terminal scroll inside synchronized frame bytes" {
@@ -3323,8 +3820,8 @@ test "flushFrame shadow feed retry converges physical and authoritative grids" {
     try expect_grid_and_cursor_equal(uninterrupted, physical);
 }
 
-test "flushFrame retries resize external clear and reset to uninterrupted state" {
-    inline for (std.meta.tags(RecoveryScenario)) |scenario| {
+test "flushFrame retries a cut resize or external clear to uninterrupted state, and a cut reset ends fx" {
+    for (std.meta.tags(RecoveryScenario)) |scenario| {
         const plan = try recovery_scenario_plan(scenario);
 
         var uninterrupted = try vt_emulator.Grid.init(std.testing.allocator, 8, 4);
@@ -3382,6 +3879,20 @@ test "flushFrame retries resize external clear and reset to uninterrupted state"
         defer movement.deinit(std.testing.allocator);
         var failing_sink = TestSink{ .fail_after_prefix = 3 };
         defer failing_sink.deinit(std.testing.allocator);
+        if (scenario == .reset) {
+            // The next frame would replay the reset again from the start, so
+            // a cut reset ends fx (`recoverPartialFrame`).
+            try std.testing.expectError(error.TerminalRedrawCut, flush_test_frame(
+                &authoritative,
+                &failing_sink,
+                .{
+                    .plan = plan,
+                    .surface_shadow = movement.post_movement,
+                    .prepared_movement = &movement,
+                },
+            ));
+            continue;
+        }
         const failed = try flush_test_frame(
             &authoritative,
             &failing_sink,
@@ -3581,6 +4092,20 @@ test "authoritative shadow steady state rejects mode presentation and cursor dri
 
     shadow.current_style.hyperlink_id = 1;
     try std.testing.expect(!authoritativeShadowHasSteadyState(shadow, false, true));
+}
+
+test "authoritative shadow steady state rejects a parser left inside a sequence or a character" {
+    // A write cut there leaves the parser mid-way, which the next frame's
+    // clone (`cloneAuthoritativeShadow`) drops; the recovery bytes end it.
+    for ([_][]const u8{ "\x1b[2;", "\x1b]8;;https://example.com", "\x1bPq#0", "ab\xe7\x95" }) |cut| {
+        var shadow = try vt_emulator.Grid.init(std.testing.allocator, 8, 4);
+        defer shadow.deinit();
+        shadow.defer_sync_updates = false;
+        try shadow.feed(cut);
+        try std.testing.expect(!authoritativeShadowHasSteadyState(shadow, true, true));
+        try shadow.feed(recoveryBytes(false, true));
+        try std.testing.expect(authoritativeShadowHasSteadyState(shadow, true, true));
+    }
 }
 
 test "accepted scroll counting simulates the accepted wire prefix" {
@@ -3935,6 +4460,185 @@ test "reset replay permits an empty document append" {
     }
 }
 
+/// A reset replay document for the 8x4 test screen and its `DocumentSkip`
+/// over the first `skipped_rows` rows. With `open_background`, the last
+/// skipped row turns a background color on, so the skip resumes with it.
+/// The 5 + `extra_rows` row advances after the skip carry background colors
+/// across row ends and wraps, so a row a scroll reveals is erased with a
+/// color. Fewer than 7 of them leave rows on the screen that a full feed
+/// reveals by scrolling and a cursor at the top would reveal by moving down.
+const TestResetReplay = struct {
+    bytes: []u8,
+    resume_bytes: []u8,
+    skip: frame_scroll_plan.DocumentSkip,
+
+    fn init(alloc: Allocator, skipped_rows: u16, open_background: bool, extra_rows: u16) !TestResetReplay {
+        var document: std.Io.Writer.Allocating = .init(alloc);
+        defer document.deinit();
+        var row: u16 = 0;
+        while (row < skipped_rows) : (row += 1) {
+            if (open_background and row + 1 == skipped_rows) try document.writer.writeAll("\x1b[48;5;236m");
+            try document.writer.print("s{d}\r\n", .{row});
+        }
+        const skip_len = document.written().len;
+        try document.writer.writeAll("gray\r\n\x1b[48;5;24mwraps past the edge\r\n\x1b[0mplain\r\n");
+        row = 0;
+        while (row < extra_rows) : (row += 1) try document.writer.writeAll("\x1b[41mred\r\n\x1b[0m");
+        try document.writer.writeAll("tail");
+
+        var presentation = try vt_emulator.Grid.init(alloc, 8, 1);
+        defer presentation.deinit();
+        var skipped_stats: vt_emulator.FeedStats = .{};
+        try presentation.feedWithStats(document.written()[0..skip_len], &skipped_stats);
+        var resume_bytes: std.Io.Writer.Allocating = .init(alloc);
+        defer resume_bytes.deinit();
+        try presentation.writePresentationResume(&resume_bytes.writer);
+        var after_stats: vt_emulator.FeedStats = .{};
+        try presentation.feedWithStats(document.written()[skip_len..], &after_stats);
+        if (skipped_stats.scroll_rows != skipped_rows or after_stats.scroll_rows < 4) return error.TestUnexpectedResult;
+
+        const owned_resume = try resume_bytes.toOwnedSlice();
+        errdefer alloc.free(owned_resume);
+        return .{
+            .bytes = try document.toOwnedSlice(),
+            .resume_bytes = owned_resume,
+            .skip = .{
+                .len = skip_len,
+                .rows = skipped_rows,
+                .rows_after = after_stats.scroll_rows,
+                .cols = 8,
+                .resume_bytes = owned_resume,
+            },
+        };
+    }
+
+    fn deinit(self: TestResetReplay, alloc: Allocator) void {
+        alloc.free(self.bytes);
+        alloc.free(self.resume_bytes);
+    }
+
+    fn append(self: TestResetReplay, start_row: u16, with_skip: bool) frame_scroll_plan.FrameDocumentAppend {
+        return .{
+            .bytes = self.bytes,
+            .start_row = start_row,
+            .start_col = 1,
+            .reset_replay = true,
+            .skip = if (with_skip) self.skip else null,
+        };
+    }
+};
+
+test "a reset replay skip leaves the cells and scroll count of a full feed, background erase included" {
+    const alloc = std.testing.allocator;
+    defer vt_emulator.colors_enabled = true;
+    for ([_]bool{ true, false }) |colors| for ([_]bool{ false, true }) |open_background| {
+        vt_emulator.colors_enabled = colors;
+        var skipped_rows: u16 = 1;
+        while (skipped_rows <= 10) : (skipped_rows += 1) for (0..4) |extra_rows| {
+            const replay = try TestResetReplay.init(alloc, skipped_rows, open_background, @intCast(extra_rows));
+            defer replay.deinit(alloc);
+            for ([_]u16{ 1, 3 }) |start_row| {
+                var previous = try vt_emulator.Grid.init(alloc, 8, 4);
+                defer previous.deinit();
+                try previous.feed("old\r\nrows\r\nhere");
+
+                var whole = try prepareTerminalMovement(alloc, &previous, replay.append(start_row, false), 0, 8, 4);
+                defer whole.deinit(alloc);
+                var skipping = try prepareTerminalMovement(alloc, &previous, replay.append(start_row, true), 0, 8, 4);
+                defer skipping.deinit(alloc);
+
+                try std.testing.expect(skipping.segments.document_append.skip != null);
+                try std.testing.expectEqualStrings(whole.bytes, skipping.bytes);
+                try std.testing.expect(whole.post_movement.sameVisibleState(skipping.post_movement));
+                try std.testing.expect(std.meta.eql(whole.scroll_rows, skipping.scroll_rows));
+                try std.testing.expectEqual(whole.segments.document_append.scroll_rows, skipping.segments.document_append.scroll_rows);
+            }
+        };
+    };
+}
+
+test "a write cut anywhere in a reset replay commits what a full feed commits" {
+    defer vt_emulator.colors_enabled = true;
+    for ([_]bool{ true, false }) |colors| {
+        vt_emulator.colors_enabled = colors;
+        try expectCutsCommitAsFullFeed(std.testing.allocator);
+    }
+}
+
+fn expectCutsCommitAsFullFeed(alloc: Allocator) !void {
+    const replay = try TestResetReplay.init(alloc, 9, true, 0);
+    defer replay.deinit(alloc);
+    var plan = testPlan();
+    plan.reset_terminal = true;
+    var seed = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer seed.deinit();
+    try seed.feed("old\r\nrows");
+
+    var whole_movement = try prepareTerminalMovement(alloc, &seed, replay.append(1, false), 0, 8, 4);
+    defer whole_movement.deinit(alloc);
+    var skipping_movement = try prepareTerminalMovement(alloc, &seed, replay.append(1, true), 0, 8, 4);
+    defer skipping_movement.deinit(alloc);
+    try std.testing.expect(skipping_movement.segments.document_append.skip != null);
+
+    var complete_shadow = try cloneAuthoritativeShadow(alloc, &seed, 8, 4);
+    defer complete_shadow.deinit();
+    var complete_sink = TestSink{};
+    defer complete_sink.deinit(alloc);
+    const complete = try flush_test_frame(&complete_shadow, &complete_sink, .{
+        .plan = plan,
+        .surface_shadow = skipping_movement.post_movement,
+        .document_append = replay.append(1, true),
+        .prepared_movement = &skipping_movement,
+    });
+    try std.testing.expect(complete.is_committed());
+
+    // Every cut, before, inside, and after the skipped rows, gives the same
+    // result, bytes, and shadow as the same frame without a skip, and counts
+    // the rows the cut-off terminal really scrolled.
+    var cut: usize = 0;
+    while (cut < complete_sink.bytes.items.len) : (cut += 1) {
+        var whole_shadow = try cloneAuthoritativeShadow(alloc, &seed, 8, 4);
+        defer whole_shadow.deinit();
+        var whole_sink = TestSink{ .fail_after_prefix = cut };
+        defer whole_sink.deinit(alloc);
+        const whole = flush_test_frame(&whole_shadow, &whole_sink, .{
+            .plan = plan,
+            .surface_shadow = whole_movement.post_movement,
+            .document_append = replay.append(1, false),
+            .prepared_movement = &whole_movement,
+        });
+
+        var skipping_shadow = try cloneAuthoritativeShadow(alloc, &seed, 8, 4);
+        defer skipping_shadow.deinit();
+        var skipping_sink = TestSink{ .fail_after_prefix = cut };
+        defer skipping_sink.deinit(alloc);
+        const skipping = flush_test_frame(&skipping_shadow, &skipping_sink, .{
+            .plan = plan,
+            .surface_shadow = skipping_movement.post_movement,
+            .document_append = replay.append(1, true),
+            .prepared_movement = &skipping_movement,
+        });
+
+        try std.testing.expectEqualStrings(whole_sink.bytes.items, skipping_sink.bytes.items);
+        try std.testing.expect(whole_shadow.sameVisibleState(skipping_shadow));
+        if (whole) |whole_result| {
+            const skipping_result = try skipping;
+            try std.testing.expectEqual(whole_result.state(), skipping_result.state());
+            try std.testing.expectEqual(whole_result.bytes_written, skipping_result.bytes_written);
+            try std.testing.expectEqual(whole_result.document_append_applied(), skipping_result.document_append_applied());
+            try std.testing.expect(std.meta.eql(whole_result.scroll_attribution, skipping_result.scroll_attribution));
+
+            var physical = try cloneAuthoritativeShadow(alloc, &seed, 8, 4);
+            defer physical.deinit();
+            var physical_stats: vt_emulator.FeedStats = .{};
+            try physical.feedWithStats(skipping_sink.bytes.items, &physical_stats);
+            try std.testing.expectEqual(physical_stats.scroll_rows, skipping_result.terminal_scroll_rows_applied());
+        } else |whole_err| {
+            try std.testing.expectError(whole_err, skipping);
+        }
+    }
+}
+
 test "terminal movement rejects append outside target geometry" {
     var previous = try vt_emulator.Grid.init(std.testing.allocator, 8, 4);
     defer previous.deinit();
@@ -4038,7 +4742,7 @@ test "prepared movement keeps scrolled-out and visible append links before paint
     try std.testing.expectEqualStrings("https://c.example", previous.hyperlinkUrl(4).?);
 }
 
-test "flushFrame rejects retry after interrupted document append" {
+test "flushFrame reports a write cut inside its document append as a partial write" {
     var previous = try vt_emulator.Grid.init(std.testing.allocator, 8, 4);
     defer previous.deinit();
     var surface = try makeSurface(std.testing.allocator, previous, testPlan());
@@ -4047,19 +4751,19 @@ test "flushFrame rejects retry after interrupted document append" {
     defer sink.deinit(std.testing.allocator);
     var metrics: Metrics = .{};
 
-    try std.testing.expectError(
-        error.DocumentAppendInterrupted,
-        flushFrame(.{
-            .previous = &previous,
-            .surface = &surface,
-            .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(surface.plan, .{ .include_transcript = true }),
-            .synchronized_update = false,
-            .scroll_plan = testScrollPlan(1),
-            .document_append = .{ .bytes = "x\r\n", .start_row = 4, .start_col = 1 },
-            .sink = sink.frameSink(),
-            .metrics = &metrics,
-        }),
-    );
+    const result = try flushFrame(.{
+        .previous = &previous,
+        .surface = &surface,
+        .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(surface.plan, .{ .include_transcript = true }),
+        .synchronized_update = false,
+        .scroll_plan = testScrollPlan(1),
+        .document_append = .{ .bytes = "x\r\n", .start_row = 4, .start_col = 1 },
+        .sink = sink.frameSink(),
+        .metrics = &metrics,
+    });
+    try std.testing.expectEqual(ShadowCommitState.terminal_partial_write, result.state());
+    try std.testing.expect(!result.document_append_applied());
+    try std.testing.expectEqual(@as(u16, 0), result.terminal_scroll_rows_applied());
 }
 
 test "flushFrame acknowledges complete document append before later repaint failure" {

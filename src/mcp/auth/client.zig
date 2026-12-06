@@ -244,7 +244,9 @@ pub const Auth = struct {
 
     /// Request `key` is about to go out.
     pub fn beforeSend(a: *Auth, key: u64) Error!void {
-        const expiring = if (a.expires_at_ms) |at| a.now() + a.skew_ms >= at else false;
+        // The saved skew is any i64, so the sum saturates: a skew at the top of
+        // i64 reaches every expiry, and an expiry at the bottom is always passed.
+        const expiring = if (a.expires_at_ms) |at| a.now() +| a.skew_ms >= at else false;
         try a.stepGate(.{ .send = .{ .key = key, .expiring = expiring } });
     }
 
@@ -449,7 +451,7 @@ pub const Auth = struct {
             // Not the redirect the flow asked for: it fails every check.
             else => oauth.Response{},
         };
-        a.response_error = r.err_description orelse r.err;
+        a.response_error = if (r.err_description) |d| oauth.descriptionText(d) orelse r.err else r.err;
         a.pending_code = r.code;
         try a.stepFlow(.{ .responded = oauth.checkResponse(r, &a.state, issuer, a.meta.?.iss_supported) });
     }
@@ -1119,53 +1121,49 @@ test "a refused refresh asks for a sign-in naming the refusal, and so does a log
     }
 }
 
-/// A saved credential of any shape: `restore` takes it or returns false, and
-/// a false keeps the credential in use.
-fn fuzzRestore(_: void, smith: *std.testing.Smith) !void {
+test "a saved skew or expiry at the edge of i64 saturates the expiry check instead of overflowing" {
     const testing = std.testing;
     var client: http.Client = undefined;
     try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
     defer client.deinit();
     var a: Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{ .refresh_via_host = true }, null);
     defer a.deinit();
-    try testing.expect(try a.restore("{\"access\":\"at1\",\"refresh\":\"rt\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}"));
-    var buffer: [1024]u8 = undefined;
-    const len = smith.sliceWeightedBytes(&buffer, &.{
-        .rangeAtMost(u8, 0x20, 0x7e, 8),
-        .rangeAtMost(u8, 0x00, 0xff, 1),
-        .value(u8, '{', 3),
-        .value(u8, '}', 3),
-        .value(u8, '"', 5),
-        .value(u8, '\\', 2),
-        .value(u8, ':', 3),
-        .value(u8, ',', 3),
-    });
-    const taken = a.restore(buffer[0..len]) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => return error.TestUnexpectedResult,
+    const saved = "{{\"access\":\"at\",\"refresh\":\"rt\",\"expires_at_ms\":{d},\"skew_ms\":{d},\"token_endpoint\":\"http://127.0.0.1:9/token\"," ++
+        "\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}}";
+    const now = a.now();
+    const hour: i64 = 3_600_000;
+    const max = std.math.maxInt(i64);
+    const min = std.math.minInt(i64);
+    const cases = [_]struct { expires_at_ms: i64, skew_ms: i64, due: bool }{
+        // The skew is added to the clock. At the top of i64 the sum saturates,
+        // so every expiry is within it and the login is due.
+        .{ .expires_at_ms = now + hour, .skew_ms = max, .due = true },
+        .{ .expires_at_ms = now + hour, .skew_ms = max - 1, .due = true },
+        .{ .expires_at_ms = max, .skew_ms = max, .due = true },
+        .{ .expires_at_ms = 0, .skew_ms = max, .due = true },
+        // An expiry at the bottom of i64 is out of range and reads as expired,
+        // whatever the skew.
+        .{ .expires_at_ms = min, .skew_ms = min, .due = true },
+        .{ .expires_at_ms = min, .skew_ms = -1, .due = true },
+        .{ .expires_at_ms = min, .skew_ms = 0, .due = true },
+        // A negative skew is no window before the expiry: a login that
+        // expires later reads as live.
+        .{ .expires_at_ms = now + hour, .skew_ms = min, .due = false },
+        .{ .expires_at_ms = now + hour, .skew_ms = -1, .due = false },
+        // An ordinary skew, and an expiry at the top of i64 that it cannot reach.
+        .{ .expires_at_ms = now + hour, .skew_ms = 30_000, .due = false },
+        .{ .expires_at_ms = now - hour, .skew_ms = 30_000, .due = true },
+        .{ .expires_at_ms = max, .skew_ms = 30_000, .due = false },
     };
-    if (taken) {
-        try testing.expect(oauth.validToken(a.access.?));
-        try testing.expect(a.cred != null);
-    } else {
-        try testing.expectEqualStrings("at1", a.access.?);
-        try testing.expectEqualStrings("http://127.0.0.1:9/token", a.cred.?.token_endpoint);
+    var buffer: [512]u8 = undefined;
+    for (cases, 1..) |case, key| {
+        try testing.expect(try a.restore(try std.mem.print(&buffer, saved, .{ case.expires_at_ms, case.skew_ms })));
+        a.actions.clearRetainingCapacity();
+        try a.beforeSend(key);
+        // A login that is due waits for the host's refresh; one that is live goes out.
+        try testing.expect(a.actions.items.len > 0);
+        try testing.expectEqual(case.due, a.actions.items[0] == .refresh_due);
     }
-}
-
-test "a saved credential of any shape is taken whole or not at all" {
-    try std.testing.fuzz({}, fuzzRestore, .{
-        .corpus = &.{
-            "",
-            "{}",
-            "not json",
-            "{\"access\":\"at2\"}",
-            "{\"access\":\"at\\r\\n2\",\"method\":\"none\",\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\"}",
-            "{\"access\":\"at2\",\"refresh\":null,\"expires_at_ms\":\"soon\",\"skew_ms\":-1,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"revocation_endpoint\":null,\"resource\":\"r\",\"client_id\":\"c\",\"client_secret\":null,\"method\":\"none\",\"scope\":[\"a\",7],\"step_up\":{}}",
-            "{\"access\":\"at2\",\"token_endpoint\":\"https://0.0.0.0:1/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}",
-            "{\"access\":\"at2\",\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"dpop\"}",
-        },
-    });
 }
 
 test "a request a sign-in is needed for gives up only after the sign-in is announced" {

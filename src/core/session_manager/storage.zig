@@ -26,7 +26,7 @@ const Io = std.Io;
 pub const hooks = build_options.hooks and @import("builtin").target.os.tag != .windows;
 pub const Fault = if (hooks) @import("storage_fault.zig").Fault else void;
 
-pub const folder_mode: std.posix.mode_t = 0o700;
+const folder_mode: std.posix.mode_t = 0o700;
 pub const file_mode: std.posix.mode_t = 0o600;
 /// A blob never changes once written, and a tool may open it by path (D49).
 pub const blob_mode: std.posix.mode_t = 0o400;
@@ -117,7 +117,7 @@ pub const Access = enum { read_only, read_write };
 
 pub const Kind = enum { file, directory, other };
 
-pub const Stat = struct {
+const Stat = struct {
     size: u64,
     kind: Kind,
     /// Permission bits only (`0o777` mask).
@@ -269,11 +269,20 @@ pub const Storage = struct {
                 .read_only => .read_only,
                 .read_write => .read_write,
             },
-            .allow_directory = false,
-            .follow_symlinks = false,
-            .resolve_beneath = true,
-        }) catch |err| return translate(err);
-        return .{ .handle = handle };
+            .NOFOLLOW = true,
+            .NONBLOCK = true,
+        };
+        if (@hasField(std.posix.O, "CLOEXEC")) flags.CLOEXEC = true;
+        if (@hasField(std.posix.O, "NOCTTY")) flags.NOCTTY = true;
+        if (@hasField(std.posix.O, "LARGEFILE")) flags.LARGEFILE = true;
+        if (@hasField(std.posix.O, "RESOLVE_BENEATH")) flags.RESOLVE_BENEATH = true;
+        const fd = try openAt(dir.handle.handle, name, flags);
+        const handle: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+        errdefer handle.close(s.io);
+        const st = handle.stat(s.io) catch |err| return translate(err);
+        if (st.kind != .file) return error.Refused;
+        try clearNonblocking(fd);
+        return .{ .handle = .{ .handle = fd, .flags = .{ .nonblocking = false } } };
     }
 
     pub fn closeFile(s: Storage, file: File) void {
@@ -293,10 +302,30 @@ pub const Storage = struct {
         return file.handle.length(s.io) catch |err| translate(err);
     }
 
+    /// Stats an open file's own handle, so a name that another process
+    /// appends to cannot be swapped under the read. Size and modification
+    /// time together are what a reader uses to tell whether what it cached
+    /// from this file is still current.
+    pub fn statFile(s: Storage, file: File) Error!Stat {
+        try s.alive();
+        const st = file.handle.stat(s.io) catch |err| return translate(err);
+        return .{
+            .size = st.size,
+            .kind = switch (st.kind) {
+                .file => .file,
+                .directory => .directory,
+                else => .other,
+            },
+            .mode = st.permissions.toMode() & 0o777,
+            .mtime_ms = st.mtime.toMilliseconds(),
+        };
+    }
+
     /// Reads into `buffer` from `offset` until it is full or the file ends.
     /// Returns the number of bytes read.
     pub fn readAt(s: Storage, file: File, buffer: []u8, offset: u64) Error!usize {
         try s.alive();
+        if (hooks) if (s.fault) |f| if (f.takeReadFailure()) return f.fail_error;
         var done: usize = 0;
         while (done < buffer.len) {
             const n = file.handle.readPositional(s.io, &.{buffer[done..]}, offset + done) catch |err|
@@ -379,6 +408,36 @@ pub const Storage = struct {
 
     pub fn unlock(s: Storage, file: File) void {
         file.handle.unlock(s.io);
+    }
+
+    /// Records the writer's PID in the lock file the caller holds. Best
+    /// effort: a failed write leaves the file as it was, and `readLockPid`
+    /// then reports no PID. It skips `mutate`, so fault schedules see only
+    /// the session's own writes.
+    pub fn writeLockPid(s: Storage, file: File, pid: i64) void {
+        if (pid <= 0) return;
+        var buf: [lock_pid_max_bytes]u8 = undefined;
+        const text = std.mem.print(&buf, "{d}\n", .{pid}) catch return;
+        file.handle.writePositionalAll(s.io, text, 0) catch return;
+        file.handle.setLength(s.io, text.len) catch return;
+    }
+
+    /// Empties the PID record on a clean close, so a free lock file reads as
+    /// empty. Best effort, like `writeLockPid`.
+    pub fn clearLockPid(s: Storage, file: File) void {
+        file.handle.setLength(s.io, 0) catch return;
+    }
+
+    /// The PID the lock file's writer recorded, or null when none is readable.
+    pub fn readLockPid(s: Storage, file: File) ?i64 {
+        var buf: [lock_pid_max_bytes]u8 = undefined;
+        var done: usize = 0;
+        while (done < buf.len) {
+            const n = file.handle.readPositional(s.io, &.{buf[done..]}, done) catch return null;
+            if (n == 0) break;
+            done += n;
+        }
+        return parseLockPid(buf[0..done]);
     }
 
     /// Renames within the root. A file rename replaces an existing file; a
@@ -497,7 +556,22 @@ pub const Storage = struct {
     }
 };
 
-pub const Listing = struct {
+/// Bytes read from a lock file to find its writer's PID. A signed 64-bit
+/// number has at most 19 digits, so this leaves room for the newline.
+const lock_pid_max_bytes: usize = 32;
+
+/// The PID a lock file's writer recorded: digits only, with surrounding
+/// whitespace allowed, naming a positive process. Anything else is null.
+fn parseLockPid(bytes: []const u8) ?i64 {
+    const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    for (trimmed) |byte| if (!std.ascii.isDigit(byte)) return null;
+    const pid = std.fmt.parseInt(i64, trimmed, 10) catch return null;
+    if (pid <= 0) return null;
+    return pid;
+}
+
+const Listing = struct {
     io: Io,
     iterator: Io.Dir.Iterator,
 
@@ -763,6 +837,7 @@ fn translate(err: anyerror) Error {
 // Tests
 
 const testing = std.testing;
+const testing_corpus = @import("testing_corpus.zig");
 
 fn testRoot(tmp: *testing.TmpDir) Dir {
     return .{ .handle = tmp.dir };
@@ -806,6 +881,82 @@ test "folders are 0700 and files are 0600" {
     }
     try testing.expectEqual(Kind.directory, (try s.stat(root, "session")).kind);
     try testing.expectEqual(Kind.file, (try s.stat(sub, "log.jsonl")).kind);
+}
+
+test "a FIFO opens as Refused at once, read-only or read-write, and a regular file still reads and writes" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const fifo_c = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const s: Storage = .{ .io = testing.io };
+    const root = testRoot(&tmp);
+    const base = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(base);
+    var fifo_buf: [std.posix.PATH_MAX]u8 = undefined;
+    const fifo_path = try std.mem.printSentinel(&fifo_buf, "{s}/log.jsonl", .{base}, 0);
+    try testing.expectEqual(@as(c_int, 0), fifo_c.mkfifo(fifo_path, 0o600));
+    // No process writes or reads it, so a blocking open would never return.
+    try testing.expectError(error.Refused, s.openFile(root, "log.jsonl", .read_only));
+    try testing.expectError(error.Refused, s.openFile(root, "log.jsonl", .read_write));
+
+    // The handle of a regular file waits as before.
+    const created = try s.createFile(root, "plain");
+    try s.writeAt(created, "abc", 0);
+    s.closeFile(created);
+    const opened = try s.openFile(root, "plain", .read_write);
+    defer s.closeFile(opened);
+    try testing.expect(!opened.handle.flags.nonblocking);
+    const status = std.posix.system.fcntl(opened.handle.handle, std.posix.F.GETFL, @as(usize, 0));
+    try testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(status));
+    const nonblock = @as(usize, 1) << @bitOffsetOf(std.posix.O, "NONBLOCK");
+    try testing.expectEqual(@as(usize, 0), @as(usize, @intCast(status)) & nonblock);
+    try s.writeAt(opened, "d", 3);
+    var buffer: [4]u8 = undefined;
+    try testing.expectEqual(@as(usize, 4), try s.readAt(opened, &buffer, 0));
+    try testing.expectEqualStrings("abcd", &buffer);
+}
+
+test "a Unix socket opens as Refused, read-only or read-write" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const sys = std.posix.system;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const s: Storage = .{ .io = testing.io };
+    const root = testRoot(&tmp);
+    const rc = sys.socket(sys.AF.UNIX, sys.SOCK.STREAM, 0);
+    try testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(rc));
+    const sock: std.posix.fd_t = @intCast(rc);
+    defer _ = sys.close(sock);
+    // `tmpDir` is under the test's working folder; a path from there fits in
+    // the 104 bytes macOS gives a socket's name, where the full path may not.
+    var addr: sys.sockaddr.un = .{ .path = @splat(0) };
+    _ = try std.mem.print(addr.path[0 .. addr.path.len - 1], ".zig-cache/tmp/{s}/log.jsonl", .{&tmp.sub_path});
+    try testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(sys.bind(sock, @ptrCast(&addr), @sizeOf(sys.sockaddr.un))));
+    try testing.expectEqual(Kind.other, (try s.stat(root, "log.jsonl")).kind);
+    try testing.expectError(error.Refused, s.openFile(root, "log.jsonl", .read_only));
+    try testing.expectError(error.Refused, s.openFile(root, "log.jsonl", .read_write));
+    try testing.expectEqual(error.AccessDenied, ioFault(error.Refused));
+}
+
+test "a failed open keeps its cause: EROFS is ReadOnly, and a socket or device is Refused" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const E = if (builtin.target.os.tag == .linux) std.os.linux.E else std.c.E;
+    try testing.expectEqual(error.ReadOnly, openErrno(E.ROFS));
+    try testing.expectEqual(error.ReadOnlyFileSystem, ioFault(openErrno(E.ROFS)));
+    inline for (.{ E.NXIO, E.NODEV, E.LOOP, E.ISDIR, E.NOTDIR, E.ACCES, E.PERM, E.INVAL, E.ILSEQ }) |errno| {
+        try testing.expectEqual(error.Refused, openErrno(errno));
+    }
+    if (comptime builtin.target.os.tag.isDarwin()) try testing.expectEqual(error.Refused, openErrno(@as(E, @fromBackingInt(@intCast(102)))));
+    // The rest give what `std.posix.openat` and `translate` gave before.
+    try testing.expectEqual(error.NotFound, openErrno(E.NOENT));
+    try testing.expectEqual(error.AlreadyExists, openErrno(E.EXIST));
+    try testing.expectEqual(error.NoSpace, openErrno(E.NOSPC));
+    try testing.expectEqual(error.TooBig, openErrno(E.FBIG));
+    inline for (.{ E.MFILE, E.NFILE, E.NAMETOOLONG, E.NOMEM, E.BUSY, E.AGAIN, E.TXTBSY }) |errno| {
+        try testing.expectEqual(error.Io, openErrno(errno));
+    }
 }
 
 test "a read-only file is written through its own handle and opens read-only only" {
@@ -978,4 +1129,73 @@ test "listing names every entry" {
     };
     try testing.expectEqual(@as(usize, 1), files);
     try testing.expectEqual(@as(usize, 1), dirs);
+}
+
+test "parseLockPid reads a positive PID and refuses every other shape" {
+    try testing.expectEqual(@as(?i64, 12345), parseLockPid("12345\n"));
+    try testing.expectEqual(@as(?i64, 42), parseLockPid("42"));
+    try testing.expectEqual(@as(?i64, 7), parseLockPid(" \t7\r\n"));
+    try testing.expectEqual(@as(?i64, null), parseLockPid(""));
+    try testing.expectEqual(@as(?i64, null), parseLockPid(" \r\n"));
+    try testing.expectEqual(@as(?i64, null), parseLockPid("0\n"));
+    try testing.expectEqual(@as(?i64, null), parseLockPid("-1\n"));
+    try testing.expectEqual(@as(?i64, null), parseLockPid("+12\n"));
+    try testing.expectEqual(@as(?i64, null), parseLockPid("12abc\n"));
+    try testing.expectEqual(@as(?i64, null), parseLockPid("1_2\n"));
+    try testing.expectEqual(@as(?i64, null), parseLockPid("99999999999999999999999\n"));
+}
+
+test "a lock file records its writer's PID, a shorter one replaces it, and a clear empties it" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const s: Storage = .{ .io = testing.io };
+    const root = testRoot(&tmp);
+    const lock = try s.createFile(root, "lock");
+    defer s.closeFile(lock);
+    try testing.expect(try s.tryLock(lock));
+    try testing.expectEqual(@as(?i64, null), s.readLockPid(lock));
+
+    s.writeLockPid(lock, 1234567);
+    try testing.expectEqual(@as(?i64, 1234567), s.readLockPid(lock));
+    s.writeLockPid(lock, 42);
+    try testing.expectEqual(@as(u64, 3), try s.length(lock));
+    try testing.expectEqual(@as(?i64, 42), s.readLockPid(lock));
+
+    s.writeLockPid(lock, 0);
+    try testing.expectEqual(@as(?i64, 42), s.readLockPid(lock));
+    s.clearLockPid(lock);
+    try testing.expectEqual(@as(u64, 0), try s.length(lock));
+    try testing.expectEqual(@as(?i64, null), s.readLockPid(lock));
+    s.unlock(lock);
+}
+
+test "a lock file with bytes that are not a PID reads as no PID" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const s: Storage = .{ .io = testing.io };
+    const root = testRoot(&tmp);
+    const lock = try s.createFile(root, "lock");
+    defer s.closeFile(lock);
+    try s.writeAt(lock, "not-a-pid\n", 0);
+    try s.sync(lock);
+    try testing.expectEqual(@as(?i64, null), s.readLockPid(lock));
+}
+
+test "lock pid parsing never panics on arbitrary bytes" {
+    try testing.fuzz({}, fuzzLockPid, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_session_lock_pid.*) });
+}
+
+test "every saved input of the session_lock_pid fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try testing_corpus.expectSavedSlicesWithin(@import("build_options").fuzz_corpus_session_lock_pid, lock_pid_buffer_bytes);
+}
+
+/// The most bytes of a lock file `fuzzLockPid` reads. A longer one reads as empty.
+const lock_pid_buffer_bytes = 64;
+
+fn fuzzLockPid(_: void, smith: *testing.Smith) anyerror!void {
+    var buffer: [lock_pid_buffer_bytes]u8 = undefined;
+    const len = smith.slice(&buffer);
+    if (parseLockPid(buffer[0..len])) |pid| {
+        try testing.expect(pid > 0);
+    }
 }

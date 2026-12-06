@@ -7,8 +7,8 @@ const stream_provider = @import("../core/agent/stream_provider.zig");
 const provider_set = @import("../core/gateway/provider_set.zig");
 const definitions = @import("../core/config/configured_provider.zig");
 const chat_completions = @import("chat_completions.zig");
-const gateway_client = @import("client.zig");
 const host_stream = @import("host_stream_provider.zig");
+const vercel_model_policy = @import("vercel_model_policy.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -59,8 +59,10 @@ pub fn bundle(raw: ?*anyopaque, definition: *const definitions.Definition) provi
             .stream_fn = stream,
             .build_request_fn = buildRequest,
             .project_replay_fn = chat_completions.project_replay,
+            .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
+            .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
         },
-        .model_catalog = chat_completions.model_catalog_provider(own),
+        .model_catalog = chat_completions.declared_model_catalog_provider(own),
     };
 }
 
@@ -92,14 +94,7 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
     const opened = try host_stream.openPost(alloc, transport, request, endpoint, &headers, payload);
     defer transport.close(opened.handle);
     if (opened.status != .ok) {
-        const body = try host_stream.readErrorBody(alloc, transport, opened.handle, request);
-        return .{ .failed = .{
-            .kind = gateway_client.httpFailureKind(alloc, .fromHttpStatus(opened.status), body),
-            .http_status = opened.status,
-            .detail = body,
-            .retry_after_seconds = opened.retry_after_seconds,
-            .ownership = .owned,
-        } };
+        return host_stream.refusedFailure(alloc, opened, request, try host_stream.readErrorBody(alloc, transport, opened.handle, request));
     }
 
     var reader: host_stream.HostStreamReader = undefined;
@@ -128,6 +123,18 @@ const reply_sse =
     "data: {\"id\":\"chat-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"libfx on a custom provider\"},\"finish_reason\":null}]}\n\n" ++
     "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
     "data: [DONE]\n\n";
+
+test "host chat completions replies bind their reasoning for the models that bind it" {
+    const alloc = std.testing.allocator;
+    var fake = FakeTransport{ .model = "local-model", .responses = &.{} };
+    defer fake.deinit();
+    var context = try Context.init(alloc, fake.transport(), test_provider);
+    defer context.deinit(alloc);
+    const agent_stream = bundle(&context, context.definition()).agent_stream.?;
+    try std.testing.expect(agent_stream.bindsReasoning("claude-opus-4-6"));
+    try std.testing.expect(agent_stream.bindsReasoning("anthropic/claude-opus-4.6"));
+    try std.testing.expect(!agent_stream.bindsReasoning("local-model"));
+}
 
 test "host chat completions posts the CLI's request to the provider's base URL without credentials" {
     const alloc = std.testing.allocator;

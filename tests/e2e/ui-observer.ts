@@ -18,7 +18,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN } from "../evals/eval-helpers";
+import { FX_BIN, runTeardownSync } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -27,6 +27,7 @@ import {
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  shellQuote,
 } from "./tmux-helpers";
 import { readTapeFrames } from "./render-lab/tape";
 
@@ -148,19 +149,24 @@ function isScenarioName(value: string | undefined): value is ScenarioName {
 
 function createFixtureRoot(autoPermissions = false) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-ui-observer-fixture-")));
-  const home = join(root, "home");
-  const workspace = join(root, "workspace");
-  mkdirSync(join(home, ".fx"), { recursive: true });
-  mkdirSync(workspace, { recursive: true });
-  writeFileSync(
-    join(home, ".fx", "settings.json"),
-    JSON.stringify({
-      sandbox: "none",
-      permission_mode: autoPermissions ? "auto" : "ask",
-      permission: {},
-    }),
-  );
-  return { root, home: realpathSync(home), workspace: realpathSync(workspace) };
+  try {
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(
+      join(home, ".fx", "settings.json"),
+      JSON.stringify({
+        sandbox: "none",
+        permission_mode: autoPermissions ? "auto" : "ask",
+        permission: {},
+      }),
+    );
+    return { root, home: realpathSync(home), workspace: realpathSync(workspace) };
+  } catch (err) {
+    runTeardownSync([["rmSync(root)", () => rmSync(root, { recursive: true, force: true })]], true);
+    throw err;
+  }
 }
 
 function createArtifactDir(keep: boolean): string {
@@ -601,7 +607,7 @@ async function setupScenario(
   }
 
   const session = await TmuxSession.create({
-    cmd: FX_BIN,
+    cmd: shellQuote(FX_BIN),
     cwd: fixture.workspace,
     env: gatewayEnv(fixture, gateway, artifactDir),
     width: size.width,

@@ -39,6 +39,11 @@ pub fn build(b: *std.Build) void {
         "napi-surface",
         "Build a Node-API addon surface (core)",
     ) orelse .none;
+    const libfx_symbols = b.option(
+        bool,
+        "libfx-symbols",
+        "Keep function names in the WebAssembly surfaces and the Node-API addon, for size reports",
+    ) orelse false;
 
     const sanitize_thread = b.option(
         bool,
@@ -47,6 +52,7 @@ pub fn build(b: *std.Build) void {
     ) orelse false;
 
     const git_commit = readGitCommit(b);
+    const build_number = readBuildNumber(b);
     const app_version = readAppVersion(b);
     const update_channel = b.option(UpdateChannel, "update-channel", "Build update channel (stable or dev)") orelse .stable;
     // Builds and runs the unit suites on Windows, where they are left out by
@@ -60,13 +66,22 @@ pub fn build(b: *std.Build) void {
 
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "git_commit", git_commit);
+    build_options.addOption(u32, "build_number", build_number);
     build_options.addOption([]const u8, "app_version", app_version);
     build_options.addOption([]const u8, "update_channel", @tagName(update_channel));
     build_options.addOption(WasmSurface, "wasm_surface", .none);
     // Whether this is a libfx artifact, which leaves out what only the fx
     // binary uses, such as its E2E test controls.
     build_options.addOption(bool, "libfx", false);
+    build_options.addOption(bool, "trace_log", true);
     build_options.addOption(bool, "builtin_tools", true);
+    // Whether this build runs libfx's ACP kernel (fx-core.wasm and the
+    // Node addon). Its switches are then constants, so the branches it
+    // never takes are not compiled in. `fx acp` and fx-term.wasm run the
+    // full kernel; unit tests set the switches per config
+    // (src/core/cli/acp_runner.zig).
+    build_options.addOption(bool, "libfx_kernel", false);
+    build_options.addOption([]const u8, "google_oauth_client_secret", readGoogleOAuthClientSecret(b));
 
     const fuzz_corpora = readFuzzCorpora(b);
     const fuzz_corpus = addFuzzCorpusModule(b, fuzz_corpora);
@@ -157,7 +172,10 @@ pub fn build(b: *std.Build) void {
     // a library extern in a static executable that is not. `install-test`
     // does not install fx, so the build links only the tests. Run it from the
     // repository root after `zig build` with the same prefix.
-    const pgso_tests = b.addTest(.{ .root_module = exe.root_module });
+    const pgso_tests = b.addTest(.{
+        .root_module = exe.root_module,
+        .filters = test_filters,
+    });
     pgso_tests.pie = true;
     const install_pgso_tests = b.addInstallArtifact(pgso_tests, .{ .dest_sub_path = "fx-test" });
     b.step("install-test", "Install the unit test executable without running it").dependOn(&install_pgso_tests.step);
@@ -249,6 +267,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    attachColdBlobs(b, fuzz_root);
     fuzz_root.addImport("build_options", build_options.createModule());
     fuzz_root.addImport("fuzz_corpus", fuzz_corpus);
     fuzz_root.addImport("fuzz_seed", fuzz_seed);
@@ -260,10 +279,10 @@ pub fn build(b: *std.Build) void {
     });
 
     if (wasm_surface != .none) {
-        addWasmArtifact(b, wasm_surface, git_commit, app_version, update_channel);
+        addWasmArtifact(b, wasm_surface, git_commit, app_version, update_channel, libfx_symbols);
     }
     if (napi_surface != .none) {
-        addNapiArtifact(b, napi_surface, target, git_commit, app_version, update_channel);
+        addNapiArtifact(b, napi_surface, target, git_commit, app_version, update_channel, libfx_symbols);
     }
 
     // --- file_index search benchmark ---
@@ -273,6 +292,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
+    benchmark_exports_mod.addImport("build_options", build_options.createModule());
     const file_index_bench = b.addExecutable(.{
         .name = "file-index-bench",
         .root_module = b.createModule(.{
@@ -410,6 +430,27 @@ pub fn build(b: *std.Build) void {
     const run_bench_step = b.step("run-bench-file-index", "Build and run file_index search benchmark");
     run_bench_step.dependOn(&run_bench.step);
 
+    // --- grep_files scan benchmark ---
+    const grep_bench = b.addExecutable(.{
+        .name = "grep-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("benchmarks/grep_bench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    grep_bench.root_module.addImport("benchmark_exports", benchmark_exports_mod);
+    const install_grep_bench = b.addInstallArtifact(grep_bench, .{});
+    const bench_grep_step = b.step("bench-grep", "Build the grep_files scan benchmark");
+    bench_grep_step.dependOn(&install_grep_bench.step);
+
+    const run_grep_bench = b.addRunArtifact(grep_bench);
+    run_grep_bench.step.dependOn(&install_grep_bench.step);
+    run_grep_bench.addPassthruArgs();
+    const run_bench_grep_step = b.step("run-bench-grep", "Build and run the grep_files scan benchmark");
+    run_bench_grep_step.dependOn(&run_grep_bench.step);
+
     // --- UI activity progress benchmark ---
     const ui_activity_bench = b.addExecutable(.{
         .name = "ui-activity-progress-bench",
@@ -541,8 +582,13 @@ pub fn build(b: *std.Build) void {
             output_name,
         );
         pgso_ir_step.dependOn(&install_ir.step);
-        // The tests launch the fx installed under this build's prefix.
-        if (artifact == .unit_tests) pgso_ir_step.dependOn(b.getInstallStep());
+        // The tests launch the fx installed under this build's prefix. Run `fx`
+        // before the unit test IR compile so their LLVM passes do not overlap on
+        // a 16 GiB runner.
+        if (artifact == .unit_tests) {
+            selected.step.dependOn(b.getInstallStep());
+            pgso_ir_step.dependOn(b.getInstallStep());
+        }
     } else {
         const missing_artifact = b.addFail(
             "pgso-ir requires -Dpgso-artifact",
@@ -557,6 +603,7 @@ fn addWasmArtifact(
     git_commit: []const u8,
     app_version: []const u8,
     update_channel: UpdateChannel,
+    keep_symbols: bool,
 ) void {
     const wasm_target = b.resolveTargetQuery(.{
         .cpu_arch = .wasm32,
@@ -579,7 +626,14 @@ fn addWasmArtifact(
     wasm_options.addOption([]const u8, "update_channel", @tagName(update_channel));
     wasm_options.addOption(WasmSurface, "wasm_surface", surface);
     wasm_options.addOption(bool, "libfx", true);
-    wasm_options.addOption(bool, "builtin_tools", true);
+    // The core surface starts with `minimal_kernel`, which never reads
+    // `FX_TRACE*`; only the term surface runs the full app, and the SDK tests
+    // turn tracing on there through `env:`.
+    wasm_options.addOption(bool, "trace_log", surface == .term);
+    wasm_options.addOption(bool, "builtin_tools", surface == .term);
+    wasm_options.addOption(bool, "libfx_kernel", surface == .core);
+    // libfx has no Google plan sign-in, so it never carries the secret.
+    wasm_options.addOption([]const u8, "google_oauth_client_secret", "");
 
     const wasm_root = switch (surface) {
         .core => "src/wasm_core_main.zig",
@@ -599,7 +653,7 @@ fn addWasmArtifact(
             .omit_frame_pointer = true,
             .unwind_tables = .none,
             .error_tracing = false,
-            .strip = true,
+            .strip = !keep_symbols,
         }),
     });
     if (surface == .core) wasm_exe.stack_size = 1024 * 1024;
@@ -607,10 +661,16 @@ fn addWasmArtifact(
     _ = addSessionManager(b, wasm_exe.root_module, wasm_target, .small, true, &.{});
 
     const install_wasm = b.addInstallArtifact(wasm_exe, .{});
+    attachColdBlobs(b, wasm_exe.root_module);
     const wasm_step = b.step(name ++ "-wasm", description);
     wasm_step.dependOn(&install_wasm.step);
     b.getInstallStep().dependOn(&install_wasm.step);
 }
+
+/// The Node addon's mode, whatever `-Doptimize` says. It parses untrusted
+/// JavaScript and protocol input, so it keeps every safety check;
+/// scripts/pgso/addon.py makes it smaller with a profile, not with ReleaseSmall.
+const napi_optimize: std.lang.Optimize = .safe;
 
 fn addNapiArtifact(
     b: *std.Build,
@@ -619,6 +679,7 @@ fn addNapiArtifact(
     git_commit: []const u8,
     app_version: []const u8,
     update_channel: UpdateChannel,
+    keep_symbols: bool,
 ) void {
     const napi_options = b.addOptions();
     napi_options.addOption([]const u8, "git_commit", git_commit);
@@ -626,8 +687,15 @@ fn addNapiArtifact(
     napi_options.addOption([]const u8, "update_channel", @tagName(update_channel));
     napi_options.addOption(NapiSurface, "napi_surface", surface);
     napi_options.addOption(bool, "libfx", true);
+    // The addon starts with `minimal_kernel`, so startup never calls
+    // `configureFromEnv` and nothing sets a log file
+    // (`sdk/tests/test-native-core-misuse.mjs` holds that). The trace log
+    // would only add its formatting at every call site.
+    napi_options.addOption(bool, "trace_log", false);
     // libfx agents run only the host's tools, so the addon leaves fx's out.
     napi_options.addOption(bool, "builtin_tools", false);
+    napi_options.addOption(bool, "libfx_kernel", true);
+    napi_options.addOption([]const u8, "google_oauth_client_secret", "");
 
     const root = switch (surface) {
         .core => "src/napi_core_main.zig",
@@ -639,7 +707,7 @@ fn addNapiArtifact(
         .root_module = b.createModule(.{
             .root_source_file = b.path(root),
             .target = target,
-            .optimize = .safe,
+            .optimize = napi_optimize,
             .link_libc = true,
             // Node never unwinds C++ exceptions through the addon, and its Zig
             // code already bounds-checks in ReleaseSafe, so unwind tables and
@@ -652,11 +720,11 @@ fn addNapiArtifact(
             .omit_frame_pointer = false,
             .unwind_tables = .none,
             .error_tracing = false,
-            .strip = true,
+            .strip = !keep_symbols,
         }),
     });
     lib.root_module.addImport("build_options", napi_options.createModule());
-    _ = addSessionManager(b, lib.root_module, target, .safe, null, &.{});
+    _ = addSessionManager(b, lib.root_module, target, napi_optimize, null, &.{});
     const node_include = b.option(
         []const u8,
         "node-include-dir",
@@ -665,11 +733,12 @@ fn addNapiArtifact(
     const node_api = b.addTranslateC(.{
         .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ node_include, "node_api.h" }) },
         .target = target,
-        .optimize = .safe,
+        .optimize = napi_optimize,
     });
     node_api.addSystemIncludePath(.{ .cwd_relative = node_include });
     lib.root_module.addImport("node_api", node_api.createModule());
     lib.linker_allow_shlib_undefined = true;
+    attachColdBlobs(b, lib.root_module);
 
     const install = b.addInstallArtifact(lib, .{ .dest_sub_path = "libfx.node" });
     const step = b.step("libfx-napi", "Build the libfx Node-API core addon");
@@ -721,6 +790,29 @@ fn readGitCommit(b: *std.Build) []const u8 {
     return b.allocator.dupe(u8, trimmed) catch "unknown";
 }
 
+/// The build's number: how many commits main's first-parent history holds up
+/// to HEAD, so a later commit on main always has a higher number. The dev
+/// channel installs only a higher one (`update_target.Target.shouldInstall`).
+/// 0 when unknown, such as in a shallow checkout, where the count is wrong.
+fn readBuildNumber(b: *std.Build) u32 {
+    const shallow = switch (b.runFallible(
+        &.{ "git", "rev-parse", "--is-shallow-repository" },
+        .{ .stderr_behavior = .ignore },
+    )) {
+        .success => |stdout| stdout,
+        .spawn_failed, .bad_exit_code, .crashed => return 0,
+    };
+    if (!std.mem.eql(u8, std.mem.trim(u8, shallow, " \t\r\n"), "false")) return 0;
+    const out = switch (b.runFallible(
+        &.{ "git", "rev-list", "--count", "--first-parent", "HEAD" },
+        .{ .stderr_behavior = .ignore },
+    )) {
+        .success => |stdout| stdout,
+        .spawn_failed, .bad_exit_code, .crashed => return 0,
+    };
+    return std.fmt.parseInt(u32, std.mem.trim(u8, out, " \t\r\n"), 10) catch 0;
+}
+
 /// The session manager as its own module, rooted at its API. It imports
 /// nothing but its own options, and a file cannot belong to two modules, so
 /// fx reaches it only through `@import("session_manager")`. Its fuzz targets'
@@ -768,6 +860,28 @@ fn sessionManagerModule(
     });
     module.addImport("build_options", options.createModule());
     return module;
+}
+
+/// fx's Google Desktop OAuth client secret, which stays out of the source:
+/// the `google-oauth-client-secret` option, else FX_GOOGLE_OAUTH_CLIENT_SECRET
+/// (release workflows set it), else the git-ignored
+/// `.google-oauth-client-secret` file for hand builds. Empty when none is
+/// set; plan sign-in then says the build has no Google client secret.
+fn readGoogleOAuthClientSecret(b: *std.Build) []const u8 {
+    const value = b.option(
+        []const u8,
+        "google-oauth-client-secret",
+        "fx's Google Desktop OAuth client secret, for Google AI Ultra plan sign-in",
+    ) orelse b.graph.environ_map.get("FX_GOOGLE_OAUTH_CLIENT_SECRET") orelse readGoogleOAuthClientSecretFile(b);
+    return std.mem.trim(u8, value, " \t\r\n");
+}
+
+fn readGoogleOAuthClientSecretFile(b: *std.Build) []const u8 {
+    const path = b.pathJoin(&.{ b.root.sub_path, ".google-oauth-client-secret" });
+    return b.root.root_dir.handle.readFileAlloc(b.graph.io, path, b.allocator, .limited(4096)) catch |err| switch (err) {
+        error.FileNotFound => "",
+        else => std.debug.panic("could not read .google-oauth-client-secret: {t}", .{err}),
+    };
 }
 
 fn readAppVersion(b: *std.Build) []const u8 {
@@ -983,11 +1097,36 @@ fn addFuzzStep(
     };
     for (binaries) |binary| {
         if (binary.filters.len == 0) continue;
+        // Zig 0.17.1's self-hosted x86_64 backend records no fuzz coverage
+        // (`pcs_len` 0), causing `--fuzz` to fail or panic in the build runner.
         const tests = b.addTest(.{
             .name = binary.name,
             .root_module = binary.root,
             .filters = binary.filters,
+            .use_llvm = true,
         });
-        step.dependOn(&b.addRunArtifact(tests).step);
+        const run_tests = b.addRunArtifact(tests);
+        withoutTmux(run_tests);
+        step.dependOn(&run_tests.step);
     }
+}
+
+/// Runs fx's tests outside the developer's tmux: with no `TMUX` or
+/// `TMUX_PANE`, a tmux command a test runs cannot find the server the build
+/// was started in. `src/ui/tmux_command.zig` also gives every test call a
+/// private socket.
+fn withoutTmux(run: *std.Build.Step.Run) void {
+    run.removeEnvironmentVariable("TMUX");
+    run.removeEnvironmentVariable("TMUX_PANE");
+}
+
+var cached_cold_blobs: ?*std.Build.Module = null;
+
+fn attachColdBlobs(b: *std.Build, mod: *std.Build.Module) void {
+    const cold_blobs = cached_cold_blobs orelse blk: {
+        const created = @import("build_cold_blobs.zig").addModule(b);
+        cached_cold_blobs = created;
+        break :blk created;
+    };
+    mod.addImport("cold_blobs", cold_blobs);
 }

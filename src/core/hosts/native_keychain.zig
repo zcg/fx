@@ -1,8 +1,11 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const host = @import("host.zig");
 const io_mod = @import("../shared/io.zig");
+const process_group = @import("../shared/process_group.zig");
+const testing_close_hold = @import("../shared/testing_close_hold.zig");
 const select_watch = @import("../shared/select_watch.zig");
 const secret = @import("../auth/secret.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -33,6 +36,7 @@ pub const provider_key_service_name = "FX_CONFIGURED_PROVIDER_KEY_V1";
 /// rewrite that item (`mcp_host/credentials.zig` says why).
 pub const mcp_host_credentials_service_name = "FX_MCP_OAUTH_CREDENTIALS_V3";
 pub const oauth_session_service_name = "FX_OAUTH_SESSION_V1";
+pub const google_session_service_name = "FX_GOOGLE_SESSION_V1";
 /// The fx login's sign-outs that its issuer did not confirm, kept to revoke
 /// later (`auth/pending_revocation.zig`).
 pub const oauth_pending_revocations_service_name = "FX_OAUTH_PENDING_REVOCATIONS_V1";
@@ -45,6 +49,7 @@ pub const AccountBuffer = [256]u8;
 const passwd_scratch_bytes = 2048;
 const max_mcp_credentials_bytes: usize = 1024 * 1024;
 const max_oauth_session_bytes: usize = 64 * 1024;
+const max_google_session_bytes: usize = 256 * 1024;
 /// `pending_revocation.max_record_bytes`.
 const max_oauth_pending_revocations_bytes: usize = 256 * 1024;
 /// How long one Keychain call may take, in milliseconds; leased locks held
@@ -182,14 +187,27 @@ pub fn load(alloc: std.mem.Allocator) !?[]u8 {
     return loadFromService(alloc, service_name);
 }
 
+/// Caller owns the returned slice and must zero and free it via `secret.zeroAndFree`.
+pub fn loadGeminiApiKey(alloc: std.mem.Allocator) !?[]u8 {
+    return loadFromService(alloc, gemini_api_key_service_name);
+}
+
 /// Checks Keychain metadata only. It never asks Security.framework for the
 /// secret value and never spawns the `security` command-line tool.
 pub fn contains() Error!host.SecretStorePresence {
     return containsService(service_name);
 }
 
+pub fn geminiApiKeyPresence() Error!host.SecretStorePresence {
+    return containsService(gemini_api_key_service_name);
+}
+
 pub fn oauthSessionPresence() Error!host.SecretStorePresence {
     return containsService(oauth_session_service_name);
+}
+
+pub fn googleSessionPresence() Error!host.SecretStorePresence {
+    return containsService(google_session_service_name);
 }
 
 fn containsService(service: []const u8) Error!host.SecretStorePresence {
@@ -237,6 +255,10 @@ pub fn loadOAuthSession(alloc: std.mem.Allocator) !?[]u8 {
     return loadMcpValueMacControlled(alloc, oauth_session_service_name, null);
 }
 
+pub fn loadGoogleSession(alloc: std.mem.Allocator) Error!?[]u8 {
+    return loadMcpValueMacControlled(alloc, google_session_service_name, null);
+}
+
 fn loadFromService(alloc: std.mem.Allocator, service: []const u8) !?[]u8 {
     if (!isAvailable()) return null;
 
@@ -273,9 +295,8 @@ fn loadFromService(alloc: std.mem.Allocator, service: []const u8) !?[]u8 {
     }
     if (trimmed.len == result.stdout.len) return result.stdout;
 
-    const key = try alloc.dupe(u8, trimmed);
-    secret.zeroAndFree(alloc, result.stdout);
-    return key;
+    defer secret.zeroAndFree(alloc, result.stdout);
+    return try alloc.dupe(u8, trimmed);
 }
 
 fn storeArgv(account: []const u8) [8][]const u8 {
@@ -385,13 +406,30 @@ pub fn storeInteractive() Error!void {
 
     // Let macOS prompt for the secret; do not put it in argv.
     var account_buf: AccountBuffer = undefined;
-    const argv = try storeInteractiveArgv(&account_buf);
-    var child = std.process.spawn(io_mod.getIo(), .{
+    return runInteractiveStore(try storeInteractiveArgv(&account_buf));
+}
+
+/// The Gemini API key item, prompted the same way as `storeInteractive`.
+pub fn storeGeminiApiKeyInteractive() Error!void {
+    if (!isAvailable()) return error.UnsupportedPlatform;
+
+    var account_buf: AccountBuffer = undefined;
+    return runInteractiveStore(geminiStoreArgv(try accountName(&account_buf)));
+}
+
+fn geminiStoreArgv(account: []const u8) [8][]const u8 {
+    return .{ "/usr/bin/security", "add-generic-password", "-a", account, "-s", gemini_api_key_service_name, "-U", "-w" };
+}
+
+fn runInteractiveStore(argv: [8][]const u8) Error!void {
+    const spawned = process_group.spawn(io_mod.getIo(), .{
         .argv = &argv,
         .stdin = .inherit,
         .stdout = .inherit,
         .stderr = .inherit,
-    }) catch |err| return writeFailed("interactive_spawn", err);
+    }, .{}) catch |err| return writeFailed("interactive_spawn", err);
+    var child = spawned.child;
+    defer process_group.release(spawned.slot);
     const term = child.wait(io_mod.getIo()) catch |err| return writeFailed("interactive_wait", err);
     if (term != .exited or term.exited != 0) return writeFailedTerm("interactive_exit", term);
 }
@@ -450,6 +488,18 @@ pub fn storeOAuthSession(value: []const u8) Error!void {
 
 pub fn deleteOAuthSession(alloc: std.mem.Allocator) Error!bool {
     return deleteMcpValueMac(alloc, oauth_session_service_name);
+}
+
+pub fn storeGoogleSession(value: []const u8) Error!void {
+    if (!isAvailable()) return error.UnsupportedPlatform;
+    if (value.len == 0 or value.len > max_google_session_bytes) {
+        return error.KeychainWriteFailed;
+    }
+    return storeMcpValueMac(google_session_service_name, value);
+}
+
+pub fn deleteGoogleSession(alloc: std.mem.Allocator) Error!bool {
+    return deleteMcpValueMac(alloc, google_session_service_name);
 }
 
 /// Returns error.KeychainItemNotFound when no sign-out is kept.
@@ -522,13 +572,15 @@ fn storeValueMac(service: []const u8, value: []const u8) Error!void {
     var account_buf: AccountBuffer = undefined;
     const account = try accountName(&account_buf);
     const argv = storeValueArgv();
-    var child = std.process.spawn(io_mod.getIo(), .{
+    const spawned = process_group.spawn(io_mod.getIo(), .{
         .argv = &argv,
         .stdin = .pipe,
         .stdout = .ignore,
         .stderr = .ignore,
-    }) catch |err| return writeFailed("spawn", err);
+    }, .{}) catch |err| return writeFailed("spawn", err);
+    var child = spawned.child;
     defer child.kill(io_mod.getIo());
+    defer process_group.release(spawned.slot);
 
     var input = child.stdin orelse return writeFailed("stdin", error.BrokenPipe);
     child.stdin = null;
@@ -536,7 +588,7 @@ fn storeValueMac(service: []const u8, value: []const u8) Error!void {
     defer if (input_open) input.close(io_mod.getIo());
 
     var header_buffer: [96]u8 = undefined;
-    const header = std.mem.print(
+    const header = fmt_rt.bufPrint(
         &header_buffer,
         "{d}\n{d}\n{d}\n",
         .{ account.len, service.len, value.len },
@@ -627,7 +679,11 @@ const McpKeychainRunEvent = union(enum) {
 fn runMcpKeychainChild(
     context: *const McpKeychainRunContext,
 ) anyerror!std.process.RunResult {
-    return std.process.run(context.alloc, io_mod.getIo(), .{
+    // The reply can hold a saved session or MCP credentials, so its buffer grows
+    // through an allocator that wipes the blocks it gives back (see
+    // `loadFromChild`). The result's blocks come straight from `context.alloc`.
+    var wiping: secret.Wiping = .init(context.alloc);
+    return process_group.runChild(wiping.allocator(), io_mod.getIo(), .{
         .argv = context.argv,
         .stdout_limit = context.stdout_limit,
         .stderr_limit = .limited(4096),
@@ -673,7 +729,8 @@ fn abandonMcpKeychainRun(
     };
 }
 
-fn runMcpKeychainProcess(
+/// Public for `native_keychain_reply_tests.zig`, which runs a fake child.
+pub fn runMcpKeychainProcess(
     alloc: std.mem.Allocator,
     argv: []const []const u8,
     cancel_flag: ?*const std.atomic.Value(bool),
@@ -878,13 +935,15 @@ fn storeMcpValueMacControlled(
     const argv = mcpScriptArgv("store", account, service);
     // One deadline for the call: writing the value and waiting for the child.
     const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), keychain_process_timeout.duration);
-    var child = std.process.spawn(io_mod.getIo(), .{
+    const spawned = process_group.spawn(io_mod.getIo(), .{
         .argv = &argv,
         .stdin = .pipe,
         .stdout = .ignore,
         .stderr = .ignore,
-    }) catch |err| return writeFailed("native_spawn", err);
+    }, .{}) catch |err| return writeFailed("native_spawn", err);
+    var child = spawned.child;
     defer child.kill(io_mod.getIo());
+    defer process_group.release(spawned.slot);
 
     var input = child.stdin orelse return writeFailed("native_stdin", error.BrokenPipe);
     child.stdin = null;
@@ -909,7 +968,7 @@ fn deleteMcpValueMac(
     var account_buf: AccountBuffer = undefined;
     const account = try accountName(&account_buf);
     const argv = mcpScriptArgv("delete", account, service);
-    const result = std.process.run(alloc, io_mod.getIo(), .{
+    const result = process_group.runChild(alloc, io_mod.getIo(), .{
         .argv = &argv,
         .stdout_limit = .limited(16),
         .stderr_limit = .limited(4096),
@@ -1159,4 +1218,32 @@ test "Keychain value store uses a bounded PTY bridge without a secret argument" 
     for (argv) |arg| {
         try std.testing.expect(!std.mem.eql(u8, arg, "vca_secret_value"));
     }
+}
+
+test "the keychain helpers hold at the process door once a close saved" {
+    // Each runs a plain shell, never the real keychain.
+    const Load = struct {
+        fn run() void {
+            // Only whether the start held counts.
+            const key = loadFromChild(std.testing.allocator, &.{ "/bin/sh", "-c", "exit 0" }) catch return;
+            if (key) |bytes| std.testing.allocator.free(bytes);
+        }
+    };
+    const McpRun = struct {
+        fn run() void {
+            // Only whether the start held counts.
+            const result = runMcpKeychainProcess(std.testing.allocator, &.{ "/bin/sh", "-c", "exit 0" }, null, .limited(64)) catch return;
+            std.testing.allocator.free(result.stdout);
+            std.testing.allocator.free(result.stderr);
+        }
+    };
+    const InteractiveStore = struct {
+        fn run() void {
+            // Only whether the start held counts.
+            runInteractiveStore(.{ "/bin/sh", "-c", "exit 0", "sh", "", "", "", "" }) catch return;
+        }
+    };
+    try std.testing.expect(try testing_close_hold.heldAfterSave(Load.run, .{}));
+    try std.testing.expect(try testing_close_hold.heldAfterSave(McpRun.run, .{}));
+    try std.testing.expect(try testing_close_hold.heldAfterSave(InteractiveStore.run, .{}));
 }

@@ -7,6 +7,7 @@
 //! held. Every agent's worker thread reviews, so one mutex guards both rings.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
@@ -20,6 +21,39 @@ pub const max_reason_len: usize = 48;
 pub const max_action_len: usize = 240;
 /// Bytes kept of the reviewer's rationale.
 pub const max_rationale_len: usize = 1024;
+
+/// Sends kept for one review, as the review's own log keeps them
+/// (`auto_classifier.AttemptLog.capacity`): two minutes of tries can send
+/// more, so the last kept send is the newest, and `attempts_omitted` counts
+/// the rest.
+pub const max_attempts: usize = 16;
+/// Bytes kept of a failed send's error name, such as `ConnectionRefused`.
+pub const max_error_name_len: usize = 40;
+
+/// What one send to the reviewer returned.
+pub const AttemptResult = enum(u8) { answered, malformed, timed_out, transient_failure, permanent_failure, call_failed, cancelled };
+
+/// One send to the reviewer: its result, how long it took, and for a failed
+/// send what failed.
+pub const Attempt = struct {
+    result: AttemptResult,
+    elapsed_ms: u32,
+    error_name_buf: [max_error_name_len]u8 = @splat(0),
+    error_name_len: u8 = 0,
+    /// The reviewer's HTTP status, or 0 when none came.
+    http_status: u16 = 0,
+
+    pub fn init(result: AttemptResult, elapsed_ms: u32, error_name: []const u8, http_status: u16) Attempt {
+        var attempt: Attempt = .{ .result = result, .elapsed_ms = elapsed_ms, .http_status = http_status };
+        attempt.error_name_len = @intCast(copyInto(&attempt.error_name_buf, error_name));
+        return attempt;
+    }
+
+    /// The error or condition that failed the send; empty otherwise.
+    pub fn errorName(self: *const Attempt) []const u8 {
+        return self.error_name_buf[0..self.error_name_len];
+    }
+};
 
 pub const Outcome = enum(u8) {
     /// The reviewer cleared the action, and fx ran it.
@@ -62,6 +96,10 @@ pub const Review = struct {
     rationale_buf: [max_rationale_len]u8 = @splat(0),
     rationale_len: u16 = 0,
     rationale_total_bytes: u32 = 0,
+    attempts_buf: [max_attempts]Attempt = @splat(.{ .result = .answered, .elapsed_ms = 0 }),
+    attempts_len: u8 = 0,
+    /// Sends the review made that `attempts` does not keep.
+    attempts_omitted: u16 = 0,
 
     pub fn callId(self: *const Review) []const u8 {
         return self.call_id_buf[0..self.call_id_len];
@@ -90,6 +128,11 @@ pub const Review = struct {
     pub fn rationale(self: *const Review) []const u8 {
         return self.rationale_buf[0..self.rationale_len];
     }
+
+    /// The sends this review made, in order.
+    pub fn attempts(self: *const Review) []const Attempt {
+        return self.attempts_buf[0..self.attempts_len];
+    }
 };
 
 pub const Record = struct {
@@ -104,6 +147,8 @@ pub const Record = struct {
     action: []const u8 = "",
     reason: []const u8 = "",
     rationale: []const u8 = "",
+    attempts: []const Attempt = &.{},
+    attempts_omitted: u16 = 0,
     at_ms: i64,
 };
 
@@ -185,6 +230,10 @@ fn fill(slot: *Review, input: Record) void {
     slot.reason_len = @intCast(copyInto(&slot.reason_buf, input.reason));
     slot.action_len = @intCast(copySecretSafe(&slot.action_buf, input.action));
     slot.rationale_len = @intCast(copySecretSafe(&slot.rationale_buf, input.rationale));
+    const kept = @min(input.attempts.len, max_attempts);
+    @memcpy(slot.attempts_buf[0..kept], input.attempts[0..kept]);
+    slot.attempts_len = @intCast(kept);
+    slot.attempts_omitted = input.attempts_omitted +| @as(u16, @intCast(@min(input.attempts.len - kept, std.math.maxInt(u16))));
 }
 
 /// Records one review. A review that did not clear also goes to the held
@@ -247,7 +296,7 @@ const testing = std.testing;
 
 fn recordForTest(index: usize, outcome: Outcome) void {
     var id_buf: [32]u8 = undefined;
-    const id = std.mem.print(&id_buf, "call-{d}", .{index}) catch unreachable;
+    const id = fmt_rt.bufPrint(&id_buf, "call-{d}", .{index}) catch unreachable;
     record(.{
         .outcome = outcome,
         .risk = if (outcome == .caution) .high else .low,
@@ -570,4 +619,30 @@ fn reviewIsWhole(review: *const Review) bool {
     const seq = std.fmt.parseInt(usize, id[dash + 1 ..], 10) catch return false;
     const want: Outcome = if (seq % 4 == 0) .caution else .clear;
     return review.outcome == want and review.at_ms == @as(i64, @intCast(seq));
+}
+
+test "a review keeps its sends in order, up to the limit" {
+    reset();
+    defer reset();
+
+    var sends: [max_attempts + 2]Attempt = undefined;
+    for (&sends, 0..) |*send, index| send.* = .{
+        .result = if (index == 0) .timed_out else .answered,
+        .elapsed_ms = @intCast(index * 10),
+    };
+    record(.{
+        .outcome = .clear,
+        .call_id = "call_attempts",
+        .tool_name = "shell",
+        .attempts = &sends,
+        .at_ms = 1,
+    });
+    const snapshots = try snapshotsForTest();
+    defer freeForTest(snapshots);
+    try testing.expectEqual(@as(usize, 1), snapshots.recent.len);
+    const review = &snapshots.recent[0];
+    const kept = review.attempts();
+    try testing.expectEqual(@as(usize, max_attempts), kept.len);
+    try testing.expectEqual(AttemptResult.timed_out, kept[0].result);
+    try testing.expectEqual(@as(u32, (max_attempts - 1) * 10), kept[kept.len - 1].elapsed_ms);
 }

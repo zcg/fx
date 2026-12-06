@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, runFx } from "../evals/eval-helpers";
 import { contentText } from "./conditional-guidance-oracle";
 import { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall, startDynamicFakeGateway, startFakeGateway } from "./tmux-helpers";
 import { manyMcpServerName, startManyMcpHttpServers } from "./fixtures/mcp-many";
@@ -36,22 +36,24 @@ const NO_SAVE_TOOLS = [
   "vision",
 ];
 const REPLACED_TOOLS = ["capability_search", "mcp_select_tool", "skill", "install_skill"];
+// How a toolbox change note opens (src/core/tooling/toolbox.zig renderChangeNote).
+const TOOLBOX_CHANGE_NOTE = "The toolbox now holds something other than the toolbox menu above lists.";
 
 type Root = { root: string; home: string; workspace: string; wireLogPath: string };
 
-let cleanup: string | null = null;
+const cleanupRoots: string[] = [];
 let gateway: ReturnType<typeof startFakeGateway> | null = null;
 
 afterEach(() => {
   gateway?.stop();
   gateway = null;
-  if (cleanup) cleanupIsolatedTestHome(cleanup);
-  cleanup = null;
+  for (const dir of cleanupRoots.splice(0)) cleanupIsolatedTestHome(dir);
 });
 
 function createRoot(): Root {
-  const root = realpathSync(createIsolatedTestHome());
-  cleanup = root;
+  // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  const root = realpathSync(mkdtempSync(join("/tmp", "fx-toolbox-")));
+  cleanupRoots.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const wireLogPath = join(root, "mcp-wire.jsonl");
@@ -85,6 +87,14 @@ function writeSkill(home: string, name: string, description: string, skillBody: 
   const dir = join(home, ".fx", "skills", name);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: ${description}\n---\n\n# ${name}\n\n${skillBody}\n`);
+}
+
+// A skill whose description is a YAML block, so its lines keep their breaks.
+function writeBlockSkill(home: string, name: string, lines: string[]) {
+  const dir = join(home, ".fx", "skills", name);
+  mkdirSync(dir, { recursive: true });
+  const block = lines.map((line) => `  ${line}`).join("\n");
+  writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: |\n${block}\n---\n\n# ${name}\n\nBody.\n`);
 }
 
 function env(root: Root, active: ReturnType<typeof startFakeGateway>) {
@@ -226,6 +236,68 @@ describe("toolbox", () => {
     expect(menu).toContain("demo-release: Cut a release from the changelog to the public download.");
     expect(menu).toContain("fixture");
     expect(menu).toContain("install_skill");
+  }, 40_000);
+
+  test("the toolbox menu cuts a block description after a line break without the punctuation before the cut", async () => {
+    const root = createRoot();
+    const x96 = "x".repeat(96);
+    writeBlockSkill(root.home, "cut-comma-nl", [`${"a".repeat(98)},`, "second line without a period"]);
+    writeBlockSkill(root.home, "cut-semi-nl", [`${"b".repeat(98)};`, "second line without a period"]);
+    writeBlockSkill(root.home, "cut-colon-nl", [`${"c".repeat(98)}:`, "second line without a period"]);
+    // Longer than the catalog's 200 characters, so the catalog cut ends the
+    // description at the space after ",\n", and the menu cuts that again.
+    writeBlockSkill(root.home, "cut-catalog-nl", [`${x96},`, ` ${"q".repeat(300)}`]);
+    const active = start([fakeGatewayFinalText("TOOLBOX_BLOCK_MENU_DONE")]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Say hi."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    const first = body(modelRequests(active)[0]!);
+    const menu = systemTexts(first).find((text) => text.includes("<toolbox>")) ?? "";
+    const lines = menu.split("\n");
+    expect(lines).toContain(`- cut-comma-nl: ${"a".repeat(98)}…`);
+    expect(lines).toContain(`- cut-semi-nl: ${"b".repeat(98)}…`);
+    expect(lines).toContain(`- cut-colon-nl: ${"c".repeat(98)}…`);
+    expect(lines).toContain(`- cut-catalog-nl: ${x96}...`);
+  }, 40_000);
+
+  test("the toolbox menu ends a cut word at a line break, and keeps the word when the cut falls on one", async () => {
+    const root = createRoot();
+    // The last whitespace before the 100-byte cut is a line break past its middle.
+    writeBlockSkill(root.home, "cut-at-break", ["m".repeat(60), "n".repeat(60)]);
+    // The cut falls right on a line break, after a space past its middle.
+    writeBlockSkill(root.home, "cut-on-break", [`${"p".repeat(60)} ${"r".repeat(39)}`, "s".repeat(60)]);
+    const active = start([fakeGatewayFinalText("TOOLBOX_BREAK_MENU_DONE")]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Say hi."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    const menu = systemTexts(body(modelRequests(active)[0]!)).find((text) => text.includes("<toolbox>")) ?? "";
+    const lines = menu.split("\n");
+    expect(lines).toContain(`- cut-at-break: ${"m".repeat(60)}…`);
+    expect(lines).toContain(`- cut-on-break: ${"p".repeat(60)} ${"r".repeat(39)}…`);
+  }, 40_000);
+
+  test("with toolbox denied, the skill catalog ends a cut description at a line break", async () => {
+    const root = createRoot();
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { toolbox: "deny" } }));
+    // Over the catalog's 200 characters; the last whitespace before its cut is the line break.
+    writeBlockSkill(root.home, "catalog-at-break", [`${"w".repeat(120)} ${"x".repeat(60)}`, "y".repeat(100)]);
+    const active = start([fakeGatewayFinalText("TOOLBOX_DENIED_CATALOG_DONE")]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Say hi."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    const system = systemTexts(body(modelRequests(active)[0]!)).join("\n");
+    expect(system).toContain("<available_skills>");
+    expect(system).toContain(`${"w".repeat(120)} ${"x".repeat(60)}...`);
+    expect(system).not.toContain(`${"w".repeat(120)}...`);
   }, 40_000);
 
   test("toolbox opens an MCP server and runs its tool without changing anything earlier requests sent", async () => {
@@ -573,6 +645,31 @@ describe("toolbox", () => {
     expectEveryRequestExtendsThePrevious(raws);
   }, 40_000);
 
+  test("fx ask never lists, finds, or opens the monitor tool, even placed behind toolbox", async () => {
+    const root = createRoot();
+    const active = start([
+      fakeGatewayToolCall("open_monitor", "toolbox", { open: "monitor" }),
+      fakeGatewayToolCall("find_monitor", "toolbox", { search: "watch command output monitor" }),
+      fakeGatewayFinalText("TOOLBOX_MONITOR_DONE"),
+    ]);
+    // fx ask has no monitors, so the placement must have no effect there.
+    const result = await runFx(["--tool-placement", "monitor=toolbox", "ask", "--json", "--auto", "--no-save", "Watch the build."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    const raws = modelRequests(active);
+    expect(raws.length).toBe(3);
+    const menu = systemTexts(body(raws[0]!)).find((text) => text.includes("<toolbox>")) ?? "";
+    expect(menu).toContain("- install_skill:");
+    expect(menu).not.toContain("- monitor:");
+    const last = body(raws.at(-1)!);
+    expect(resultValue(last, "open_monitor")).not.toContain("Watch something that takes time");
+    const found = JSON.parse(resultValue(last, "find_monitor") || "{}") as { tools?: Array<{ name: string }> };
+    expect((found.tools ?? []).map((tool) => tool.name)).not.toContain("monitor");
+  }, 40_000);
+
   test("a subagent's profile limits what it runs and opens through toolbox", async () => {
     const root = createRoot();
     // The profile lists mcp_select_tool, one of the tools toolbox replaced,
@@ -621,6 +718,9 @@ describe("toolbox", () => {
     const childTools = toolNames(body(childBodies[0]!));
     expect(childTools).toContain("toolbox");
     expect(childTools).not.toContain("shell");
+    // install_skill waits behind toolbox, and the profile doesn't allow it,
+    // so the child's toolbox menu doesn't list it either.
+    expect(childBodies[0]!).not.toContain("Install a skill into fx's skill storage");
     // The profile refuses it as it refuses a direct call: the call isn't
     // executed. Without that, auto mode's reviewer would see the command and
     // answer with a hold instead.
@@ -799,4 +899,42 @@ describe("toolbox", () => {
     expect(childTools).not.toContain("glob_files");
     expect(resultValue(body(childBodies[1]!), "child_glob")).toContain("FINDER_NOTES.md");
   }, 60_000);
+
+  // A resumed session sends the menu its first request sent, whatever the
+  // config holds now, so each request still starts with the whole request
+  // before it; a server added since arrives as a change note at the end of
+  // the turn (tests/tla/toolbox/Toolbox.tla MenuFixed and Informed).
+  test("fx ask --resume sends the menu the session sent first and notes a server added since", async () => {
+    const root = createRoot();
+    const answers = ["RESUMED_MENU_FIRST", "RESUMED_MENU_SECOND", "RESUMED_MENU_THIRD"];
+    let turn = 0;
+    gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(answers[turn]!), {
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    const ask = async (args: string[]) => {
+      const result = await runFx(["ask", "--json", "--auto", ...args], { cwd: root.workspace, env: env(root, gateway!), timeoutMs: 30_000 });
+      expect(result.code).toBe(0);
+      const answer = JSON.parse(result.stdout);
+      expect(answer.output).toBe(answers[turn]);
+      return answer;
+    };
+    const first = await ask(["Say hi."]);
+    const config = JSON.parse(readFileSync(join(root.home, ".fx", "mcp.json"), "utf8"));
+    config.mcp.fixture_b = { ...config.mcp.fixture, environment: { FX_MCP_MODE: "normal" } };
+    writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify(config));
+    turn = 1;
+    await ask(["--resume", first.session_id, "Say hi again."]);
+    turn = 2;
+    await ask(["--resume", first.session_id, "Once more."]);
+
+    const raws = modelRequests(gateway);
+    expect(raws.length).toBe(3);
+    expectEveryRequestExtendsThePrevious(raws);
+    expect(JSON.stringify(body(raws[0]!).prompt)).not.toContain("fixture_b");
+    const noted = JSON.stringify(body(raws[1]!).prompt.at(-1));
+    expect(noted).toContain(TOOLBOX_CHANGE_NOTE);
+    expect(noted).toContain("fixture_b");
+    // Nothing changed before the third turn, so it adds no note.
+    expect(JSON.stringify(body(raws[2]!).prompt).split(TOOLBOX_CHANGE_NOTE).length - 1).toBe(1);
+  }, 120_000);
 });

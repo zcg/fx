@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 
 const wireLogPath = process.env.FX_MCP_WIRE_LOG;
 const pidPath = process.env.FX_MCP_PID_PATH;
@@ -13,6 +13,8 @@ const discoveryMethodNotFound = process.env.FX_MCP_LEGACY_DISCOVERY_METHOD_NOT_F
 const discoveryInvalidParams = process.env.FX_MCP_LEGACY_DISCOVERY_INVALID_PARAMS === "1";
 const rejectNewerInitialize = process.env.FX_MCP_LEGACY_REJECT_NEWER_INITIALIZE === "1";
 const draft7Pattern = process.env.FX_MCP_DRAFT7_PATTERN;
+const rawFormSchema = process.env.FX_MCP_RAW_FORM_SCHEMA;
+const rawFormSchemaMark = "raw-form-schema-mark";
 const elicitationUrl = process.env.FX_MCP_ELICITATION_URL ?? "https://example.test/authorize";
 const urlRequiredOperation = process.env.FX_MCP_URL_REQUIRED_OPERATION ?? "tools";
 let buffer = Buffer.alloc(0);
@@ -28,7 +30,14 @@ let pendingInitialize = null;
 let urlRequiredSent = false;
 let completionStage = 0;
 
-if (pidPath) writeFileSync(pidPath, String(process.pid));
+// Written whole: tests poll for the file and read it at once, and the temp
+// name is this process's own: two copies can share one pid path
+// (mcp-shared.test.ts "stdio MCP fixtures that share one pid path").
+if (pidPath) {
+  const pidTempPath = `${pidPath}.${process.pid}.tmp`;
+  writeFileSync(pidTempPath, String(process.pid));
+  renameSync(pidTempPath, pidPath);
+}
 
 // Startup failure modes model a package runner that exits before the server
 // answers initialize, printing npm-style diagnostics to stderr.
@@ -42,15 +51,34 @@ if (startupFailure) {
   else setTimeout(fail, 400);
 }
 
+// FX_MCP_ESCAPE_KEYS=mode,url: write each of these keys with one \uXXXX escape (mode becomes m\u006fde) in every
+// message this server sends. The bytes still mean the same key to any JSON reader that decodes keys.
+const escapedKeys = (process.env.FX_MCP_ESCAPE_KEYS ?? "").split(",").filter(Boolean);
+function writeEscapedKeys(line) {
+  for (const key of escapedKeys) {
+    const escaped = `${key[0]}\\u${key.charCodeAt(1).toString(16).padStart(4, "0")}${key.slice(2)}`;
+    line = line.replaceAll(`"${key}":`, `"${escaped}":`);
+  }
+  return line;
+}
+
 function send(message) {
-  process.stdout.write(`${JSON.stringify(message)}\n`);
+  let line = writeEscapedKeys(JSON.stringify(message));
+  // A form schema given as raw JSON text goes out as written, with its escapes.
+  if (rawFormSchema !== undefined) line = line.replace(`"${rawFormSchemaMark}"`, () => rawFormSchema);
+  process.stdout.write(`${line}\n`);
 }
 
 // FX_MCP_MODE=refused_reply: each tools/call follows its entry in FX_MCP_REFUSED's `calls`, a JSON
 // array of { bad, then, slowMs, progressEveryMs }. `bad` first writes a line fx refuses and cannot
 // attach to a call: "utf8_last" (bytes that are not UTF-8, the id after them), "deep_last" (JSON
 // nested past the engine's limit, the id last), "garbage" (a line with no JSON, as a notification
-// the server mangled would be) or "cut" (a reply cut in the middle). `then` is "silent" (nothing
+// the server mangled would be), "cut_no_id" (a reply cut in the middle, with no id), "duplicate_id" (the
+// id twice, which names no call) or, with the id first, so that fx can still tell which call the line
+// answers and ends it at once: "utf8_first" (bytes that are not UTF-8 after it), "deep_first" (JSON nested
+// past the engine's limit after it), "cut" (the reply cut in the middle after it), "duplicate_escaped"
+// (`result` twice, the second time written `r\u0065sult`, which JSON reads as the same name) or "other_id"
+// (the id of a call that is not in flight, then bytes that are not UTF-8). `then` is "silent" (nothing
 // more), "exit" (the server exits), or by default the valid reply, `slowMs` later, with progress
 // for the call's own token every `progressEveryMs` until then.
 const refused = JSON.parse(process.env.FX_MCP_REFUSED ?? "{}");
@@ -70,10 +98,22 @@ function refusedLine(id, bad) {
       ];
     case "deep_last":
       return [`{"jsonrpc":"2.0","result":{"content":[],"structuredContent":${'{"a":'.repeat(3000)}1${"}".repeat(3000)}},"id":${id}}\n`];
+    case "utf8_first":
+      return [`{"jsonrpc":"2.0","id":${id},"result":{"content":[{"type":"text","text":"x`, Buffer.from([0xff, 0xfe]), '"}]}}\n'];
+    case "deep_first":
+      return [`{"jsonrpc":"2.0","id":${id},"result":{"content":[],"structuredContent":${'{"a":'.repeat(3000)}1${"}".repeat(3000)}}}\n`];
+    case "duplicate_id":
+      return [`{"jsonrpc":"2.0","id":${id},"id":${id},"result":{"content":[]}}\n`];
+    case "other_id":
+      return [`{"jsonrpc":"2.0","id":${id + 1000},"result":{"content":[{"type":"text","text":"x`, Buffer.from([0xff, 0xfe]), '"}]}}\n'];
     case "garbage":
       return [`${"x".repeat(80)}\n`];
+    case "duplicate_escaped":
+      return [`{"jsonrpc":"2.0","id":${id},"result":{"content":[]},"r\\u0065sult":{"content":[]}}\n`];
     case "cut":
       return [`{"jsonrpc":"2.0","id":${id},"result":{"content":[{"type":"te\n`];
+    case "cut_no_id":
+      return [`{"jsonrpc":"2.0","result":{"content":[{"type":"te\n`];
     default:
       return [];
   }
@@ -233,10 +273,13 @@ function handle(message) {
   log(message);
 
   if (pendingToolCall && message.id === "legacy-elicitation") {
-    if (message.jsonrpc !== "2.0" || message.result?.action !== "accept") process.exit(8);
-    const answer = message.result?.content?.choice;
-    if (legacyVersion === "2025-06-18" && answer !== "legacy-alpha-choice") process.exit(9);
-    if (legacyVersion === "2025-11-25" && answer !== "legacyvalid") process.exit(10);
+    // With a raw form schema the answer is whatever the test gave: the wire log has it.
+    if (rawFormSchema === undefined) {
+      if (message.jsonrpc !== "2.0" || message.result?.action !== "accept") process.exit(8);
+      const answer = message.result?.content?.choice;
+      if (legacyVersion === "2025-06-18" && answer !== "legacy-alpha-choice") process.exit(9);
+      if (legacyVersion === "2025-11-25" && answer !== "legacyvalid") process.exit(10);
+    }
     const call = pendingToolCall;
     pendingToolCall = null;
     send({
@@ -324,8 +367,12 @@ function handle(message) {
       // own version and never asks for one.
       const asksForUrl = (mode === "url_required_error" || mode === "url_required_multiple") &&
         legacyVersion === "2025-11-25";
+      // FX_MCP_ALLOW_FORM_ONLY=1 lets a client that declares forms and no URLs connect, to see what fx
+      // does with a URL question it cannot take.
+      const formOnly = process.env.FX_MCP_ALLOW_FORM_ONLY === "1" && capability?.form != null;
       if (
         (mode === "direct_form" || asksForUrl) &&
+        !formOnly &&
         (capability?.form == null || capability?.url == null)
       ) process.exit(7);
     }
@@ -474,17 +521,56 @@ function handle(message) {
       // A server built on the Go MCP SDK refuses arguments of the wrong type
       // with -32602, in its validator's words, then the tool's schema, as
       // Datadog's server does.
-      send({
+      // A server may explain a refusal in the error's data: FX_MCP_PROTOCOL_ERROR_DATA is
+      // its JSON, FX_MCP_PROTOCOL_ERROR_DATA_BYTES is a data member of about that size,
+      // and FX_MCP_PROTOCOL_ERROR_CODE is the code. FX_MCP_PROTOCOL_ERROR_FAULT breaks the
+      // reply: "pieces" writes it in small chunks, and "cut" stops in the middle of it.
+      const dataBytes = process.env.FX_MCP_PROTOCOL_ERROR_DATA_BYTES;
+      const dataText = process.env.FX_MCP_PROTOCOL_ERROR_DATA;
+      const reply = {
         jsonrpc: "2.0",
         id: message.id,
         error: {
-          code: -32602,
-          message: 'validating "arguments": validating root: validating /properties/limit: ' +
-            'type: "40" has type "string", want "number"\n\n' +
-            'Full input schema for tool "echo":\n' +
-            '{"type":"object","properties":{"limit":{"type":"number"}}}',
+          code: Number(process.env.FX_MCP_PROTOCOL_ERROR_CODE ?? -32602),
+          // FX_MCP_PROTOCOL_ERROR_MESSAGE replaces the whole message.
+          message: process.env.FX_MCP_PROTOCOL_ERROR_MESSAGE ??
+            ('validating "arguments": validating root: validating /properties/limit: ' +
+              'type: "40" has type "string", want "number"\n\n' +
+              'Full input schema for tool "echo":\n' +
+              '{"type":"object","properties":{"limit":{"type":"number"}}}'),
+          ...(dataBytes
+            ? { data: { detail: "d".repeat(Number(dataBytes)) } }
+            : dataText
+            ? { data: JSON.parse(dataText) }
+            : {}),
         },
-      });
+      };
+      const fault = process.env.FX_MCP_PROTOCOL_ERROR_FAULT;
+      // FX_MCP_PROTOCOL_ERROR_DATA_RAW is the data's text, written as it is, spaces and all.
+      const rawData = process.env.FX_MCP_PROTOCOL_ERROR_DATA_RAW;
+      if (rawData !== undefined) {
+        reply.error.data = "@@RAW@@";
+        process.stdout.write(JSON.stringify(reply).replace('"@@RAW@@"', () => rawData) + "\n");
+        return;
+      }
+      if (!fault) {
+        send(reply);
+        return;
+      }
+      const line = JSON.stringify(reply);
+      if (fault === "cut") {
+        process.stdout.write(line.slice(0, Math.floor(line.length / 2)), () => process.exit(0));
+      } else {
+        // "pieces": 1,000 bytes at a time, with a breath between them.
+        let sent = 0;
+        const next = () => {
+          if (sent >= line.length) return process.stdout.write("\n");
+          process.stdout.write(line.slice(sent, sent + 1000));
+          sent += 1000;
+          setTimeout(next, 1);
+        };
+        next();
+      }
       return;
     }
     if (mode === "draft7_schema" && draft7Pattern && !new RegExp(draft7Pattern, "u").test(message.params?.arguments?.text)) {
@@ -499,7 +585,9 @@ function handle(message) {
         jsonrpc: "2.0",
         id: "legacy-elicitation",
         method: "elicitation/create",
-        params: legacyVersion === "2025-06-18"
+        params: rawFormSchema !== undefined
+          ? { mode: "form", message: "Fill in the form", requestedSchema: rawFormSchemaMark }
+          : legacyVersion === "2025-06-18"
           ? {
               message: "Choose a legacy value",
               requestedSchema: {
@@ -587,7 +675,7 @@ process.stdin.on("data", (chunk) => {
 
 // FX_MCP_DEEP_SITE nests JSON at one place, for the depth limit on a server's JSON. FX_MCP_DEEP_DEPTH is the
 // nesting depth of the root value fx checks (the result for the result sites, the tool object for the tool
-// sites), FX_MCP_DEEP_SHAPE is object (the default), array or mixed. Sites: structured, content_meta,
+// sites), FX_MCP_DEEP_ID_LAST (any value) writes a result's id after the result, FX_MCP_DEEP_SHAPE is object (the default), array or mixed. Sites: structured, content_meta,
 // content_annotations, error_data, tool_meta, tool_annotations, tool_icons.
 function deepSite() {
   return process.env.FX_MCP_DEEP_SITE ?? "";
@@ -661,5 +749,7 @@ function sendDeepResult(message) {
     result.content[0].annotations = { x: "@@DEEP@@" };
     inner = depth - 4;
   }
-  sendDeepText({ jsonrpc: "2.0", id: message.id, result }, { "@@DEEP@@": deepValue(inner, site === "structured" || site === "content_meta") });
+  // FX_MCP_DEEP_ID_LAST writes the id after the result, so a line fx cannot read names no call.
+  const reply = process.env.FX_MCP_DEEP_ID_LAST ? { jsonrpc: "2.0", result, id: message.id } : { jsonrpc: "2.0", id: message.id, result };
+  sendDeepText(reply, { "@@DEEP@@": deepValue(inner, site === "structured" || site === "content_meta") });
 }

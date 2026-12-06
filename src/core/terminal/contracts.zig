@@ -1,7 +1,8 @@
 const std = @import("std");
+const child_env = @import("../child_env/child_env.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const session_layout = @import("../session/session_layout.zig");
-const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -295,6 +296,15 @@ pub const StartRequest = struct {
     timeout_ms: ?u64 = null,
     dimensions: ?Dimensions = null,
     persistence: ?StartPersistence = null,
+    /// What the terminal's shell gets (`child_env`): the chat and the agent
+    /// below it that starts the terminal.
+    identity: child_env.Identity = .{},
+    /// A caller that indexes the terminal itself sets this. The registry
+    /// then keeps the id hidden from the other calls of the process after
+    /// `start` returns, and the caller ends that with `Runtime.endStart`
+    /// once it has indexed the terminal. A start that fails leaves nothing
+    /// to end.
+    retain_in_flight: bool = false,
 };
 
 pub const StartPersistence = struct {
@@ -690,6 +700,7 @@ fn clone_start_request(alloc: Allocator, request: StartRequest) Allocator.Error!
         }
     else
         null;
+    errdefer if (persistence) |value| deinit_authority_grant(alloc, value.grant);
     return .{
         .cwd = cwd,
         .command = command,
@@ -700,6 +711,8 @@ fn clone_start_request(alloc: Allocator, request: StartRequest) Allocator.Error!
         .timeout_ms = request.timeout_ms,
         .dimensions = request.dimensions,
         .persistence = persistence,
+        .identity = try request.identity.dupe(alloc),
+        .retain_in_flight = request.retain_in_flight,
     };
 }
 
@@ -937,6 +950,7 @@ fn deinit_action_request(alloc: Allocator, request: *ActionRequest) void {
             if (value.persistence) |persistence| {
                 deinit_authority_grant(alloc, persistence.grant);
             }
+            value.identity.free(alloc);
         },
         .read => |value| {
             alloc.free(value.session_id);
@@ -2542,9 +2556,13 @@ fn check_owned_action_request_allocation_failures(alloc: Allocator) !void {
             },
             .proof = .{ .bytes = @splat(7) },
         },
+        .identity = .{ .session_id = "chat-1", .agent = "reviewer/helper", .parent_session_id = "outer-chat", .executable = "/opt/fx/bin/fx" },
     } });
     defer request.deinit(alloc);
     try request.value.validate();
+    try std.testing.expectEqualStrings("reviewer/helper", request.value.start.identity.agent.?);
+    try std.testing.expectEqualStrings("outer-chat", request.value.start.identity.parent_session_id.?);
+    try std.testing.expectEqualStrings("/opt/fx/bin/fx", request.value.start.identity.executable.?);
 }
 
 test "owned action request cleans every allocation failure" {
@@ -3091,7 +3109,7 @@ test "authority wire encoding excludes host-authenticated process ownership" {
     };
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
-    try std.json.Stringify.value(claim, .{}, &output.writer);
+    try text_utils.writeJsonCompact(claim, &output.writer);
     try std.testing.expect(std.mem.find(
         u8,
         output.written(),

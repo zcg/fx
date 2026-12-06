@@ -9,6 +9,7 @@ const model_provider = @import("../config/model_provider.zig");
 const model_catalog = @import("../gateway/model_catalog.zig");
 const model_catalog_metadata = @import("../gateway/model_catalog_metadata.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
+const model_provider = @import("../config/model_provider.zig");
 const token_pass_mod = @import("../gateway/token_pass.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -16,6 +17,7 @@ const diagnostics = @import("../workspace/diagnostics.zig");
 const io_mod = @import("../shared/io.zig");
 const list_window = @import("../shared/list_window.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 const test_builtin_gateway = if (@import("builtin").is_test)
     @import("../../builtins/gateway.zig")
@@ -47,9 +49,19 @@ const picker_revalidate_floor_ms: i64 = 5_000;
 const failure_backoff_base_ms: i64 = 5_000;
 const failure_backoff_cap_ms: i64 = 5 * std.time.ms_per_min;
 
-/// How long a request waits for a failed catalog's retry before it goes out
-/// without the catalog's limits.
-const failed_catalog_retry_wait_ms: i64 = 2_000;
+/// How long a request waits for a catalog fetch in flight, the first load or
+/// a failed catalog's retry, before it goes out with fx's own limits for the
+/// model. A slow link can take far longer to load the catalog than a turn
+/// should wait for its first request.
+const catalog_fetch_wait_ms: i64 = 2_000;
+
+/// How long a turn that starts with a launch `--effort` waits for the model
+/// catalog, so the effort is checked against the model's levels before the
+/// turn's first request. It waits for a load that is due, too, such as one
+/// that starts after the first frame or once the credential is there. A
+/// catalog that does not load in this time cannot name the levels, and the
+/// effort stands.
+pub const launch_effort_catalog_wait_ms: i64 = 10_000;
 
 fn failureBackoffMs(failure_streak: u32) i64 {
     var delay = failure_backoff_base_ms;
@@ -336,28 +348,17 @@ pub const ModelMenu = struct {
     }
 
     pub fn filteredItemCount(self: *const ModelMenu) usize {
-        return modelMenuFilteredItemCount(self.items.items, self.providerFilter(), self.query());
+        return modelMenuFilteredItemCount(self.items.items, self.providerFilter(), self.query(), self.shows_display_names);
     }
 
     pub fn itemAt(self: *const ModelMenu, display_index: usize) ?*const ModelMenuItem {
-        return modelMenuItemAt(self.items.items, self.providerFilter(), self.query(), display_index);
+        return modelMenuItemAt(self.items.items, self.providerFilter(), self.query(), self.shows_display_names, display_index);
     }
 
     pub fn moveVisibleItems(self: *ModelMenu, delta: i32, visible_items: u16) bool {
         const item_count = self.filteredItemCount();
         if (!self.active or self.load_state != .ready or item_count == 0) return false;
-
-        const current: i32 = @intCast(self.selected_index % item_count);
-        var next = current + delta;
-        if (next < 0) next = @as(i32, @intCast(item_count)) - 1;
-        if (next >= @as(i32, @intCast(item_count))) next = 0;
-        self.selected_index = @intCast(next);
-        self.window_start = list_window.updateEdgeStart(
-            self.window_start,
-            item_count,
-            self.selected_index,
-            @max(visible_items, 1),
-        );
+        list_window.advanceSelectionWithin(&self.selected_index, &self.window_start, item_count, delta, @max(visible_items, 1));
         return true;
     }
 
@@ -475,8 +476,9 @@ pub fn modelMenuFilteredItemCount(
     items: []const ModelMenuItem,
     provider_filter: ?[]const u8,
     query: []const u8,
+    shows_display_names: bool,
 ) usize {
-    return modelMenuRanking(items, provider_filter, query).count();
+    return modelMenuRanking(items, provider_filter, query, shows_display_names).count();
 }
 
 /// Returns the row at `display_index`. Better matches list first, and rows
@@ -485,9 +487,10 @@ pub fn modelMenuItemAt(
     items: []const ModelMenuItem,
     provider_filter: ?[]const u8,
     query: []const u8,
+    shows_display_names: bool,
     display_index: usize,
 ) ?*const ModelMenuItem {
-    const position = modelMenuRanking(items, provider_filter, query).at(display_index) orelse return null;
+    const position = modelMenuRanking(items, provider_filter, query, shows_display_names).at(display_index) orelse return null;
     return &items[position];
 }
 
@@ -496,6 +499,7 @@ fn modelMenuDisplayIndex(
     items: []const ModelMenuItem,
     provider_filter: ?[]const u8,
     query: []const u8,
+    shows_display_names: bool,
     id: []const u8,
     connection: ?[]const u8,
 ) ?usize {
@@ -503,7 +507,7 @@ fn modelMenuDisplayIndex(
         if (connection) |name| if (!std.mem.eql(u8, item.provider, name)) continue;
         if (std.mem.eql(u8, item.id, id)) break position;
     } else return null;
-    return modelMenuRanking(items, provider_filter, query).rankOf(position);
+    return modelMenuRanking(items, provider_filter, query, shows_display_names).rankOf(position);
 }
 
 /// Matches a model on its full id, provider prefix included, so one query
@@ -521,6 +525,7 @@ const ModelMenuMatches = struct {
     items: []const ModelMenuItem,
     provider_filter: ?[]const u8,
     query: []const u8,
+    shows_display_names: bool = false,
 
     pub fn matchAt(self: ModelMenuMatches, position: usize) ?fuzzy_match.Match {
         const item = self.items[position];
@@ -533,9 +538,15 @@ fn modelMenuRanking(
     items: []const ModelMenuItem,
     provider_filter: ?[]const u8,
     query: []const u8,
+    shows_display_names: bool,
 ) fuzzy_match.Ranking(ModelMenuMatches) {
     return .{
-        .context = .{ .items = items, .provider_filter = provider_filter, .query = query },
+        .context = .{
+            .items = items,
+            .provider_filter = provider_filter,
+            .query = query,
+            .shows_display_names = shows_display_names,
+        },
         .len = items.len,
     };
 }
@@ -580,10 +591,10 @@ pub const Runtime = struct {
     mutex: std.Io.Mutex = .init,
     thread: ?std.Thread = null,
     state: ModelCacheState = .idle,
-    /// A fetch is running. Only the first load for an access shows as
-    /// `.loading`; a revalidation or retry leaves the state readers see alone.
-    /// A request waits up to `failed_catalog_retry_wait_ms` for a failed
-    /// catalog's retry, and on nothing else but a first load.
+    /// A fetch is running. The first load sets `.loading`. A retry keeps
+    /// `.failed`, so a request waits only `catalog_fetch_wait_ms` for
+    /// it; `isLoading` reports the retry to the picker. A revalidation of a
+    /// ready catalog leaves the state alone.
     fetch_in_flight: bool = false,
     /// Consecutive failed fetches. A success or reset clears it.
     failure_streak: u32 = 0,
@@ -620,6 +631,16 @@ pub const Runtime = struct {
     /// Counts credential changes, so a credits reply that started for an
     /// earlier credential does not speak for this one.
     token_pass_epoch: u32 = 0,
+    first_frame_painted: bool = false,
+    deferred_trigger: ?LoadTrigger = null,
+    /// A `/model <name>` typed before a loaded catalog could resolve it. It
+    /// waits here for the load, so the input loop never fetches the list
+    /// (RULES.md R2.1). Owned; main thread only.
+    held_model_query: ?[]u8 = null,
+    /// Set when the catalog is reset or replaced, or the chat changes, after
+    /// the query was held: the list it waits for is not the one it named a
+    /// model of, so the query is dropped, never applied.
+    held_model_query_stale: bool = false,
 
     pub fn init(alloc: Allocator, models_path: []const u8) Self {
         return .{
@@ -629,6 +650,7 @@ pub const Runtime = struct {
     }
 
     pub fn deinit(self: *Self) void {
+        self.dropHeldModelQuery("shutdown");
         self.cancelAndJoin();
         if (self.menu_loader) |loader| {
             loader.deinit();
@@ -653,6 +675,15 @@ pub const Runtime = struct {
         self.provider_name = owned;
     }
 
+    pub fn noteFirstFramePainted(self: *Self) ?LoadTrigger {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        self.first_frame_painted = true;
+        const trigger = self.deferred_trigger;
+        self.deferred_trigger = null;
+        return trigger;
+    }
+
     fn startWarmup(
         self: *Self,
         provider: model_catalog.Provider,
@@ -673,6 +704,17 @@ pub const Runtime = struct {
         trigger: LoadTrigger,
         shared_sign_in: ?auth_runtime.SharedSignIn,
     ) void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        const wait_for_first_frame = provider.fetch_starts_helper and !self.first_frame_painted;
+        if (wait_for_first_frame) {
+            self.deferred_trigger = trigger;
+        }
+        self.mutex.unlock(io_mod.getIo());
+        if (wait_for_first_frame) {
+            debug_trace.logf("catalog", "model_cache_warmup_deferred reason=helper_waits_for_first_frame", .{});
+            return;
+        }
+
         self.from_profile_settings = provider.provider_id == .configured;
         self.setProviderName(provider.provider_id.label());
         if (!self.beginLoad(access, provider.refresh_interval_ms, trigger)) return;
@@ -794,8 +836,8 @@ pub const Runtime = struct {
             self.mutex.unlock(io_mod.getIo());
             return false;
         }
-        // A first load blocks request resolution, and a failed catalog's retry
-        // holds it for at most `failed_catalog_retry_wait_ms`. A revalidation
+        // A first load, and a failed catalog's retry, holds request
+        // resolution for at most `catalog_fetch_wait_ms`. A revalidation
         // runs behind the state readers already see.
         const first_load = self.state == .idle;
         if (first_load) self.state = .loading;
@@ -815,6 +857,7 @@ pub const Runtime = struct {
     }
 
     pub fn reset(self: *Self) void {
+        self.markHeldModelQueryStale();
         self.cancelAndJoin();
 
         self.mutex.lockUncancelable(io_mod.getIo());
@@ -882,6 +925,8 @@ pub const Runtime = struct {
         self.catalog = .empty;
         self.outcome = .{};
         self.from_profile_settings = false;
+        self.shows_display_names = false;
+        self.catalog_provider = .gateway;
     }
 
     /// Marks a user-requested refresh. The flag lives on the Runtime, not on the
@@ -910,7 +955,10 @@ pub const Runtime = struct {
         access: credentials.CatalogAccess,
         provider_id: model_provider.ProviderId,
         owned_catalog: *std.ArrayList(model_catalog.ModelCatalogEntry),
+        shows_display_names: bool,
+        provider_id: model_provider.ProviderId,
     ) void {
+        self.markHeldModelQueryStale();
         self.cancelAndJoin();
 
         self.mutex.lockUncancelable(io_mod.getIo());
@@ -937,11 +985,18 @@ pub const Runtime = struct {
         diagnostics.recordModelCatalogEvent(false, .load, "outcome=adopted entries={d}", .{entries});
     }
 
+    /// True while a fetch runs and no catalog is ready to show: the first load,
+    /// or a retry of a failed catalog. A revalidation of a ready catalog is not
+    /// loading, so readers keep showing the models they have.
     pub fn isLoading(self: *Self) bool {
         self.finishThreadIfDone();
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
-        return self.state == .loading;
+        return switch (self.state) {
+            .loading => true,
+            .failed => self.fetch_in_flight,
+            .idle, .ready => false,
+        };
     }
 
     pub fn openMenu(self: *Self) !void {
@@ -1022,6 +1077,14 @@ pub const Runtime = struct {
         return true;
     }
 
+    /// Whether a catalog has loaded, so it names each listed model's levels.
+    pub fn isReady(self: *Self) bool {
+        self.finishThreadIfDone();
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        return self.state == .ready;
+    }
+
     pub fn isFailed(self: *Self) bool {
         self.finishThreadIfDone();
         self.mutex.lockUncancelable(io_mod.getIo());
@@ -1038,6 +1101,46 @@ pub const Runtime = struct {
         if (self.state != .failed) return null;
         const failed = self.outcome.last_failure orelse return .runtime;
         return failed.failure.category;
+    }
+
+    /// Keeps `query` until the catalog load ends, in place of any query held
+    /// before it: the newest `/model <name>` wins.
+    pub fn holdModelQuery(self: *Self, query: []const u8) !void {
+        const copy = try self.alloc.dupe(u8, query);
+        self.dropHeldModelQuery("replaced");
+        self.held_model_query = copy;
+        self.held_model_query_stale = false;
+    }
+
+    /// Frees a held query, if any, and says why in the trace.
+    pub fn dropHeldModelQuery(self: *Self, reason: []const u8) void {
+        const query = self.held_model_query orelse return;
+        debug_trace.logf("catalog", "held model query dropped reason={s} bytes={d}", .{ reason, query.len });
+        self.alloc.free(query);
+        self.held_model_query = null;
+        self.held_model_query_stale = false;
+    }
+
+    /// Marks a held query as one to drop: its catalog was reset or replaced,
+    /// or its chat closed.
+    pub fn markHeldModelQueryStale(self: *Self) void {
+        if (self.held_model_query != null) self.held_model_query_stale = true;
+    }
+
+    pub fn heldModelQueryIsStale(self: *const Self) bool {
+        return self.held_model_query != null and self.held_model_query_stale;
+    }
+
+    pub fn holdsModelQuery(self: *const Self) bool {
+        return self.held_model_query != null;
+    }
+
+    /// The held query, which the caller then owns, or null.
+    pub fn takeHeldModelQuery(self: *Self) ?[]u8 {
+        const query = self.held_model_query orelse return null;
+        self.held_model_query = null;
+        self.held_model_query_stale = false;
+        return query;
     }
 
     pub fn snapshotCachedModelIds(self: *Self, alloc: Allocator) !?std.ArrayList([]u8) {
@@ -1088,12 +1191,48 @@ pub const Runtime = struct {
         };
     }
 
+    /// Waits up to `launch_effort_catalog_wait_ms` for the catalog, for a
+    /// turn that checks a launch effort, and says whether it is ready. It
+    /// waits while a load is due or running; a failed load that is not
+    /// fetching again ends the wait at once.
+    pub fn waitForLaunchEffort(self: *Self, cancel_flag: *std.atomic.Value(bool)) model_capabilities.ResolveError!bool {
+        const started_ms = model_catalog.clockMs();
+        var began = false;
+        // It polls, as `resolveForRequest` does: the wait also ends on the
+        // turn's cancel flag, which nothing signals.
+        while (true) {
+            self.finishThreadIfDone();
+            self.mutex.lockUncancelable(io_mod.getIo());
+            const state = self.state;
+            const fetching = self.fetch_in_flight;
+            self.mutex.unlock(io_mod.getIo());
+            const waited_ms = model_catalog.clockMs() - started_ms;
+            const settled: ?[]const u8 = switch (state) {
+                .ready => "ready",
+                .failed => if (fetching) null else "failed",
+                .idle, .loading => null,
+            };
+            const too_slow: ?[]const u8 = if (waited_ms >= launch_effort_catalog_wait_ms) "too_slow" else null;
+            const outcome = settled orelse too_slow;
+            if (outcome) |name| {
+                debug_trace.logf("catalog", "launch effort catalog wait outcome={s} waited_ms={d}", .{ name, waited_ms });
+                return state == .ready;
+            }
+            if (!began) {
+                began = true;
+                debug_trace.logf("catalog", "launch effort catalog wait begin state={t}", .{state});
+            }
+            if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+            io_mod.sleep(std.time.ns_per_ms);
+        }
+    }
+
     pub fn resolveForRequest(
         self: *Self,
         model: []const u8,
         cancel_flag: *std.atomic.Value(bool),
     ) model_capabilities.ResolveError!model_capabilities.Capabilities {
-        var retry_wait_until_ms: ?i64 = null;
+        var wait_until_ms: ?i64 = null;
         while (true) {
             self.finishThreadIfDone();
             self.mutex.lockUncancelable(io_mod.getIo());
@@ -1114,45 +1253,39 @@ pub const Runtime = struct {
                 }
                 return model_capabilities.resolveCapabilities(model, metadata);
             }
-            // A request waits a moment for a failed catalog's retry, such as
-            // the one a submitted prompt starts, so a retry that lands quickly
-            // gives this request its limits. A slow retry never holds it.
-            const retry_in_flight = state == .failed and self.fetch_in_flight;
+            // A request waits a moment for a fetch in flight, the first load
+            // or a failed catalog's retry such as the one a submitted prompt
+            // starts, so a fetch that lands quickly gives this request its
+            // limits. A slow fetch, as on a slow link, never holds it longer.
+            const fetch_pending = state == .loading or (state == .failed and self.fetch_in_flight);
             self.mutex.unlock(io_mod.getIo());
-            const wait_for_retry = retry_in_flight and wait: {
-                const now = model_catalog.clockMs();
-                const until = retry_wait_until_ms orelse now + failed_catalog_retry_wait_ms;
-                retry_wait_until_ms = until;
-                break :wait now < until;
-            };
-
-            switch (if (wait_for_retry) .loading else state) {
-                .loading => {
-                    if (cancel_flag.load(.seq_cst)) {
-                        debug_trace.logf(
-                            "gateway",
-                            "interactive model catalog lookup outcome=cancelled model={s}",
-                            .{model},
-                        );
-                        diagnostics.recordModelCatalogEvent(false, .lookup, "outcome=cancelled model={s}", .{model});
-                        return error.Cancelled;
-                    }
-                    io_mod.sleep(std.time.ns_per_ms);
-                },
-                .failed, .idle => {
+            if (fetch_pending) {
+                if (cancel_flag.load(.seq_cst)) {
                     debug_trace.logf(
                         "gateway",
-                        "interactive model catalog lookup outcome={s} model={s}",
-                        .{ if (state == .failed) "cache_failed" else "cache_unavailable", model },
+                        "interactive model catalog lookup outcome=cancelled model={s}",
+                        .{model},
                     );
-                    diagnostics.recordModelCatalogEvent(true, .lookup, "outcome={s} model={s}", .{
-                        if (state == .failed) "cache_failed" else "cache_unavailable",
-                        model,
-                    });
-                    return model_capabilities.capabilitiesForModel(model);
-                },
-                .ready => unreachable,
+                    diagnostics.recordModelCatalogEvent(false, .lookup, "outcome=cancelled model={s}", .{model});
+                    return error.Cancelled;
+                }
+                const now = model_catalog.clockMs();
+                const until = wait_until_ms orelse now + catalog_fetch_wait_ms;
+                wait_until_ms = until;
+                if (now < until) {
+                    io_mod.sleep(std.time.ns_per_ms);
+                    continue;
+                }
             }
+            const outcome: []const u8 = switch (state) {
+                .loading => "first_load_too_slow",
+                .failed => "cache_failed",
+                .idle => "cache_unavailable",
+                .ready => unreachable,
+            };
+            debug_trace.logf("gateway", "interactive model catalog lookup outcome={s} model={s}", .{ outcome, model });
+            diagnostics.recordModelCatalogEvent(true, .lookup, "outcome={s} model={s}", .{ outcome, model });
+            return model_capabilities.capabilitiesForModel(model);
         }
     }
 
@@ -1234,6 +1367,7 @@ pub const Runtime = struct {
         defer self.mutex.unlock(io_mod.getIo());
         self.fetch_in_flight = false;
         self.completion_pending = true;
+        debug_trace.logf("catalog", "model catalog load end outcome={t} elapsed_ms={d}", .{ std.meta.activeTag(result), model_catalog.clockMs() - self.last_attempt_ms });
         switch (result) {
             .loaded => {
                 self.failure_streak = 0;
@@ -1398,21 +1532,28 @@ fn modelMenuCatalogState(outcome: CatalogOutcome, from_profile_settings: bool) M
     };
 }
 
-fn appendMenuItem(alloc: Allocator, items: *std.ArrayList(ModelMenuItem), entry: model_catalog.ModelCatalogEntry) !void {
+fn appendMenuItem(alloc: Allocator, items: *std.ArrayList(ModelMenuItem), entry: model_catalog.ModelCatalogEntry, provider: model_provider.ProviderId) !void {
     const id = try alloc.dupe(u8, entry.id);
+    errdefer alloc.free(id);
+    const name = if (entry.name) |raw_name| blk: {
+        var encoded = try text_utils.encodeTerminalSafeInline(alloc, raw_name, 512);
+        defer encoded.deinit(alloc);
+        if (encoded.bytes.len == 0) break :blk null;
+        break :blk try alloc.dupe(u8, encoded.bytes);
+    } else null;
+    errdefer if (name) |value| alloc.free(value);
     const item: ModelMenuItem = .{
         .id = id,
+        .name = name,
         .provider = modelProvider(id),
-        .capabilities = model_capabilities.resolveCapabilities(
+        .capabilities = model_capabilities.withUltrafastRule(
+            model_capabilities.resolveCapabilities(id, model_catalog_metadata.fromCatalogEntry(entry)),
+            provider,
             id,
-            model_catalog_metadata.fromCatalogEntry(entry),
         ),
         .token_pass = entry.token_pass,
     };
-    items.append(alloc, item) catch |err| {
-        item.deinit(alloc);
-        return err;
-    };
+    try items.append(alloc, item);
 }
 
 fn clearPreviousIds(alloc: Allocator, ids: *std.ArrayList([]u8)) void {
@@ -1798,6 +1939,36 @@ const StaleCatalog = struct {
     }
 };
 
+test "a held model query keeps the newest one and goes stale when its catalog resets" {
+    var runtime = Runtime.init(std.testing.allocator, "/v1/models");
+    defer runtime.deinit();
+    try std.testing.expect(!runtime.holdsModelQuery());
+    try runtime.holdModelQuery("carbon");
+    try runtime.holdModelQuery("neon");
+    try std.testing.expect(!runtime.heldModelQueryIsStale());
+    const taken = runtime.takeHeldModelQuery().?;
+    defer std.testing.allocator.free(taken);
+    try std.testing.expectEqualStrings("neon", taken);
+    try std.testing.expect(runtime.takeHeldModelQuery() == null);
+
+    // A provider change, a new credential, and a chat change each leave the
+    // query stale; a newer query is not.
+    try runtime.holdModelQuery("carbon");
+    runtime.resetForProviderChange();
+    try std.testing.expect(runtime.heldModelQueryIsStale());
+    try runtime.holdModelQuery("hydrogen");
+    try std.testing.expect(!runtime.heldModelQueryIsStale());
+    runtime.reset();
+    try std.testing.expect(runtime.heldModelQueryIsStale());
+    runtime.dropHeldModelQuery("model_chosen");
+    try std.testing.expect(!runtime.holdsModelQuery());
+    runtime.markHeldModelQueryStale();
+    try std.testing.expect(!runtime.heldModelQueryIsStale());
+
+    // deinit frees a query still held.
+    try runtime.holdModelQuery("hydrogen");
+}
+
 test "model cache expires successful catalogs only when the provider requests refresh" {
     for ([_]bool{ false, true }) |expires| {
         var runtime = Runtime.init(std.testing.allocator, "/v1/models");
@@ -2027,7 +2198,7 @@ test "model cache retries a failed catalog behind the failed state so requests w
     runtime.startWarmup(source.provider(), public, .activity);
     try std.testing.expect(fetchInFlight(&runtime));
     try std.testing.expect(runtime.isFailed());
-    try std.testing.expect(!runtime.isLoading());
+    try std.testing.expect(runtime.isLoading());
 
     // A set cancel flag fails any wait at once, so the error proves the
     // request waits on the retry.
@@ -2037,7 +2208,7 @@ test "model cache retries a failed catalog behind the failed state so requests w
     var live = std.atomic.Value(bool).init(false);
     const started_ms = model_catalog.clockMs();
     const unresolved = try runtime.resolveForRequest("first", &live);
-    try std.testing.expect(model_catalog.clockMs() - started_ms >= failed_catalog_retry_wait_ms);
+    try std.testing.expect(model_catalog.clockMs() - started_ms >= catalog_fetch_wait_ms);
     try std.testing.expectEqual(@as(?u32, null), unresolved.max_output_tokens);
     try std.testing.expect(fetchInFlight(&runtime));
     try runtime.openMenu();
@@ -2049,6 +2220,105 @@ test "model cache retries a failed catalog behind the failed state so requests w
     try std.testing.expectEqual(ModelMenuLoadState.ready, runtime.menu.load_state);
     try std.testing.expectEqualStrings("first", runtime.catalogModelCompletion("first").?);
     try std.testing.expectEqual(@as(u32, 0), runtime.failure_streak);
+}
+
+test "a slow first catalog load holds a request only for the bound, then the catalog lands for later requests" {
+    const public: credentials.CatalogAccess = .{ .public_only = .no_credential };
+    var runtime = Runtime.init(std.testing.allocator, "/v1/models");
+    defer runtime.deinit();
+    var source = GatedCatalog{};
+    source.open.store(false, .seq_cst);
+    runtime.startWarmup(source.provider(), public, .activity);
+    try std.testing.expectEqual(ModelCacheState.loading, runtime.state);
+
+    // A set cancel flag fails any wait at once, so the error proves the
+    // request waits on the first load.
+    var cancelled = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Cancelled, runtime.resolveForRequest("first", &cancelled));
+    // On a slow link the first load can take longer than the turn should
+    // wait; the request goes with fx's own limits after the bound.
+    var live = std.atomic.Value(bool).init(false);
+    const started_ms = model_catalog.clockMs();
+    const unresolved = try runtime.resolveForRequest("first", &live);
+    const waited_ms = model_catalog.clockMs() - started_ms;
+    try std.testing.expect(waited_ms >= catalog_fetch_wait_ms);
+    try std.testing.expect(waited_ms < 10 * catalog_fetch_wait_ms);
+    try std.testing.expect(!unresolved.catalog_listed);
+    try std.testing.expect(fetchInFlight(&runtime));
+    try std.testing.expect(runtime.isLoading());
+
+    source.open.store(true, .seq_cst);
+    try waitForFetchToSettle(&runtime);
+    _ = try runtime.pollLoadTransition();
+    try std.testing.expectEqual(ModelCacheState.ready, runtime.state);
+    const resolved = try runtime.resolveForRequest("first", &live);
+    try std.testing.expect(resolved.catalog_listed);
+}
+
+test "model catalog loading follows each fetch: first load, failed retry, and background refresh" {
+    const public: credentials.CatalogAccess = .{ .public_only = .no_credential };
+    var runtime = Runtime.init(std.testing.allocator, "/v1/models");
+    defer runtime.deinit();
+    var source = GatedCatalog{ .fail = true };
+
+    // The first load is loading while it runs, then fails with no retry in flight.
+    source.open.store(false, .seq_cst);
+    runtime.startWarmup(source.provider(), public, .activity);
+    try std.testing.expectEqual(ModelCacheState.loading, runtime.state);
+    try std.testing.expect(runtime.isLoading());
+    try std.testing.expect(!runtime.isFailed());
+    source.open.store(true, .seq_cst);
+    try waitForFetchToSettle(&runtime);
+    _ = try runtime.pollLoadTransition();
+    try std.testing.expectEqual(ModelCacheState.failed, runtime.state);
+    try std.testing.expect(!runtime.isLoading());
+    try std.testing.expect(runtime.isFailed());
+
+    // A retry from failed keeps the failed state, so requests keep their bounded
+    // wait, and the picker shows loading while it runs. The retry fails again.
+    source.open.store(false, .seq_cst);
+    runtime.retry_not_before_ms = model_catalog.clockMs();
+    runtime.startWarmup(source.provider(), public, .activity);
+    try std.testing.expect(fetchInFlight(&runtime));
+    try std.testing.expectEqual(ModelCacheState.failed, runtime.state);
+    try std.testing.expect(runtime.isLoading());
+    try std.testing.expect(runtime.isFailed());
+    source.open.store(true, .seq_cst);
+    try waitForFetchToSettle(&runtime);
+    _ = try runtime.pollLoadTransition();
+    try std.testing.expectEqual(ModelCacheState.failed, runtime.state);
+    try std.testing.expect(!runtime.isLoading());
+    try std.testing.expect(runtime.isFailed());
+    try std.testing.expectEqual(@as(u32, 2), runtime.failure_streak);
+
+    // The next retry succeeds: the catalog lands and the picker stops loading.
+    source.fail = false;
+    source.open.store(false, .seq_cst);
+    runtime.retry_not_before_ms = model_catalog.clockMs();
+    runtime.startWarmup(source.provider(), public, .activity);
+    try std.testing.expect(runtime.isLoading());
+    source.open.store(true, .seq_cst);
+    try waitForFetchToSettle(&runtime);
+    try std.testing.expect(try runtime.pollLoadTransition());
+    try std.testing.expectEqual(ModelCacheState.ready, runtime.state);
+    try std.testing.expect(!runtime.isLoading());
+    try std.testing.expect(!runtime.isFailed());
+    try std.testing.expectEqualStrings("first", runtime.catalogModelCompletion("first").?);
+
+    // A background refresh of the ready catalog is not loading: the loaded models
+    // stay on screen until the refresh lands.
+    source.model_id = "second";
+    source.open.store(false, .seq_cst);
+    runtime.last_attempt_ms -= picker_revalidate_floor_ms;
+    runtime.startWarmup(source.provider(), public, .picker_open);
+    try std.testing.expect(fetchInFlight(&runtime));
+    try std.testing.expectEqual(ModelCacheState.ready, runtime.state);
+    try std.testing.expect(!runtime.isLoading());
+    try std.testing.expectEqualStrings("first", runtime.catalogModelCompletion("first").?);
+    source.open.store(true, .seq_cst);
+    try waitForFetchToSettle(&runtime);
+    try std.testing.expect(try runtime.pollLoadTransition());
+    try std.testing.expectEqualStrings("second", runtime.catalogModelCompletion("second").?);
 }
 
 test "model catalog failures back off every trigger until a success or access change" {
@@ -2601,6 +2871,37 @@ test "model cache warmup publishes a snapshot and filtered completion" {
     if (fixture.failure()) |err| return err;
 }
 
+test "model menu shows Ultrafast only on an openai/ Gateway model" {
+    const alloc = std.testing.allocator;
+    // The catalog marks both models with the tier. Only the openai/ model on the Gateway route keeps the badge.
+    const entries = [_]model_catalog.ModelCatalogEntry{
+        .{
+            .id = @constCast("openai/gpt-6-astra"),
+            .model_type = @constCast("language"),
+            .supports_ultrafast_mode = true,
+        },
+        .{
+            .id = @constCast("partner/gpt-6-astra"),
+            .model_type = @constCast("language"),
+            .supports_ultrafast_mode = true,
+        },
+    };
+
+    var gateway_menu: ModelMenu = .{};
+    defer gateway_menu.deinit(alloc);
+    try hydrateMenuSnapshot(alloc, &gateway_menu, &entries, false, false, .gateway);
+    gateway_menu.active = true;
+    try std.testing.expect(gateway_menu.itemAt(0).?.capabilities.supports_ultrafast_mode);
+    try std.testing.expect(!gateway_menu.itemAt(1).?.capabilities.supports_ultrafast_mode);
+
+    // Under another provider no model on the list has the Gateway route.
+    var codex_menu: ModelMenu = .{};
+    defer codex_menu.deinit(alloc);
+    try hydrateMenuSnapshot(alloc, &codex_menu, &entries, false, false, .codex);
+    codex_menu.active = true;
+    try std.testing.expect(!codex_menu.itemAt(0).?.capabilities.supports_ultrafast_mode);
+}
+
 test "model menu owns resolved catalog state and filters without changing catalog order" {
     const alloc = std.testing.allocator;
     var runtime = Runtime.init(alloc, "/v1/models");
@@ -2646,7 +2947,8 @@ test "model menu owns resolved catalog state and filters without changing catalo
     try std.testing.expect(runtime.menu.itemAt(0).?.capabilities.supports_vision);
     try std.testing.expectEqual(@as(?u32, 256_000), runtime.menu.itemAt(0).?.capabilities.context_window);
     try std.testing.expect(runtime.menu.itemAt(1).?.capabilities.supports_fast_mode);
-    try std.testing.expect(runtime.menu.itemAt(1).?.capabilities.supports_ultrafast_mode);
+    // The catalog claims the tier, but the model is off the openai/ route, so the menu shows no Ultrafast badge.
+    try std.testing.expect(!runtime.menu.itemAt(1).?.capabilities.supports_ultrafast_mode);
     try std.testing.expect(runtime.menu.itemAt(1).?.capabilities.supports_file_input);
     try std.testing.expect(runtime.menu.itemAt(1).?.capabilities.supports_web_search);
 
@@ -2768,6 +3070,26 @@ test "model menu ranks fuzzy matches below verbatim ones and keeps the selection
     try hydrateMenuSnapshot(alloc, &menu, &revalidated, "openai", &.{}, false);
     try std.testing.expectEqual(@as(usize, 2), menu.selected_index);
     try std.testing.expectEqualStrings("openai/gpt-5", menu.itemAt(menu.selected_index).?.id);
+}
+
+test "a model menu move starts from the rows a short terminal draws" {
+    const alloc = std.testing.allocator;
+    const ids = [_][]const u8{ "acme/m0", "acme/m1", "acme/m2", "acme/m3", "acme/m4", "acme/m5", "acme/m6", "acme/m7", "acme/m8", "acme/m9" };
+    var entries: [ids.len]model_catalog.ModelCatalogEntry = undefined;
+    for (&entries, ids) |*entry, id| entry.* = .{ .id = @constCast(id), .model_type = @constCast("language") };
+    var menu: ModelMenu = .{};
+    defer menu.deinit(alloc);
+    try hydrateMenuSnapshot(alloc, &menu, &entries, false, false, .gateway);
+    menu.active = true;
+    try std.testing.expectEqual(@as(usize, ids.len), menu.filteredItemCount());
+
+    // Opened on the fifth model with six rows, the window starts at 0; three
+    // rows draw it from the third. Up stays inside the drawn rows.
+    menu.selected_index = 4;
+    menu.window_start = 0;
+    try std.testing.expect(menu.moveVisibleItems(-1, 3));
+    try std.testing.expectEqual(@as(usize, 3), menu.selected_index);
+    try std.testing.expectEqual(@as(usize, 2), menu.window_start);
 }
 
 test "a model's own name ranks it above longer ids that contain it" {
@@ -3105,4 +3427,114 @@ test "model cache request resolution records lookup misses for the trace report"
     try std.testing.expect(events[2].failed);
     try std.testing.expectEqualStrings("outcome=cache_failed model=zai/glm-5.2", events[1].detail());
     try std.testing.expectEqualStrings("outcome=cache_unavailable model=zai/glm-5.2", events[2].detail());
+}
+
+test "model menu keeps sanitized display name while selecting raw model id" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
+    errdefer model_catalog.freeModelCatalog(alloc, &entries);
+    try entries.append(alloc, .{
+        .id = try alloc.dupe(u8, "gemini-4-hydrogen"),
+        .name = try alloc.dupe(u8, "Gemini 4 Hydrogen"),
+        .model_type = try alloc.dupe(u8, "language"),
+    });
+    try entries.append(alloc, .{
+        .id = try alloc.dupe(u8, "gemini-3.5-flash-lite"),
+        .name = try alloc.dupe(u8, "Gemini\x1b[31m 3.5 Flash-Lite"),
+        .model_type = try alloc.dupe(u8, "language"),
+    });
+
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+    runtime.adoptOwnedCatalog(credentials.catalogAccessForCredential(.gemini_api_key, "AIza-key", null), &entries, true, .google);
+    try runtime.openMenu();
+
+    try std.testing.expect(runtime.menu.shows_display_names);
+    try std.testing.expectEqual(@as(usize, 2), runtime.menu.filteredItemCount());
+    try std.testing.expectEqualStrings("Gemini 4 Hydrogen", runtime.menu.itemAt(0).?.displayName(true));
+    try std.testing.expect(std.mem.findScalar(u8, runtime.menu.itemAt(1).?.displayName(true), '\x1b') == null);
+
+    runtime.menu.setQuery("Hydrogen");
+    try std.testing.expectEqual(@as(usize, 1), runtime.menu.filteredItemCount());
+    const selected = (try runtime.menu.selectedModelAlloc(alloc)).?;
+    defer alloc.free(selected);
+    try std.testing.expectEqualStrings("gemini-4-hydrogen", selected);
+}
+
+test "model menu shows no Ultrafast badge for a catalog entry adopted under a non-Gateway provider" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
+    errdefer model_catalog.freeModelCatalog(alloc, &entries);
+    try entries.append(alloc, .{
+        .id = try alloc.dupe(u8, "openai/gpt-6-astra"),
+        .model_type = try alloc.dupe(u8, "language"),
+        .supports_ultrafast_mode = true,
+    });
+
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+    runtime.adoptOwnedCatalog(credentials.catalogAccessForCredential(.gemini_api_key, "AIza-key", null), &entries, false, .google);
+    try runtime.openMenu();
+
+    try std.testing.expectEqual(@as(usize, 1), runtime.menu.filteredItemCount());
+    try std.testing.expect(!runtime.menu.itemAt(0).?.capabilities.supports_ultrafast_mode);
+}
+
+test "model menu hides catalog display names and searches only ids when shows_display_names is false" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
+    errdefer model_catalog.freeModelCatalog(alloc, &entries);
+    try entries.append(alloc, .{
+        .id = try alloc.dupe(u8, "openai/gpt-6-astra"),
+        .name = try alloc.dupe(u8, "Astra Flagship"),
+        .model_type = try alloc.dupe(u8, "language"),
+    });
+
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+    runtime.adoptOwnedCatalog(credentials.catalogAccessForCredential(.ai_gateway_api_key, "gw-key", null), &entries, false, .gateway);
+    try runtime.openMenu();
+
+    try std.testing.expect(!runtime.menu.shows_display_names);
+    try std.testing.expectEqualStrings("openai/gpt-6-astra", runtime.menu.itemAt(0).?.displayName(false));
+
+    runtime.menu.setQuery("Flagship");
+    try std.testing.expectEqual(@as(usize, 0), runtime.menu.filteredItemCount());
+
+    runtime.menu.setQuery("gpt-6");
+    try std.testing.expectEqual(@as(usize, 1), runtime.menu.filteredItemCount());
+}
+
+test "model cache defers helper-backed warmup until first frame and runs non-helper warmups immediately" {
+    const alloc = std.testing.allocator;
+    const access: credentials.CatalogAccess = .{ .public_only = .no_credential };
+
+    // A provider that starts a helper waits for noteFirstFramePainted, then runs once.
+    {
+        var runtime = Runtime.init(alloc, "/v1/models");
+        defer runtime.deinit();
+        var source = AuthChangeCatalog{ .model_id = "helper/m1" };
+        var provider = source.provider();
+        provider.fetch_starts_helper = true;
+
+        runtime.startWarmupWithSharedSignIn(provider, access, .activity, null);
+        try std.testing.expectEqual(@as(usize, 0), source.calls);
+        try std.testing.expectEqual(@as(?LoadTrigger, .activity), runtime.noteFirstFramePainted());
+        try std.testing.expectEqual(@as(?LoadTrigger, null), runtime.noteFirstFramePainted());
+
+        runtime.startWarmupWithSharedSignIn(provider, access, .activity, null);
+        try waitForWarmup(&runtime);
+        try std.testing.expectEqual(@as(usize, 1), source.calls);
+    }
+
+    // A provider without fetch_starts_helper starts warming up before the first frame.
+    {
+        var runtime = Runtime.init(alloc, "/v1/models");
+        defer runtime.deinit();
+        var source = AuthChangeCatalog{ .model_id = "plain/m1" };
+        runtime.startWarmupWithSharedSignIn(source.provider(), access, .activity, null);
+        try waitForWarmup(&runtime);
+        try std.testing.expectEqual(@as(usize, 1), source.calls);
+        try std.testing.expectEqual(@as(?LoadTrigger, null), runtime.noteFirstFramePainted());
+    }
 }

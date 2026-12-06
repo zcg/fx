@@ -1,6 +1,7 @@
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome } from "../../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, runTeardownSync } from "../../evals/eval-helpers";
+import { endPending, untilStopped } from "./held-replies";
 
 /// `cachedTokens` adds the detail a server that caches prompts reports, as
 /// `fixtures/custom-endpoint-captures/chat-text.sse` shows it.
@@ -47,13 +48,15 @@ type Reply = Response | Promise<Response>;
 /// make fails loudly.
 export function createConfiguredProviderFixture(respond?: (body: any) => Reply, routes: Record<string, (body: any) => Reply> = {}) {
   const home = realpathSync(createIsolatedTestHome());
-  const workspace = join(home, "workspace");
-  mkdirSync(workspace);
-  mkdirSync(join(home, ".fx"), { mode: 0o700 });
-  const requests: Array<{ path: string; method: string; authorization: string | null; headers: Record<string, string>; at: number; body: any }> = [];
-  const server = Bun.serve({
-    hostname: "127.0.0.1", port: 0,
-    async fetch(request) {
+  let server: ReturnType<typeof Bun.serve> | undefined;
+  try {
+    const workspace = join(home, "workspace");
+    mkdirSync(workspace);
+    mkdirSync(join(home, ".fx"), { mode: 0o700 });
+    const requests: Array<{ path: string; method: string; authorization: string | null; headers: Record<string, string>; at: number; body: any }> = [];
+    // The replies still out; `close()` ends them, so a held reply ends with the server.
+    const pending = new Set<() => void>();
+    const handle = async (request: Request): Promise<Response> => {
       const path = new URL(request.url).pathname;
       const body = request.method === "POST" ? await request.json() : null;
       requests.push({ path, method: request.method, authorization: request.headers.get("authorization"), headers: Object.fromEntries(request.headers), at: performance.now(), body });

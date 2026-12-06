@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const observation = @import("runtime/observation.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
@@ -8,9 +9,8 @@ const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const model_tool_schema = @import("../tooling/model_tool_schema.zig");
-const model_provider = @import("../config/model_provider.zig");
-const credential_authority = @import("../auth/credential_authority.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
+const request_deadlines = @import("../../gateway/request_deadlines.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -150,6 +150,11 @@ pub const NetworkFailureCause = enum {
     /// damaged on the way. Resent a few times; a server that keeps sending
     /// one ends the turn.
     unreadable_reply,
+    /// The OS returned an error code that Zig has no name for, which it
+    /// reports as `error.Unexpected`; `/trace` names the code
+    /// (`src/core/shared/os_errors.zig`). Its cause is not known, so it is
+    /// resent a few times, and a request that keeps getting one ends the turn.
+    unnamed_os_error,
 };
 
 /// Stable native transport evidence consumed by model recovery policy.
@@ -159,10 +164,74 @@ pub const NetworkFailureEvidence = struct {
     delivery: DeliveryCertainty.State,
 };
 
+/// A wait that a custom connection's own bound ended, and the bound that
+/// applied. `connection` is the connection's name in settings and is borrowed
+/// only until the attempt's failure is handled.
+pub const ExpiredWait = struct {
+    wait: request_deadlines.Wait,
+    connection: []const u8,
+    bound_ms: u64,
+};
+
 pub const AttemptEvidence = struct {
     provider_admitted: bool = false,
     network_failure: ?NetworkFailureEvidence = null,
+    expired_wait: ?ExpiredWait = null,
 };
+
+/// The words that name the connection, the bound, and the setting to raise,
+/// written to `buf`: the retry status shows them, and the failure text
+/// starts with them. Null for a wait that has no such words yet, and when
+/// they do not fit `buf`. A connection's name holds only letters, digits,
+/// `_`, and `-` (`configured_provider.validate_id`), so they are
+/// terminal-safe.
+pub fn expiredWaitCause(buf: []u8, expired: ExpiredWait) ?[]const u8 {
+    if (expired.wait != .awaiting_head) return null;
+    var bound_buf: [32]u8 = undefined;
+    const bound = if (expired.bound_ms % 1000 == 0)
+        fmt_rt.bufPrint(&bound_buf, "{d} s", .{expired.bound_ms / 1000}) catch return null
+    else
+        fmt_rt.bufPrint(&bound_buf, "{d} ms", .{expired.bound_ms}) catch return null;
+    return fmt_rt.bufPrint(
+        buf,
+        "{s} did not send a first response within {s}; raise {s}",
+        .{ expired.connection, bound, expired.wait.setting() },
+    ) catch null;
+}
+
+/// The failure text: `expiredWaitCause` and where the setting lives. Null
+/// when `expiredWaitCause` is, so the caller falls back to the error's own
+/// name.
+pub fn expiredWaitDiagnostic(expired: ExpiredWait) ?types.ModelFailureDiagnostic {
+    var cause_buf: [types.ModelFailureDiagnostic.max_bytes]u8 = undefined;
+    const cause = expiredWaitCause(&cause_buf, expired) orelse return null;
+    var text_buf: [types.ModelFailureDiagnostic.max_bytes]u8 = undefined;
+    const text = fmt_rt.bufPrint(&text_buf, "{s} for this connection in settings", .{cause}) catch return null;
+    return types.ModelFailureDiagnostic.init(text);
+}
+
+test "the retry status and the failure text name a first response that ran out in the same words" {
+    const expired: ExpiredWait = .{ .wait = .awaiting_head, .connection = "local", .bound_ms = 120_000 };
+    var cause_buf: [types.ModelFailureDiagnostic.max_bytes]u8 = undefined;
+    const cause = expiredWaitCause(&cause_buf, expired) orelse return error.TestExpectedNamedWait;
+    try std.testing.expectEqualStrings("local did not send a first response within 120 s; raise timeouts.first_response_ms", cause);
+    const failure = expiredWaitDiagnostic(expired) orelse return error.TestExpectedNamedWait;
+    try std.testing.expect(std.mem.startsWith(u8, failure.view(), cause));
+
+    var small_buf: [16]u8 = undefined;
+    try std.testing.expect(expiredWaitCause(&small_buf, expired) == null);
+    try std.testing.expect(expiredWaitCause(&cause_buf, .{ .wait = .streaming, .connection = "local", .bound_ms = 30_000 }) == null);
+}
+
+test "a connection whose first response ran out is named with its setting and bound" {
+    const default_bound = expiredWaitDiagnostic(.{ .wait = .awaiting_head, .connection = "local", .bound_ms = 120_000 }) orelse return error.TestExpectedNamedWait;
+    try std.testing.expectEqualStrings("local did not send a first response within 120 s; raise timeouts.first_response_ms for this connection in settings", default_bound.view());
+
+    const user_bound = expiredWaitDiagnostic(.{ .wait = .awaiting_head, .connection = "ollama", .bound_ms = 500 }) orelse return error.TestExpectedNamedWait;
+    try std.testing.expectEqualStrings("ollama did not send a first response within 500 ms; raise timeouts.first_response_ms for this connection in settings", user_bound.view());
+
+    try std.testing.expect(expiredWaitDiagnostic(.{ .wait = .connecting, .connection = "local", .bound_ms = 30_000 }) == null);
+}
 
 /// Gives a cooperative single-threaded host a chance to publish UI and runtime
 /// state while provider transport remains pending.
@@ -230,6 +299,10 @@ pub const RequestData = struct {
     model: []const u8,
     instructions: []const types.ChatMessage = &.{},
     messages: []const types.ChatMessage,
+    /// This turn's messages so far, borrowed. Compaction can take some of
+    /// them out of `messages`; a reply's calls still may not take their ids
+    /// (`src/gateway/tool_call_ids.zig` ReplyIds).
+    current_turn_messages: []const types.ChatMessage = &.{},
     tools: ToolSelection = .{},
     tool_choice: types.ToolChoice,
     vision_mode: VisionMode = .unavailable,
@@ -429,6 +502,15 @@ test "the messages lane takes no system message" {
     }, &.{.{ .role = .user, .content = "question" }}));
 }
 
+/// Which agent of a session sends a request, for the provider's trace headers.
+pub const AgentTrace = struct {
+    kind: Kind,
+    /// A subagent's parent session id, borrowed for the request.
+    parent_session_id: ?[]const u8 = null,
+
+    pub const Kind = enum { main, subagent };
+};
+
 /// Borrowed typed request. Providers own validation, wire serialization,
 /// endpoint selection, headers, HTTP, and stream reduction.
 pub const ModelRequest = struct {
@@ -437,10 +519,16 @@ pub const ModelRequest = struct {
     purpose: observation.ModelPurpose = .agent,
     credential: types.CredentialLease,
     session_id: ?[]const u8 = null,
+    /// Null when the sending agent is unknown.
+    agent_trace: ?AgentTrace = null,
     model: []const u8,
     retry_count: usize,
     instructions: []const types.ChatMessage = &.{},
     messages: []const types.ChatMessage,
+    /// This turn's messages so far, borrowed. Compaction can take some of
+    /// them out of `messages`; a reply's calls still may not take their ids
+    /// (`src/gateway/tool_call_ids.zig` ReplyIds).
+    current_turn_messages: []const types.ChatMessage = &.{},
     tools: ToolSelection = .{},
     tool_choice: types.ToolChoice,
     vision_mode: VisionMode = .unavailable,
@@ -470,6 +558,7 @@ pub const ModelRequest = struct {
             .model = self.model,
             .instructions = self.instructions,
             .messages = self.messages,
+            .current_turn_messages = self.current_turn_messages,
             .tools = self.tools,
             .tool_choice = self.tool_choice,
             .vision_mode = self.vision_mode,
@@ -531,11 +620,22 @@ pub const Completed = struct {
 
 pub const Failure = struct {
     kind: FailureKind,
+    daily_limit: bool = false,
+    /// No request on this credential can work until the person changes the
+    /// account or credential, as `detail` says, such as a plan the account
+    /// lacks. A wait to resend cannot help and would block the `/provider`
+    /// switch that fixes it, so the turn ends on the provider's message.
+    needs_account_change: bool = false,
     detail: ?[]u8 = null,
+    interactive_detail: ?[]u8 = null,
     diagnostics: FailureDiagnostics = .{},
     retry_after_seconds: ?u64 = null,
     /// The response's own status, so messages name the code it sent.
     http_status: ?std.http.Status = null,
+    /// The connection gets a new credential on its next send (a custom
+    /// connection whose token comes from its command helper), so a 401 replay
+    /// needs no stored-credential renewal.
+    renews_credential_on_replay: bool = false,
     ownership: ResultOwnership = .borrowed,
 };
 
@@ -596,9 +696,11 @@ pub const Result = union(enum) {
                 var copy = Result{ .failed = failure };
                 copy.failed.ownership = .owned;
                 copy.failed.detail = null;
+                copy.failed.interactive_detail = null;
                 copy.failed.diagnostics = .{};
                 errdefer copy.deinit(alloc);
                 if (failure.detail) |value| copy.failed.detail = try alloc.dupe(u8, value);
+                if (failure.interactive_detail) |value| copy.failed.interactive_detail = try alloc.dupe(u8, value);
                 if (failure.diagnostics.schema) |value| copy.failed.diagnostics.schema = try alloc.dupe(u8, value);
                 if (failure.diagnostics.request_shape) |value| copy.failed.diagnostics.request_shape = try alloc.dupe(u8, value);
                 return copy;
@@ -608,7 +710,7 @@ pub const Result = union(enum) {
                 copy.completed.ownership = .owned;
                 const dst = &copy.completed.completion;
                 const src = completed.completion;
-                const strings = .{ "content", "generation_id", "resolved_provider", "provider_failure_detail", "provider_state_json" };
+                const strings = .{ "content", "generation_id", "resolved_provider", "served_model", "provider_failure_detail", "provider_state_json" };
                 inline for (strings) |field| @field(dst, field) = null;
                 dst.tool_calls = &.{};
                 errdefer copy.deinit(alloc);
@@ -629,12 +731,14 @@ pub const Result = union(enum) {
                 if (completed.completion.content) |content| alloc.free(@constCast(content));
                 if (completed.completion.generation_id) |id| alloc.free(@constCast(id));
                 if (completed.completion.resolved_provider) |provider| alloc.free(@constCast(provider));
+                if (completed.completion.served_model) |model| alloc.free(@constCast(model));
                 types.freeToolCallSlice(alloc, @constCast(completed.completion.tool_calls));
                 if (completed.completion.provider_failure_detail) |detail| alloc.free(@constCast(detail));
                 if (completed.completion.provider_state_json) |state| alloc.free(@constCast(state));
             },
             .failed => |failure| if (failure.ownership == .owned) {
                 if (failure.detail) |detail| alloc.free(detail);
+                if (failure.interactive_detail) |detail| alloc.free(detail);
                 if (failure.diagnostics.schema) |schema| alloc.free(schema);
                 if (failure.diagnostics.request_shape) |shape| alloc.free(shape);
             },
@@ -741,6 +845,10 @@ pub const Provider = struct {
     /// When set, context must remain valid until every in-flight `stream` returns.
     context: ?*anyopaque = null,
     stream_fn: StreamFn,
+    /// The provider's name in `/trace`, such as `google` or a custom
+    /// connection's id. `provider_set.Set.select` sets it; empty for a
+    /// provider no set chose, such as a test fake.
+    trace_name: []const u8 = "",
     /// Optional exact provider serializer used for request-capacity decisions.
     build_request_fn: ?BuildRequestFn = null,
     /// Pure provider-owned slicing when one reply becomes separate history units.
@@ -748,6 +856,51 @@ pub const Provider = struct {
     /// The largest request body this provider's transport can carry, when it
     /// has its own limit below any provider's.
     max_request_bytes: ?usize = null,
+    /// Whose own on-demand compaction writes `model`'s compaction block
+    /// through this provider; null when none does.
+    provider_compaction_fn: ?*const fn (model: []const u8) ?model_capabilities.ProviderCompaction = null,
+    /// A reply `model` wrote keeps its reasoning only after the exact
+    /// messages it was written after, for any model whose replies a session
+    /// on this provider may hold. A provider that also sets
+    /// `provider_compaction_fn` answers true for every model whose
+    /// compaction blocks it writes; unset, `bindsReasoning` reads that policy.
+    binds_reasoning_fn: ?*const fn (model: []const u8) bool = null,
+    /// A reply's provider replay parts hold one compaction block.
+    holds_compaction_block_fn: ?*const fn (alloc: Allocator, parts_json: []const u8) bool = null,
+    /// `model` takes a change of reasoning effort as a message in the
+    /// conversation through this provider (D106).
+    effort_updates_fn: ?*const fn (model: []const u8) bool = null,
+    /// OpenAI or Anthropic made `model`, in any form this provider names it
+    /// (`vercel_model_policy.fromOpenAIOrAnthropic`).
+    from_openai_or_anthropic_fn: ?*const fn (model: []const u8) bool = null,
+
+    pub fn fromOpenAIOrAnthropic(self: Provider, model: []const u8) bool {
+        const made = self.from_openai_or_anthropic_fn orelse return false;
+        return made(model);
+    }
+
+    pub fn effortUpdates(self: Provider, model: []const u8) bool {
+        const takes = self.effort_updates_fn orelse return false;
+        return takes(model);
+    }
+
+    pub fn providerCompaction(self: Provider, model: []const u8) ?model_capabilities.ProviderCompaction {
+        const find = self.provider_compaction_fn orelse return null;
+        return find(model);
+    }
+
+    /// A reply `model` wrote keeps its reasoning only after the exact
+    /// messages it was written after, for any model whose replies a session
+    /// on this provider may hold, so fx's own summary keeps no such reply.
+    pub fn bindsReasoning(self: Provider, model: []const u8) bool {
+        if (self.binds_reasoning_fn) |binds| return binds(model);
+        return self.providerCompaction(model) != null;
+    }
+
+    pub fn holdsCompactionBlock(self: Provider, alloc: Allocator, parts_json: []const u8) bool {
+        const holds = self.holds_compaction_block_fn orelse return false;
+        return holds(alloc, parts_json);
+    }
     /// Borrows unchanged payloads; projected payloads live in the caller's arena.
     pub fn projectReplay(self: Provider, arena: Allocator, replay: ?types.ProviderReplay, calls: []const types.ToolCall, text: bool, reasoning: bool) !?types.ProviderReplay {
         if (replay == null) return null;
@@ -1108,4 +1261,42 @@ test "stream provider rejects non-system instructions before serialization" {
         try std.testing.expectEqual(error.InvalidProviderPrompt, err);
     }
     try std.testing.expectEqual(@as(usize, 0), builder.calls);
+}
+
+test "a provider's replies bind where its compaction policy compacts, unless it says which bind itself" {
+    const Policy = struct {
+        fn stream(_: ?*anyopaque, _: Allocator, _: ModelRequest) anyerror!Result {
+            return error.UnexpectedRequest;
+        }
+        fn compaction(model: []const u8) ?model_capabilities.ProviderCompaction {
+            return if (std.mem.startsWith(u8, model, "anthropic/")) .anthropic else null;
+        }
+        fn bindsAll(_: []const u8) bool {
+            return true;
+        }
+    };
+    const compacting: Provider = .{ .stream_fn = Policy.stream, .provider_compaction_fn = Policy.compaction };
+    try std.testing.expect(compacting.bindsReasoning("anthropic/claude-opus-5.5"));
+    try std.testing.expect(!compacting.bindsReasoning("google/gemini-3-flash"));
+    // A host that writes no compaction block says which replies bind itself.
+    const host: Provider = .{ .stream_fn = Policy.stream, .binds_reasoning_fn = Policy.bindsAll };
+    try std.testing.expect(host.bindsReasoning("google/gemini-3-flash"));
+    const neither: Provider = .{ .stream_fn = Policy.stream };
+    try std.testing.expect(!neither.bindsReasoning("anthropic/claude-opus-5.5"));
+}
+
+test "a provider says which models OpenAI or Anthropic made, and one that does not say claims none" {
+    const Policy = struct {
+        fn stream(_: ?*anyopaque, _: Allocator, _: ModelRequest) anyerror!Result {
+            return error.UnexpectedRequest;
+        }
+        fn anthropicOnly(model: []const u8) bool {
+            return std.mem.startsWith(u8, model, "anthropic/");
+        }
+    };
+    const said: Provider = .{ .stream_fn = Policy.stream, .from_openai_or_anthropic_fn = Policy.anthropicOnly };
+    try std.testing.expect(said.fromOpenAIOrAnthropic("anthropic/claude-sonnet-4.5"));
+    try std.testing.expect(!said.fromOpenAIOrAnthropic("google/gemini-3-flash"));
+    const silent: Provider = .{ .stream_fn = Policy.stream };
+    try std.testing.expect(!silent.fromOpenAIOrAnthropic("anthropic/claude-sonnet-4.5"));
 }

@@ -1,25 +1,34 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const io_mod = @import("../core/shared/io.zig");
+const local_time = @import("../core/shared/local_time.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const agent_frame = @import("../core/shared/agent_frame.zig");
 const recovery_prompt = @import("../core/shared/recovery_prompt.zig");
+const turn_continuation = @import("../core/continuation/continuation.zig");
 const mem_utils = @import("../core/shared/mem_utils.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const jsonrpc = @import("jsonrpc.zig");
+const output_contracts = if (host_target.is_wasm)
+    struct {}
+else
+    @import("../core/output/output_contracts.zig");
 const libfx_hooks = @import("libfx_hooks.zig");
 const acp_types = @import("types.zig");
 const mcp_servers = @import("mcp_servers.zig");
 const client_instructions = @import("client_instructions.zig");
-const tool_call_identities = @import("tool_call_identities.zig");
+const tool_call_identities = @import("../core/mcp/tool_call_identities.zig");
 const workspace_binding = @import("workspace_binding.zig");
 const server = @import("server.zig");
+const prompt_handler = @import("prompt.zig");
+const catalog_update = @import("catalog_update.zig");
 const session_codec = @import("../core/session/session_codec.zig");
 const session_display_metadata = @import("../core/session/session_display_metadata.zig");
 const session_store = @import("../core/session/session_store.zig");
 const session_adapter = @import("../core/session/session_adapter.zig");
+const session_sink = @import("../core/session/session_sink.zig");
 const session_store_paths = @import("../core/session/session_store_paths.zig");
-const session_child_store = @import("../core/session/session_child_store.zig");
 const js_host_session_store = @import("../core/session/js_host_session_store.zig");
 const session_runtime = @import("../core/session/session.zig");
 const agent_execution_memory = @import("../core/agent/execution_memory.zig");
@@ -32,7 +41,6 @@ const project_config = @import("../core/mcp/project_config.zig");
 const builtin_mcp = @import("../builtins/mcp.zig");
 const workspace_config = @import("../core/mcp/workspace_config.zig");
 const config_runtime = @import("../core/config/config_runtime.zig");
-const permissions = @import("../core/permissions/permissions.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
 const provider_set = @import("../core/gateway/provider_set.zig");
@@ -41,8 +49,14 @@ const host_target = @import("../core/hosts/target.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
 const credentials = @import("../core/auth/credentials.zig");
 const model_provider = @import("../core/config/model_provider.zig");
+const provider_catalog = @import("../core/auth/provider_catalog.zig");
+const provider_picker_catalog = @import("../core/auth/provider_picker_catalog.zig");
 const mode_registry = @import("../core/modes/mode_registry.zig");
 const types = @import("../core/shared/types.zig");
+const testing_allocator = @import("../core/shared/testing_allocator.zig");
+const fake_server = @import("../core/mcp_host/fake_server.zig");
+const mcp_runtime = @import("../core/mcp_host/runtime.zig");
+const builtin_tools = @import("../builtins/tools.zig");
 const context_contract = @import("../core/workspace/context_contract.zig");
 const test_builtin_gateway = if (builtin.is_test)
     @import("../builtins/gateway.zig")
@@ -421,34 +435,36 @@ pub fn handleNewSession(state: *server.ServerState, alloc: Allocator, msg: *json
         defer alloc.free(message);
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = message });
     }
-    if (!state.cfg.allow_acp_mcp and mcp_configs.items.items.len > 0) {
+    if (!state.cfg.allowsAcpMcp() and mcp_configs.items.items.len > 0) {
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
             .message = "MCP servers are unavailable in this runtime",
         });
     }
-    if (state.cfg.allow_acp_mcp) {
-        try appendProfileMcpConfigsIfRequested(state, alloc, msg.params_raw, &mcp_configs);
-        try appendProjectMcpConfigs(state, alloc, workspace_root, &mcp_configs);
+    if (state.cfg.allowsAcpMcp()) {
+        try appendMcpConfigs(state, alloc, msg.params_raw, workspace_root, &mcp_configs);
     }
-    var mcp_preparation = try mcp_servers.prepare(
-        alloc,
-        &mcp_configs,
-        workspace_root,
-        state.client_elicitation,
-        server.legacyUrlCompletionSink(state),
-    );
-    defer mcp_preparation.deinit(alloc);
-    switch (mcp_preparation) {
+    var mcp_preparation: mcp_servers.Preparation = .none;
+    if (state.cfg.allowsAcpMcp()) {
+        mcp_preparation = try mcp_servers.prepare(
+            alloc,
+            &mcp_configs,
+            workspace_root,
+            state.client_elicitation,
+            server.legacyUrlCompletionSink(state),
+        );
+    }
+    defer if (state.cfg.allowsAcpMcp()) mcp_preparation.deinit(alloc);
+    if (state.cfg.allowsAcpMcp()) switch (mcp_preparation) {
         .none, .host => {},
         .failed => |message| return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
             .message = message,
         }),
-    }
-    const session_host = mcp_preparation.takeHost();
+    };
+    const session_host = if (state.cfg.allowsAcpMcp()) mcp_preparation.takeHost() else null;
     var session_host_owned = true;
-    defer if (session_host_owned) if (session_host) |h| h.destroy();
+    defer if (state.cfg.allowsAcpMcp() and session_host_owned) if (session_host) |h| h.destroy();
     const v2_store = server.sessionsStore(state) orelse return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.internal_error,
         .message = "Session store not available",
@@ -486,9 +502,13 @@ fn startV2Session(
 ) !void {
     const session_host = start.mcp_host;
     var session_host_owned = true;
-    defer if (session_host_owned) if (session_host) |h| h.destroy();
+    defer if (state.cfg.allowsAcpMcp() and session_host_owned) if (session_host) |h| h.destroy();
     const workspace_root = if (start.workspace) |binding| binding.root else state.workspace_root;
-    const v2 = session_adapter.Session.create(alloc, v2_store, workspace_root, .acp, .{
+    // The new session replaces the active one, so its prompt ends first and
+    // the wait below holds no prompt's `session/cancel` or EOF.
+    server.cancelAndReapActivePrompt(state);
+    try server.awaitTokenPassForNewSession(state);
+    const sink: session_sink.SessionSink = .{ .v2 = session_adapter.Session.create(alloc, v2_store, workspace_root, .acp, .{
         .preferences = .{
             .provider = state.provider,
             .model = state.configured_model,
@@ -499,11 +519,11 @@ fn startV2Session(
         .language = session_runtime.ConversationLanguage.default(),
         .permission_state = .{},
     }) catch
-        return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.internal_error, .message = "Failed to create session" });
-    var v2_owned = true;
-    defer if (v2_owned) v2.close();
+        return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.internal_error, .message = "Failed to create session" }) };
+    var sink_owned = true;
+    defer if (sink_owned) sink.close();
     if (start.client_system_prompt.*) |text| {
-        v2.setClientPrompt(text) catch |err| {
+        sink.clientSystemPrompt(text) catch |err| {
             debug_trace.logf("acp", "failed to persist client system prompt err={s}", .{@errorName(err)});
             return state.writer.writeError(alloc, msg.id, .{
                 .code = ErrorCode.internal_error,
@@ -511,7 +531,7 @@ fn startV2Session(
             });
         };
     }
-    const session_id = try alloc.dupe(u8, v2.id());
+    const session_id = try alloc.dupe(u8, sink.id().?);
     var session_id_owned = true;
     defer if (session_id_owned) alloc.free(session_id);
     const model_copy = try alloc.dupe(u8, state.selected_model);
@@ -520,11 +540,10 @@ fn startV2Session(
     var session_rt = session_runtime.SessionRuntime.init(state.cfg.max_history_turns);
     var session_rt_owned = true;
     defer if (session_rt_owned) session_rt.deinit(alloc);
-    session_rt.configureWebFetchArtifactBlobs(alloc, try v2.childCapability(), v2.id());
-    server.cancelAndReapActivePrompt(state);
+    session_rt.configureWebFetchArtifactBlobs(alloc, try sink.childCapability(), sink.id().?);
     activateSession(state, .{
         .session_id = session_id,
-        .v2 = v2,
+        .sink = sink,
         .model = model_copy,
         .provider = state.provider,
         .fast_mode = state.fast_mode,
@@ -540,7 +559,7 @@ fn startV2Session(
             .message = "Failed to save active session",
         });
     start.client_system_prompt.* = null;
-    v2_owned = false;
+    sink_owned = false;
     session_id_owned = false;
     model_owned = false;
     session_rt_owned = false;
@@ -555,42 +574,19 @@ fn writeNewSessionResponse(
     session_id: []const u8,
     observer_hooks: ?libfx_hooks.Config,
 ) !void {
-    state.active_session.?.observer_hooks = observer_hooks;
-    try server.refreshModelCatalogForOptions(state);
+    setObserverHooks(state, observer_hooks);
+    try takeCatalogForSetupReply(state);
+    var options: std.Io.Writer.Allocating = .init(alloc);
+    defer options.deinit();
+    try writeConfigOptions(&options.writer, state, activeConfigChoice(state));
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
 
     try out.writer.writeAll("{\"sessionId\":");
     try writeJsonStr(session_id, &out.writer);
-    try out.writer.writeAll(",\"configOptions\":[");
-    if (comptime !host_target.is_wasm) {
-        try writeProviderConfigOption(&out.writer, state.active_session.?.provider, state.configured_providers.definitions);
-        try out.writer.writeAll(",");
-    }
-    try writeModelConfigOption(
-        &out.writer,
-        state.active_session.?.model,
-        state.capability_resolver.catalogEntries(),
-    );
-    try out.writer.writeAll(",");
-    try writeModeConfigOption(
-        &out.writer,
-        state.cfg.mode_registry,
-        state.active_session.?.mode,
-    );
-    if (effortConfigState(state)) |config| {
-        try out.writer.writeAll(",");
-        try writeEffortConfigOption(&out.writer, config.efforts, config.current);
-    }
-    if (fastConfigState(state)) |current| {
-        try out.writer.writeAll(",");
-        try writeFastConfigOption(&out.writer, current);
-    }
-    if (ultrafastConfigState(state)) |current| {
-        try out.writer.writeAll(",");
-        try writeUltrafastConfigOption(&out.writer, current);
-    }
-    try out.writer.writeAll("],\"modes\":{\"currentModeId\":");
+    try out.writer.writeAll(",\"configOptions\":");
+    try out.writer.writeAll(options.writer.buffered());
+    try out.writer.writeAll(",\"modes\":{\"currentModeId\":");
     try writeJsonStr(state.active_session.?.mode, &out.writer);
     try out.writer.writeAll(",\"availableModes\":");
     try writeModesArray(&out.writer, state.cfg.mode_registry);
@@ -600,7 +596,18 @@ fn writeNewSessionResponse(
 
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
 
-    try sendAvailableCommands(state, alloc, session_id, "[]");
+    try sendAvailableCommandsForState(state, alloc, session_id);
+    prompt_handler.sendStartupNotes(state, session_id);
+    if (state.client_config_option_updates) catalog_update.afterSetupReply(state, alloc, options.writer.buffered());
+}
+
+/// Before a setup reply. A client that applies `config_option_update` gets
+/// what fx holds at once, and `catalog_update` sends what the load changes.
+/// Another client reads the models only from the reply, so the reply waits
+/// for the catalog, as before.
+fn takeCatalogForSetupReply(state: *server.ServerState) !void {
+    if (state.client_config_option_updates) return catalog_update.takeLanded(state);
+    try server.refreshModelCatalogForOptions(state);
 }
 
 pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
@@ -629,6 +636,7 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
             defer sources.deinit(alloc);
             for (active.session_rt.agent.history.items) |turn| try sendHistoryTurnAsUpdates(state, alloc, session_id, &sources, turn);
             try sendActiveSessionInfoUpdate(state, alloc);
+            setObserverHooks(state, observer_hooks);
             return writeLoadSessionResponse(state, alloc, msg, active.model, observer_hooks);
         }
     }
@@ -694,6 +702,7 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
     defer sources.deinit(alloc);
     for (state.active_session.?.session_rt.agent.history.items) |turn| try sendHistoryTurnAsUpdates(state, alloc, session_id, &sources, turn);
     try sendActiveSessionInfoUpdate(state, alloc);
+    setObserverHooks(state, observer_hooks);
     try writeLoadSessionResponse(state, alloc, msg, state.active_session.?.model, observer_hooks);
 }
 
@@ -713,10 +722,11 @@ pub fn handleListWasmSessions(state: *server.ServerState, alloc: Allocator, msg:
         try writeJsonStr(entry.id, &out.writer);
         try out.writer.writeAll(",\"cwd\":");
         try writeJsonStr(state.workspace_root, &out.writer);
-        try out.writer.writeAll(",\"updatedAt\":");
-        const iso = try formatIso8601(alloc, entry.updated_at_ms);
-        defer alloc.free(iso);
-        try writeJsonStr(iso, &out.writer);
+        if (try formatIso8601(alloc, entry.updated_at_ms)) |iso| {
+            defer alloc.free(iso);
+            try out.writer.writeAll(",\"updatedAt\":");
+            try writeJsonStr(iso, &out.writer);
+        }
         try out.writer.writeByte('}');
     }
     try out.writer.writeAll("]}");
@@ -807,7 +817,7 @@ fn handleRestoreSession(
         defer alloc.free(message);
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = message });
     }
-    if (!state.cfg.allow_acp_mcp) {
+    if (!state.cfg.allowsAcpMcp()) {
         if (mcp_configs.items.items.len > 0) {
             return state.writer.writeError(alloc, msg.id, .{
                 .code = ErrorCode.invalid_params,
@@ -815,27 +825,29 @@ fn handleRestoreSession(
             });
         }
     } else {
-        try appendProfileMcpConfigsIfRequested(state, alloc, msg.params_raw, &mcp_configs);
-        try appendProjectMcpConfigs(state, alloc, workspace_root, &mcp_configs);
+        try appendMcpConfigs(state, alloc, msg.params_raw, workspace_root, &mcp_configs);
     }
-    var mcp_preparation = try mcp_servers.prepare(
-        alloc,
-        &mcp_configs,
-        workspace_root,
-        state.client_elicitation,
-        server.legacyUrlCompletionSink(state),
-    );
-    defer mcp_preparation.deinit(alloc);
-    switch (mcp_preparation) {
+    var mcp_preparation: mcp_servers.Preparation = .none;
+    if (state.cfg.allowsAcpMcp()) {
+        mcp_preparation = try mcp_servers.prepare(
+            alloc,
+            &mcp_configs,
+            workspace_root,
+            state.client_elicitation,
+            server.legacyUrlCompletionSink(state),
+        );
+    }
+    defer if (state.cfg.allowsAcpMcp()) mcp_preparation.deinit(alloc);
+    if (state.cfg.allowsAcpMcp()) switch (mcp_preparation) {
         .none, .host => {},
         .failed => |message| return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
             .message = message,
         }),
-    }
-    const session_host = mcp_preparation.takeHost();
+    };
+    const session_host = if (state.cfg.allowsAcpMcp()) mcp_preparation.takeHost() else null;
     var session_host_owned = true;
-    defer if (session_host_owned) if (session_host) |h| h.destroy();
+    defer if (state.cfg.allowsAcpMcp() and session_host_owned) if (session_host) |h| h.destroy();
 
     if (state.active_session) |*active| {
         // Loading the active session into another workspace releases it and
@@ -848,38 +860,13 @@ fn handleRestoreSession(
     }
     if (state.active_session) |*active| {
         if (sameSessionId(active.session_id, session_id)) {
-            server.cancelAndReapActivePrompt(state);
-            server.disableSubagentHost(state);
-            state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
-            const previous_host = active.mcp_host;
-            active.mcp_host = session_host;
-            session_host_owned = false;
-            const start = server.loadStartingMode(state, alloc);
-            active.mode = start.id;
-            active.permission_mode = start.permission_mode;
-            state.subagent_authority_mutex.unlock(io_mod.getIo());
-            if (previous_host) |h| h.stop();
-            server.enableSubagentHost(state);
-            // One map, so a recovered read can name a call from an earlier turn.
-            var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
-            defer sources.deinit(alloc);
-            if (kind.replaysHistory()) {
-                try sendActiveHistoryUpdates(state, alloc, session_id, &sources);
-            }
-            try sendActiveSessionInfoUpdate(state, alloc);
-            return writeLoadSessionResponse(
-                state,
-                alloc,
-                msg,
-                active.model,
-                observer_hooks,
-            );
+            return reloadActiveSession(state, alloc, msg, kind, &mcp_configs, session_host, &session_host_owned, observer_hooks);
         }
     }
 
-    var v2: ?*session_adapter.Session = null;
-    var v2_owned = true;
-    defer if (v2_owned) if (v2) |value| value.close();
+    var sink: session_sink.SessionSink = .none;
+    var sink_owned = true;
+    defer if (sink_owned) sink.close();
     var v2_resumed: ?session_adapter.Resumed = null;
     defer if (v2_resumed) |*value| value.deinit(alloc);
     const v2_store = server.sessionsStore(state) orelse return state.writer.writeError(alloc, msg.id, .{
@@ -888,13 +875,19 @@ fn handleRestoreSession(
     });
     {
         // Converting a v1 session can be slow; the client is told why (D61).
-        var notice: ConversionNotice = .{ .state = state, .alloc = alloc, .session_id = session_id };
+        var notice: ConversionNotice = .{ .state = state, .session_id = session_id, .replays_history = kind.replaysHistory() };
         v2_store.notice = .{ .context = &notice, .emit = ConversionNotice.emit };
         defer v2_store.notice = null;
-        v2 = session_adapter.Session.resumeSession(alloc, v2_store, .{ .id = session_id }, workspace_root, .acp) catch |err|
-            return handleLoadFailure(state, alloc, msg, err);
-        v2_resumed = v2.?.durableState(alloc, workspace_root) catch |err|
-            return handleLoadFailure(state, alloc, msg, err);
+        // The log opens before the sink takes it: a sink written in place
+        // would hold the log's case before the open, and a failed open would
+        // then close a log that never opened.
+        // One try of the writer lock, so a session open in another fx is
+        // busy at once; `resumeSessionWithoutWaiting` says why that is safe.
+        const log = session_adapter.Session.resumeSessionWithoutWaiting(alloc, v2_store, .{ .id = session_id }, workspace_root, .acp) catch |err|
+            return handleLoadFailure(state, alloc, msg, session_id, err);
+        sink = .{ .v2 = log };
+        v2_resumed = sink.durableState(alloc, workspace_root) catch |err|
+            return handleLoadFailure(state, alloc, msg, session_id, err);
     }
     const durable: *const session_codec.DurableSessionState = &v2_resumed.?.state;
 
@@ -910,17 +903,22 @@ fn handleRestoreSession(
     else
         durable.preferences.model;
     var staged_credential = server.prepareCredentialForProvider(state, effective_provider) catch |err| {
+        if (err == error.GoogleSignInRequired) {
+            return state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.invalid_request,
+                .message = credentials.google_sign_in_required_message,
+            });
+        }
+        if (err == error.GoogleSessionDamaged) {
+            return state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.invalid_request,
+                .message = credentials.google_session_damaged_message,
+            });
+        }
         if (err != error.ProviderCredentialUnavailable) return err;
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_request,
-            .message = if (effective_provider == .codex)
-                credentials.missing_chatgpt_credential_message
-            else if (effective_provider == .grok)
-                credentials.missing_grok_credential_message
-            else if (effective_provider == .configured)
-                "Configured provider authentication is unavailable"
-            else
-                credentials.missing_credential_message,
+            .message = server.missingCredentialMessage(effective_provider),
         });
     };
     defer if (staged_credential) |*credential| credential.deinit(alloc);
@@ -940,7 +938,7 @@ fn handleRestoreSession(
     // Read before the active session is released, so an unreadable prompt
     // fails this restore without replacing a different active session. A
     // same-session `cwd` rebind has already released it above.
-    var client_system_prompt: ?[]u8 = restoredClientSystemPrompt(state.alloc, v2.?) catch |err| switch (err) {
+    var client_system_prompt: ?[]u8 = restoredClientSystemPrompt(state.alloc, sink) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ClientSystemPromptUnreadable => return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.internal_error,
@@ -949,11 +947,11 @@ fn handleRestoreSession(
     };
     defer if (client_system_prompt) |text| state.alloc.free(text);
     // The session's downloads are its blobs (D44).
-    session_rt.configureWebFetchArtifactBlobs(alloc, try v2.?.childCapability(), v2.?.id());
+    session_rt.configureWebFetchArtifactBlobs(alloc, try sink.childCapability(), sink.id().?);
     server.cancelAndReapActivePrompt(state);
     activateSession(state, .{
         .session_id = sid_copy,
-        .v2 = v2.?,
+        .sink = sink,
         .model = model_copy,
         .provider = effective_provider,
         .credential = if (staged_credential) |*credential| credential else null,
@@ -970,7 +968,7 @@ fn handleRestoreSession(
             .message = "Failed to save active session",
         });
     client_system_prompt = null;
-    v2_owned = false;
+    sink_owned = false;
     sid_owned = false;
     model_owned = false;
     session_rt_owned = false;
@@ -981,8 +979,12 @@ fn handleRestoreSession(
     if (kind.replaysHistory()) {
         try sendActiveHistoryUpdates(state, alloc, session_id, &sources);
     }
+    prompt_handler.sendHeldStoreNotices(state, session_id, kind.replaysHistory());
+    try notifyPendingAcceptedInputs(state, alloc, session_id);
     try sendActiveSessionInfoUpdate(state, alloc);
+    try sendAvailableCommandsForState(state, alloc, session_id);
 
+    setObserverHooks(state, observer_hooks);
     try writeLoadSessionResponse(
         state,
         alloc,
@@ -992,34 +994,69 @@ fn handleRestoreSession(
     );
 }
 
-/// Adds the user's profile MCP servers after the request's own servers when
-/// the client sets `_meta.fx.profileMcpServers`. ACP sessions otherwise use
-/// only client-supplied and approved project servers. Request entries win
-/// name collisions, and profile entries win over project entries.
-fn appendProfileMcpConfigsIfRequested(
+/// Adds the project's MCP servers after the request's own, and the user's profile servers too when the client sets
+/// `_meta.fx.profileMcpServers`. ACP sessions otherwise use only client-supplied and approved project servers. With the
+/// profile, the servers are the ones the terminal app runs: an entry fx can't read is skipped, `${VAR}` is expanded, a
+/// name a terminal can't print is skipped, and the host keeps a note for each skip (`builtin_mcp.composeHostConfigs`).
+/// Request entries win name collisions, and profile entries win over project entries.
+fn appendMcpConfigs(
     state: *server.ServerState,
     alloc: Allocator,
     params_raw: ?[]const u8,
+    workspace_root: []const u8,
     configs: *mcp_servers.OwnedServerConfigs,
 ) !void {
-    if (!profileMcpRequested(alloc, params_raw)) return;
+    var project = try loadProjectMcpConfigs(state, alloc, workspace_root);
+    defer project.deinit(alloc);
+    if (!profileMcpRequested(alloc, params_raw)) {
+        try project_config.appendWorkspaceAfterAcpPrimary(alloc, &configs.items, &project.configs);
+        return;
+    }
     const home = state.cfg.home_override orelse io_mod.homeDir() orelse {
         debug_trace.logf("mcp", "ACP profile MCP servers skipped reason=no_home", .{});
+        try project_config.appendWorkspaceAfterAcpPrimary(alloc, &configs.items, &project.configs);
         return;
     };
     const config_path = try builtin_mcp.configPathFromHome(alloc, home);
     defer alloc.free(config_path);
-    var profile = builtin_mcp.loadConfigFromPath(alloc, config_path) catch |err| {
+    var loaded: builtin_mcp.NativeConfigs = .{};
+    defer loaded.deinit(alloc);
+    var profile = builtin_mcp.readProfile(alloc, config_path, &loaded.diagnostics) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         debug_trace.logf("mcp", "ACP profile MCP servers unavailable err={s}", .{@errorName(err)});
+        try project_config.appendWorkspaceAfterAcpPrimary(alloc, &configs.items, &project.configs);
         return;
     };
     defer {
         for (profile.items) |*config| config.deinit(alloc);
         profile.deinit(alloc);
     }
-    debug_trace.logf("mcp", "ACP profile MCP servers requested count={d}", .{profile.items.len});
-    try project_config.appendWorkspaceAfterAcpPrimary(alloc, &configs.items, &profile);
+    var mod_configs: std.ArrayList(mcp_contract.McpServerConfig) = .empty;
+    defer {
+        for (mod_configs.items) |*config| config.deinit(alloc);
+        mod_configs.deinit(alloc);
+    }
+    if (comptime !build_options.libfx) {
+        mod_configs = try builtin_mcp.loadModServersForProfile(alloc, home, profile.items, &loaded.diagnostics, &loaded.mod_pins, &loaded.mods_root);
+    }
+    try builtin_mcp.mergeNativeConfigsWithMods(alloc, &loaded, &profile, &mod_configs, &project);
+    // Read only while the servers are composed.
+    var inherited = try io_mod.cloneEnvironMap(alloc);
+    defer inherited.deinit();
+    try builtin_mcp.composeHostConfigs(alloc, &loaded, configs.items.items, &inherited);
+    debug_trace.logf("mcp", "ACP profile MCP servers requested count={d} notes={d}", .{ loaded.configs.items.len, loaded.diagnostics.items.len });
+    const notes = try builtin_mcp.renderNotes(alloc, loaded.diagnostics.items);
+    configs.setNotes(alloc, notes);
+    try configs.items.appendSlice(alloc, loaded.configs.items);
+    loaded.configs.clearRetainingCapacity();
+    if (comptime !build_options.libfx) {
+        if (configs.mod_pins) |*p| p.deinit(alloc);
+        configs.mod_pins = loaded.mod_pins;
+        loaded.mod_pins = null;
+        if (configs.mods_root) |r| alloc.free(r);
+        configs.mods_root = loaded.mods_root;
+        loaded.mods_root = null;
+    }
 }
 
 fn profileMcpRequested(alloc: Allocator, params_raw: ?[]const u8) bool {
@@ -1030,23 +1067,24 @@ fn profileMcpRequested(alloc: Allocator, params_raw: ?[]const u8) bool {
     return acp_types.fxMetaBool(parsed.value.object, "profileMcpServers") orelse false;
 }
 
-fn appendProjectMcpConfigs(
+/// The session's project servers, which run in its workspace, and the notes for the entries fx skipped. Empty when the
+/// project's choices can't be read.
+fn loadProjectMcpConfigs(
     state: *server.ServerState,
     alloc: Allocator,
     workspace_root: []const u8,
-    configs: *mcp_servers.OwnedServerConfigs,
-) !void {
+) !project_config.WorkspaceParseResult {
     var choices = if (state.cfg.home_override) |home|
         config_runtime.loadProjectMcpChoicesFromHome(alloc, home, workspace_root) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             debug_trace.logf("mcp", "ACP workspace MCP choices unavailable err={s}", .{@errorName(err)});
-            return;
+            return .{};
         }
     else
         config_runtime.loadProjectMcpChoices(alloc, workspace_root) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             debug_trace.logf("mcp", "ACP workspace MCP choices unavailable err={s}", .{@errorName(err)});
-            return;
+            return .{};
         };
     defer choices.deinit(alloc);
 
@@ -1056,8 +1094,20 @@ fn appendProjectMcpConfigs(
         .workspace,
         choices.choices,
     );
-    defer workspace.deinit(alloc);
-    for (workspace.diagnostics.items) |diagnostic| {
+    errdefer workspace.deinit(alloc);
+    traceAcpWorkspaceDiagnostics(workspace.diagnostics.items);
+    // Project servers run in the session's workspace, which a client `cwd`
+    // may have moved away from the directory fx was launched in.
+    for (workspace.configs.items) |*config| {
+        if (config.transport != .stdio or config.cwd != null) continue;
+        config.cwd = try alloc.dupe(u8, workspace_root);
+    }
+    return workspace;
+}
+
+fn traceAcpWorkspaceDiagnostics(diagnostics: []const project_config.WorkspaceDiagnostic) void {
+    if (!debug_trace.isScopeEnabled("mcp")) return;
+    for (diagnostics) |diagnostic| {
         var name_buf: [256]u8 = undefined;
         var variable_buf: [160]u8 = undefined;
         debug_trace.logf(
@@ -1077,21 +1127,111 @@ fn appendProjectMcpConfigs(
             },
         );
     }
-    // Project servers run in the session's workspace, which a client `cwd`
-    // may have moved away from the directory fx was launched in.
-    for (workspace.configs.items) |*config| {
-        if (config.transport != .stdio or config.cwd != null) continue;
-        config.cwd = try alloc.dupe(u8, workspace_root);
-    }
-    try project_config.appendWorkspaceAfterAcpPrimary(
-        alloc,
-        &configs.items,
-        &workspace.configs,
-    );
 }
 
 fn sameSessionId(active_session_id: []const u8, requested_session_id: []const u8) bool {
     return std.mem.eql(u8, active_session_id, requested_session_id);
+}
+
+/// A load or resume of the session that is already active, under its own
+/// `cwd`. The session stays open, so its subagent host and the children it
+/// runs stay too: a child that works goes on, and its report reaches the
+/// session as the next turn, as after `session/cancel`
+/// (`tests/tla/session_manager/Wiring.tla` ParentOutlivesChildren only needs
+/// the parent open while a child runs). The prompt that runs is cancelled and
+/// joined first.
+///
+/// A kept child runs beside this thread, so what the reload sets and a child
+/// reads is set under `subagent_authority_mutex`, which `runSubagentChild`
+/// reads it under: the mode, the permission mode, the hook config and the MCP
+/// host. A child reads its model route, credential and model catalog from its
+/// own copy (`ModelRoute` in prompt.zig), so a catalog refresh, which the
+/// reload skips while a subagent works, and the switches of
+/// `session/set_config_option`, which replace the catalog, free nothing a
+/// child reads. The rest the reload writes is atomic or under its own lock:
+/// the cancel flag, and the pending outbound requests of a kept child, such as
+/// an MCP elicitation, which end cancelled as they do after `session/cancel`.
+///
+/// A child that waits on an approval is stopped, as the reload always did,
+/// since in ACP an approval reaches no client and the wait would last until
+/// the child's turn ends (#1722 changes that). Its work ends interrupted and
+/// owes its report. The other children go on.
+///
+/// What the reload may not do to a working child is destroy the MCP host its
+/// tool context holds. So a session with no working subagent swaps its host
+/// for the new one, as it always has, and a session with one keeps its host
+/// and takes the new servers in place (`Host.reload`): a server whose config
+/// is the same keeps running with its calls, and a removed or changed one
+/// stops and ends its calls cancelled.
+fn reloadActiveSession(
+    state: *server.ServerState,
+    alloc: Allocator,
+    msg: *jsonrpc.Message,
+    kind: RestoreKind,
+    mcp_configs: *const mcp_servers.OwnedServerConfigs,
+    session_host: ?*mcp_host.Host,
+    session_host_owned: *bool,
+    observer_hooks: ?libfx_hooks.Config,
+) !void {
+    const active = &state.active_session.?;
+    const session_id = active.session_id;
+    server.cancelAndReapActivePrompt(state);
+    if (state.cfg.allowsNativeTools()) if (state.subagent_host) |subagents| {
+        const interrupted = subagents.interruptApprovalWaits();
+        if (interrupted > 0) {
+            debug_trace.logf("acp", "event=reload_interrupted_approval_waits session={s} count={d} reason=approval_reaches_no_client", .{ session_id, interrupted });
+        }
+    };
+    const previous_host = active.mcp_host;
+    const subagents_working = state.cfg.allowsNativeTools() and if (state.subagent_host) |subagents| !subagents.quiet() else false;
+    const in_place = state.cfg.allowsAcpMcp() and subagents_working and previous_host != null;
+    if (in_place) {
+        debug_trace.logf("acp", "event=reload_mcp_in_place session={s} reason=subagents_working", .{session_id});
+        mcp_servers.reloadHost(alloc, previous_host.?, mcp_configs) catch |err| {
+            debug_trace.logf("acp", "event=reload_mcp_in_place_failed session={s} err={s}", .{ session_id, @errorName(err) });
+            const message = try alloc.print("MCP servers could not be reloaded: {s}", .{@errorName(err)});
+            defer alloc.free(message);
+            return state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.internal_error,
+                .message = message,
+            });
+        };
+    }
+    {
+        state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+        defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+        if (!in_place) {
+            active.mcp_host = session_host;
+            session_host_owned.* = false;
+        }
+        const start = server.loadStartingMode(state, alloc);
+        active.mode = start.id;
+        active.permission_mode = start.permission_mode;
+        active.observer_hooks = observer_hooks;
+    }
+    if (state.cfg.allowsAcpMcp() and !in_place) if (previous_host) |h| h.stop();
+    // A session whose host did not build when it opened gets one now, as
+    // every reload gave it before.
+    if (state.subagent_host == null) server.enableSubagentHost(state);
+    // One map, so a recovered read can name a call from an earlier turn.
+    var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
+    defer sources.deinit(alloc);
+    if (kind.replaysHistory()) {
+        try sendActiveHistoryUpdates(state, alloc, session_id, &sources);
+    }
+    prompt_handler.sendHeldStoreNotices(state, session_id, kind.replaysHistory());
+    try notifyPendingAcceptedInputs(state, alloc, session_id);
+    try sendActiveSessionInfoUpdate(state, alloc);
+    try sendAvailableCommandsForState(state, alloc, session_id);
+    return writeLoadSessionResponse(state, alloc, msg, active.model, observer_hooks);
+}
+
+/// Sets the hook config of the active session under the lock its subagents
+/// read it with.
+fn setObserverHooks(state: *server.ServerState, observer_hooks: ?libfx_hooks.Config) void {
+    state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+    defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+    state.active_session.?.observer_hooks = observer_hooks;
 }
 
 fn writeLoadSessionResponse(
@@ -1101,39 +1241,17 @@ fn writeLoadSessionResponse(
     model: []const u8,
     observer_hooks: ?libfx_hooks.Config,
 ) !void {
-    state.active_session.?.observer_hooks = observer_hooks;
-    try server.refreshModelCatalogForOptions(state);
+    try takeCatalogForSetupReply(state);
+    var options: std.Io.Writer.Allocating = .init(alloc);
+    defer options.deinit();
+    var choice = activeConfigChoice(state);
+    choice.model = model;
+    try writeConfigOptions(&options.writer, state, choice);
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try out.writer.writeAll("{\"configOptions\":[");
-    if (comptime !host_target.is_wasm) {
-        try writeProviderConfigOption(&out.writer, state.active_session.?.provider, state.configured_providers.definitions);
-        try out.writer.writeAll(",");
-    }
-    try writeModelConfigOption(
-        &out.writer,
-        model,
-        state.capability_resolver.catalogEntries(),
-    );
-    try out.writer.writeAll(",");
-    try writeModeConfigOption(
-        &out.writer,
-        state.cfg.mode_registry,
-        state.active_session.?.mode,
-    );
-    if (effortConfigState(state)) |config| {
-        try out.writer.writeAll(",");
-        try writeEffortConfigOption(&out.writer, config.efforts, config.current);
-    }
-    if (fastConfigState(state)) |current| {
-        try out.writer.writeAll(",");
-        try writeFastConfigOption(&out.writer, current);
-    }
-    if (ultrafastConfigState(state)) |current| {
-        try out.writer.writeAll(",");
-        try writeUltrafastConfigOption(&out.writer, current);
-    }
-    try out.writer.writeAll("],\"modes\":{\"currentModeId\":");
+    try out.writer.writeAll("{\"configOptions\":");
+    try out.writer.writeAll(options.writer.buffered());
+    try out.writer.writeAll(",\"modes\":{\"currentModeId\":");
     try writeJsonStr(state.active_session.?.mode, &out.writer);
     try out.writer.writeAll(",\"availableModes\":");
     try writeModesArray(&out.writer, state.cfg.mode_registry);
@@ -1142,6 +1260,8 @@ fn writeLoadSessionResponse(
     try out.writer.writeByte('}');
 
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
+    prompt_handler.sendStartupNotes(state, state.active_session.?.session_id);
+    if (state.client_config_option_updates) catalog_update.afterSetupReply(state, alloc, options.writer.buffered());
 }
 
 fn freshAcpState(
@@ -1186,7 +1306,7 @@ fn restoredUltrafastMode(state: *const server.ServerState, preference: bool) boo
 
 const SessionActivation = struct {
     session_id: []u8,
-    v2: *session_adapter.Session,
+    sink: session_sink.SessionSink,
     model: []u8,
     provider: model_provider.ProviderId,
     credential: ?*credentials.Credential = null,
@@ -1209,45 +1329,20 @@ const SessionActivation = struct {
 /// instructions.
 fn restoredClientSystemPrompt(
     alloc: Allocator,
-    session: *session_adapter.Session,
+    sink: session_sink.SessionSink,
 ) error{ OutOfMemory, ClientSystemPromptUnreadable }![]u8 {
-    const text = session.clientPrompt(alloc) catch |err| switch (err) {
+    const text = sink.savedClientPrompt(alloc) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             debug_trace.logf(
                 "acp",
                 "client system prompt unreadable session={s} err={s}",
-                .{ session.id(), @errorName(err) },
+                .{ sink.id() orelse "", @errorName(err) },
             );
             return error.ClientSystemPromptUnreadable;
         },
     };
     return text orelse &.{};
-}
-
-/// Returns the tool identity record of a restored session. A record that
-/// cannot be read is reported in the trace and replaced by an empty one.
-fn restoredToolIdentities(
-    alloc: Allocator,
-    session: *session_adapter.Session,
-) Allocator.Error!tool_call_identities.Record {
-    const record = blk: {
-        const stored = session.toolIdentities(alloc) catch |err| break :blk err;
-        const bytes = stored orelse return .{};
-        defer alloc.free(bytes);
-        break :blk tool_call_identities.parse(alloc, bytes);
-    };
-    return record catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            debug_trace.logf(
-                "acp",
-                "dropped unreadable tool identity record session={s} err={s}",
-                .{ session.id(), @errorName(err) },
-            );
-            return .{};
-        },
-    };
 }
 
 fn activateSession(state: *server.ServerState, activation: SessionActivation) !void {
@@ -1258,10 +1353,10 @@ fn activateSession(state: *server.ServerState, activation: SessionActivation) !v
     if (activation.credential) |credential| server.adoptServerCredential(state, credential);
     const start = server.loadStartingMode(state, state.alloc);
     // Nothing after this load can fail before the session takes ownership.
-    const tool_identities = try restoredToolIdentities(state.alloc, activation.v2);
+    const tool_identities = try activation.sink.restoreToolIdentities(state.alloc);
     state.active_session = .{
         .session_id = activation.session_id,
-        .v2 = activation.v2,
+        .sink = activation.sink,
         .client_system_prompt = client_system_prompt,
         .tool_identities = tool_identities,
         .model = activation.model,
@@ -1285,6 +1380,9 @@ fn activateSession(state: *server.ServerState, activation: SessionActivation) !v
         .cancel_flag = std.atomic.Value(bool).init(false),
         .pending_prompt_id = null,
     };
+    // The session lives in `state.active_session` until the next switch,
+    // which closes its store first (`releaseActiveSession`).
+    state.active_session.?.sink.watchCancel(&state.active_session.?.cancel_intent);
     server.enableSubagentHost(state);
 }
 
@@ -1308,17 +1406,16 @@ test "a v2 storage fault reads as its cause, and other errors have no such messa
     try std.testing.expect(v2StorageFaultMessage("Session could not be loaded", error.SessionBusy) == null);
 }
 
-/// A v2 store's notice that converting a v1 session is slow, sent to the
-/// client as the session's agent text, as fx's other notices are.
+/// A v2 store's notice that converting a v1 session is slow, sent while the
+/// session opens, so the client is told why (`prompt.sendStoreNotice`).
 const ConversionNotice = struct {
     state: *server.ServerState,
-    alloc: Allocator,
     session_id: []const u8,
+    replays_history: bool,
 
     fn emit(context: ?*anyopaque, text: []const u8) void {
         const notice: *ConversionNotice = @ptrCast(@alignCast(context.?));
-        sendAgentHistoryChunk(notice.state, notice.alloc, notice.session_id, text) catch |err|
-            debug_trace.logf("acp", "event=conversion_notice_dropped err={s}", .{@errorName(err)});
+        prompt_handler.sendStoreNotice(notice.state, notice.session_id, text, notice.replays_history);
     }
 };
 
@@ -1326,6 +1423,7 @@ fn handleLoadFailure(
     state: *server.ServerState,
     alloc: Allocator,
     msg: *jsonrpc.Message,
+    session_id: []const u8,
     err: anyerror,
 ) !void {
     debug_trace.logf(
@@ -1346,9 +1444,13 @@ fn handleLoadFailure(
         });
     }
     if (err == error.SessionBusy) {
+        // The client watches the holder and loads again when it exits. A PID
+        // that cannot be read leaves it out and still answers busy.
+        const holder_pid = if (server.sessionsStore(state)) |store| store.holderPid(session_id) else null;
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.internal_error,
             .message = "Session is busy",
+            .holder_pid = holder_pid,
         });
     }
     if (err == error.InvalidSessionId) {
@@ -1403,6 +1505,53 @@ pub fn handleListSessions(state: *server.ServerState, alloc: Allocator, msg: *js
     return listV2Sessions(state, alloc, msg, v2_store, params);
 }
 
+/// Every v1 root of one listing, read once for all its pages. A connection keeps at most one.
+/// The next `session/list` that reaches it reuses or replaces it, and the connection's end frees it.
+/// It is a snapshot, so a v1 session deleted during a listing still shows on its later pages.
+pub const SessionListing = struct {
+    v1_roots: session_adapter.V1Roots,
+    next_updated_at_ms: i64,
+    /// Owned.
+    next_id: []u8,
+
+    pub fn deinit(listing: *SessionListing, alloc: Allocator) void {
+        listing.v1_roots.deinit(alloc);
+        alloc.free(listing.next_id);
+        listing.* = undefined;
+    }
+
+    fn continuesAt(listing: *const SessionListing, continuation: session_store.ResumableSessionContinuation) bool {
+        return listing.next_updated_at_ms == continuation.updated_at_ms and std.mem.eql(u8, listing.next_id, continuation.id);
+    }
+};
+
+/// The v1 roots for one page: the kept read when `continuation` names its
+/// page, else a fresh read. Any other kept listing is freed. The caller owns
+/// the result.
+fn takeV1Roots(
+    state: *server.ServerState,
+    v2_store: *session_adapter.Store,
+    continuation: ?session_store.ResumableSessionContinuation,
+) !session_adapter.V1Roots {
+    const held = state.session_listing;
+    state.session_listing = null;
+    if (held) |listing| {
+        if (continuation) |position| {
+            if (listing.continuesAt(position)) {
+                debug_trace.logf("acp", "session operation=list v1_roots=reused", .{});
+                state.alloc.free(listing.next_id);
+                return listing.v1_roots;
+            }
+        }
+        const reason: []const u8 = if (continuation == null) "new_listing" else "other_cursor";
+        debug_trace.logf("acp", "session operation=list v1_roots=dropped reason={s}", .{reason});
+        var stale = listing;
+        stale.deinit(state.alloc);
+    }
+    debug_trace.logf("acp", "session operation=list v1_roots=read", .{});
+    return session_adapter.readV1Roots(v2_store, state.alloc);
+}
+
 /// `session/list` on v2, paged as v1 pages it: newest first, one
 /// workspace when `cwd` is given, and only what follows the cursor.
 fn listV2Sessions(
@@ -1414,12 +1563,25 @@ fn listV2Sessions(
 ) !void {
     // Matched as v1 matches it: exactly, after trailing slashes.
     const cwd = if (params.cwd) |value| session_store_paths.normalizeWorkspaceRoot(value) else null;
-    var page = session_adapter.listPage(v2_store, alloc, cwd, params.continuation, session_store.session_list_default_limit) catch |err| {
+    var v1_roots = takeV1Roots(state, v2_store, params.continuation) catch |err| {
+        debug_trace.logf("acp", "session operation=list outcome=failed backend=v2 error={s}", .{@errorName(err)});
+        try state.writer.writeResponse(alloc, msg.id, "{\"sessions\":[]}");
+        return;
+    };
+    var kept = false;
+    defer if (!kept) v1_roots.deinit(state.alloc);
+    var page = session_adapter.listPageWithV1Roots(v2_store, alloc, &v1_roots, cwd, params.continuation, session_store.session_list_default_limit) catch |err| {
         debug_trace.logf("acp", "session operation=list outcome=failed backend=v2 error={s}", .{@errorName(err)});
         try state.writer.writeResponse(alloc, msg.id, "{\"sessions\":[]}");
         return;
     };
     defer page.deinit(alloc);
+    if (page.has_more and page.summaries.items.len > 0) {
+        const last = page.summaries.items[page.summaries.items.len - 1];
+        const next_id = try state.alloc.dupe(u8, last.id);
+        state.session_listing = .{ .v1_roots = v1_roots, .next_updated_at_ms = last.updated_at_ms, .next_id = next_id };
+        kept = true;
+    }
     try writeSessionPage(state, alloc, msg, page.summaries.items, page.has_more);
 }
 
@@ -1471,10 +1633,11 @@ fn writeSessionPage(
             try out.writer.writeAll(",\"title\":");
             try writeJsonStr(title, &out.writer);
         }
-        try out.writer.writeAll(",\"updatedAt\":");
-        const iso = try formatIso8601(alloc, summary.updated_at_ms);
-        defer alloc.free(iso);
-        try writeJsonStr(iso, &out.writer);
+        if (try formatIso8601(alloc, summary.updated_at_ms)) |iso| {
+            defer alloc.free(iso);
+            try out.writer.writeAll(",\"updatedAt\":");
+            try writeJsonStr(iso, &out.writer);
+        }
         try out.writer.writeAll("}");
     }
     try out.writer.writeAll("]");
@@ -1544,7 +1707,7 @@ fn sendActiveHistoryUpdates(
 ) !void {
     const active = &state.active_session.?;
     // Every saved turn, not only those in memory.
-    if (active.v2) |v2| {
+    if (active.sink.keeps(.turns)) {
         const Visitor = struct {
             state: *server.ServerState,
             alloc: Allocator,
@@ -1556,7 +1719,7 @@ fn sendActiveHistoryUpdates(
             }
         };
         var visitor = Visitor{ .state = state, .alloc = alloc, .session_id = session_id, .sources = sources };
-        return v2.visitHistory(alloc, &visitor);
+        return active.sink.visitHistory(alloc, &visitor);
     }
     for (active.session_rt.agent.history.items) |turn| {
         try sendHistoryTurnAsUpdates(state, alloc, session_id, sources, turn);
@@ -1583,9 +1746,7 @@ fn sendHistoryTurnAsUpdates(
         },
         .interrupted => |i| {
             try sendExecutionHistory(state, alloc, session_id, sources, i.execution);
-            if (i.assistant) |assistant| {
-                if (assistant.len > 0) try sendAgentHistoryChunk(state, alloc, session_id, assistant);
-            }
+            if (i.assistant) |assistant| try sendAgentHistoryChunk(state, alloc, session_id, assistant);
             try sendAgentHistoryChunk(
                 state,
                 alloc,
@@ -1706,6 +1867,12 @@ fn sendExecutionHistory(
                     debug_trace.logf("acp", "event=history_steering_skipped reason=subagent_frame bytes={d}", .{text.len});
                     continue;
                 }
+                // fx's resume notice is not the user's words: it replays as
+                // the notice the terminal app shows.
+                if (std.mem.eql(u8, text, turn_continuation.resume_notice)) {
+                    try sendAgentHistoryChunk(state, alloc, session_id, session_runtime.resumed_request_notice.body);
+                    continue;
+                }
                 // Nor is fx's own prompt to a stalled turn.
                 if (recovery_prompt.fromSaved(text) != null) {
                     debug_trace.logf("acp", "event=history_steering_skipped reason=recovery_prompt bytes={d}", .{text.len});
@@ -1789,11 +1956,11 @@ fn planToolCallFrame(
     // when the session made the call; it is never guessed from the exposed
     // name.
     const mcp_identity = if (registry.lookup(shown.name) == null)
-        (if (session_host) |h| h.catalog.toolIdentity(arena, shown.name) catch null else null) orelse
+        (if (session_host) |h| try h.catalog.toolIdentity(arena, shown.name) else null) orelse
             if (identities) |record| try record.lookup(arena, shown.name) else null
     else
         null;
-    const presentation = tool_call_presentation.describeToolCall(registry, arena, shown, mcp_identity);
+    const presentation = try tool_call_presentation.describeToolCall(registry, arena, shown, mcp_identity);
     const masked_arguments = try agent_execution_memory.redactToolArgumentsJson(arena, shown.name, shown.arguments_json);
     // Parsed with the arena and returned in the frame; no deinit, the caller's
     // arena frees it in bulk.
@@ -1817,16 +1984,20 @@ fn planToolCallFrame(
         // Result content follows the same unmasked tool-update content
         // contract as the live path; only arguments are masked for display
         // (redactToolArgumentsJson).
-        .content_text = if (result) |r| if (r.output.len > 0)
-            try tool_call_presentation.shellUpdateContentText(arena, call.name, r.output) orelse
-                tool_call_presentation.toolUpdateContentText(r.status == .failure, r.output)
-        else
-            null else null,
+        .content_text = if (result) |r| blk: {
+            const content = if (r.status == .failure) (r.display_output orelse r.output) else r.output;
+            break :blk if (content.len > 0)
+                try tool_call_presentation.shellUpdateContentText(arena, call.name, content) orelse
+                    tool_call_presentation.toolUpdateContentText(r.status == .failure, content)
+            else
+                null;
+        } else null,
     };
 }
 
 fn activeSessionHost(state: *server.ServerState) ?*mcp_host.Host {
     if (comptime host_target.is_wasm) return null;
+    if (!state.cfg.allowsAcpMcp()) return null;
     const session = if (state.active_session) |*active| active else return null;
     return session.mcp_host;
 }
@@ -1875,9 +2046,9 @@ fn planExecutionReplay(
     }
     // Entries past the last step still replay, in order, rather than vanish.
     _ = try appendSteeringReplay(arena, &frames, execution.steering, steering_index, null);
-    // `execution.context_notes` and `execution.runtime_context` never replay:
-    // they are fx's context for the model, not messages of the conversation
-    // (D93, D94).
+    // `execution.context_notes`, `execution.runtime_context`, the toolbox
+    // records and `execution.turn_effort` never replay: they are fx's context
+    // for the model, not messages of the conversation (D93, D94, D103, D106).
     return frames.toOwnedSlice(arena);
 }
 
@@ -1948,6 +2119,7 @@ fn sendSteeringHistoryChunk(state: *server.ServerState, alloc: Allocator, sessio
 }
 
 fn sendAgentHistoryChunk(state: *server.ServerState, alloc: Allocator, session_id: []const u8, text: []const u8) !void {
+    const chunk = acp_types.ChunkText.of(text) orelse return;
     var message_id: acp_types.MessageIdBuffer = undefined;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
@@ -1957,10 +2129,95 @@ fn sendAgentHistoryChunk(state: *server.ServerState, alloc: Allocator, session_i
     try acp_types.writeAgentMessageChunk(
         &out.writer,
         acp_types.generateMessageId(&message_id),
-        text,
+        chunk,
     );
     try out.writer.writeAll("}");
     try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
+}
+
+fn formatPendingInputsNotice(alloc: Allocator, texts: []const []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    try session_adapter.writeUndeliveredPromptPrefix(&out.writer, texts.len);
+    try out.writer.writeAll(":");
+    for (texts) |text| {
+        try out.writer.writeAll("\n\n");
+        try out.writer.writeAll(text);
+    }
+    return out.toOwnedSlice();
+}
+
+/// Reports pending accepted prompts on load/resume through `agent_message_chunk`
+/// (same channel as `interruptedTurnNotice` and `ConversionNotice`), then marks
+/// them withdrawn so they are never sent to the model or re-reported.
+fn notifyPendingAcceptedInputs(
+    state: *server.ServerState,
+    alloc: Allocator,
+    session_id: []const u8,
+) !void {
+    if (comptime !server.has_v2_session_store) return;
+    const active = if (state.active_session) |*value| value else return;
+    var reader = active.sink.pendingInputsReader() orelse return;
+    defer reader.deinit();
+    // In-place ACP reloads reuse the open handle after prior withdrawals at higher seqs.
+    reader.up_to_seq = null;
+    var pending = reader.read(alloc, null) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            debug_trace.logf("session", "event=pending_accepted_inputs_read_failed surface=acp err={s}", .{@errorName(err)});
+            const notice = try session_adapter.formatPendingRestoreFailedNotice(alloc, err);
+            defer alloc.free(notice);
+            sendAgentHistoryChunk(state, alloc, session_id, notice) catch |send_err| {
+                debug_trace.logf("session", "event=restore_notice_failed surface=acp err={s}", .{@errorName(send_err)});
+            };
+            return;
+        },
+    };
+    defer pending.deinit(alloc);
+    if (pending.ids.len == 0 and pending.unreadable_ids.len == 0) return;
+
+    if (pending.ids.len > 0) {
+        if (formatPendingInputsNotice(alloc, pending.texts)) |notice| {
+            defer alloc.free(notice);
+            sendAgentHistoryChunk(state, alloc, session_id, notice) catch |err| {
+                debug_trace.logf("session", "event=restore_notice_failed surface=acp err={s}", .{@errorName(err)});
+            };
+        } else |err| {
+            debug_trace.logf("session", "event=restore_notice_failed surface=acp err={s}", .{@errorName(err)});
+        }
+    }
+
+    active.session_write_mutex.lockUncancelable(io_mod.getIo());
+    defer active.session_write_mutex.unlock(io_mod.getIo());
+    if (pending.ids.len > 0) {
+        active.sink.inputsWithdrawn(pending.ids) catch |err| {
+            debug_trace.logf("session", "event=input_withdrawn_batch_failed surface=acp count={d} err={s}", .{ pending.ids.len, @errorName(err) });
+        };
+    }
+    if (pending.unreadable_ids.len > 0) {
+        active.sink.inputsWithdrawn(pending.unreadable_ids) catch |err| {
+            debug_trace.logf("session", "event=input_withdrawn_unreadable_failed surface=acp count={d} err={s}", .{ pending.unreadable_ids.len, @errorName(err) });
+        };
+    }
+}
+
+fn writeAvailableCommandsArray(w: *std.Io.Writer, state: *const server.ServerState) !void {
+    if (comptime host_target.is_wasm) {
+        try w.writeAll("[]");
+        return;
+    }
+    if (state.cfg.minimalKernel()) {
+        try w.writeAll("[]");
+        return;
+    }
+    try std.json.Stringify.value(output_contracts.StatusSnapshot.native_acp_commands, .{}, w);
+}
+
+fn sendAvailableCommandsForState(state: *server.ServerState, alloc: Allocator, session_id: []const u8) !void {
+    var commands: std.Io.Writer.Allocating = .init(alloc);
+    defer commands.deinit();
+    try writeAvailableCommandsArray(&commands.writer, state);
+    try sendAvailableCommands(state, alloc, session_id, commands.writer.buffered());
 }
 
 fn sendAvailableCommands(state: *server.ServerState, alloc: Allocator, session_id: []const u8, commands_json: []const u8) !void {
@@ -1981,7 +2238,7 @@ pub fn sendActiveSessionInfoUpdate(state: *server.ServerState, alloc: Allocator)
         active.session_rt.agent.history.items,
     );
     defer metadata.deinit(alloc);
-    const v2_info: ?session_adapter.Session.Info = if (active.v2) |v2| try v2.info(alloc) else null;
+    const v2_info: ?session_adapter.Session.Info = try active.sink.info(alloc);
     if (v2_info) |info| if (info.title) |title| {
         metadata.deinit(alloc);
         metadata = .{ .present = true, .title = title };
@@ -1993,7 +2250,7 @@ pub fn sendActiveSessionInfoUpdate(state: *server.ServerState, alloc: Allocator)
         if (info.updated_ms > 0) info.updated_ms else io_mod.milliTimestamp()
     else
         io_mod.milliTimestamp();
-    const updated_at = try formatIso8601(alloc, @max(updated_at_ms, 0));
+    const updated_at = (try formatIso8601(alloc, std.math.clamp(updated_at_ms, 0, local_time.max_timestamp_ms))) orelse return error.TimestampOutOfRange;
     defer alloc.free(updated_at);
 
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -2027,14 +2284,16 @@ pub fn sendActiveSessionUsageUpdate(state: *server.ServerState, alloc: Allocator
     try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
 }
 
-fn formatIso8601(alloc: Allocator, timestamp_ms: i64) ![]u8 {
+/// The time as ISO 8601 UTC, or null when it is outside the years 1970 to 9999.
+fn formatIso8601(alloc: Allocator, timestamp_ms: i64) !?[]u8 {
+    if (timestamp_ms < 0 or timestamp_ms > local_time.max_timestamp_ms) return null;
     const epoch_secs: u64 = @intCast(@divTrunc(timestamp_ms, 1000));
     const epoch = std.time.epoch.EpochSeconds{ .secs = epoch_secs };
     const day = epoch.getDaySeconds();
     const year_day = epoch.getEpochDay().calculateYearDay();
     const month_day = year_day.calculateMonthDay();
 
-    return alloc.print("{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
+    return try alloc.print("{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
         year_day.year,
         @backingInt(month_day.month),
         month_day.day_index + 1,
@@ -2042,6 +2301,55 @@ fn formatIso8601(alloc: Allocator, timestamp_ms: i64) ![]u8 {
         day.getMinutesIntoHour(),
         day.getSecondsIntoMinute(),
     });
+}
+
+/// What the config options show as chosen.
+pub const ConfigChoice = struct {
+    provider: model_provider.ProviderId,
+    model: []const u8,
+    mode: []const u8,
+};
+
+/// The active session's choices, or the server's before a session opens.
+pub fn activeConfigChoice(state: *const server.ServerState) ConfigChoice {
+    const active = if (state.active_session) |*session| session else return .{
+        .provider = state.provider,
+        .model = state.selected_model,
+        .mode = state.cfg.mode_registry.default_mode_id,
+    };
+    return .{ .provider = active.provider, .model = active.model, .mode = active.mode };
+}
+
+/// Writes the `configOptions` array from what fx holds now, for every reply
+/// and update that lists them. The model option lists the loaded catalog
+/// only when it is the chosen provider's; otherwise it lists the chosen model.
+pub fn writeConfigOptions(w: *std.Io.Writer, state: *server.ServerState, choice: ConfigChoice) !void {
+    try w.writeByte('[');
+    if (comptime !host_target.is_wasm) {
+        try writeProviderConfigOption(w, choice.provider, state.configured_providers.definitions);
+        try w.writeAll(",");
+    }
+    // A reply that waited for the catalog lists it as before.
+    const catalog = if (state.client_config_option_updates)
+        state.capability_resolver.catalogEntriesFor(choice.provider)
+    else
+        state.capability_resolver.catalogEntries();
+    try writeModelConfigOption(w, choice.model, catalog);
+    try w.writeAll(",");
+    try writeModeConfigOption(w, state.cfg.mode_registry, choice.mode);
+    if (effortConfigState(state)) |config| {
+        try w.writeAll(",");
+        try writeEffortConfigOption(w, config.efforts, config.current);
+    }
+    if (fastConfigState(state)) |current| {
+        try w.writeAll(",");
+        try writeFastConfigOption(w, current);
+    }
+    if (ultrafastConfigState(state)) |current| {
+        try w.writeAll(",");
+        try writeUltrafastConfigOption(w, current);
+    }
+    try w.writeByte(']');
 }
 
 pub fn writeModelConfigOption(
@@ -2080,20 +2388,27 @@ pub fn writeProviderConfigOption(
     current: model_provider.ProviderId,
     definitions: []const @import("../core/config/configured_provider.zig").Definition,
 ) !void {
-    try w.writeAll("{\"id\":\"provider\",\"name\":\"Provider\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":");
+    try w.writeAll("{\"id\":\"provider\",\"name\":\"Provider\",\"category\":\"model_config\",\"type\":\"select\",\"currentValue\":");
     try writeJsonStr(current.label(), w);
-    try w.writeAll(",\"options\":[{\"value\":\"gateway\",\"name\":\"Vercel AI Gateway\"},{\"value\":\"codex\",\"name\":\"Codex subscription\"}");
+    try w.writeAll(",\"options\":[");
+    var first = true;
+    for (provider_picker_catalog.offeredProviders()) |id| {
+        try writeProviderChoice(w, &first, id.label(), provider_catalog.label(id));
+    }
     if (comptime !host_target.is_wasm) {
-        try w.writeAll(",{\"value\":\"grok\",\"name\":\"Grok subscription\"}");
-        for (definitions) |definition| {
-            try w.writeAll(",{\"value\":");
-            try writeJsonStr(definition.id, w);
-            try w.writeAll(",\"name\":");
-            try writeJsonStr(definition.id, w);
-            try w.writeAll("}");
-        }
+        for (definitions) |definition| try writeProviderChoice(w, &first, definition.id, definition.id);
     }
     try w.writeAll("]}");
+}
+
+fn writeProviderChoice(w: *std.Io.Writer, first: *bool, value: []const u8, name: []const u8) !void {
+    if (!first.*) try w.writeAll(",");
+    first.* = false;
+    try w.writeAll("{\"value\":");
+    try writeJsonStr(value, w);
+    try w.writeAll(",\"name\":");
+    try writeJsonStr(name, w);
+    try w.writeAll("}");
 }
 
 pub fn writeModeConfigOption(
@@ -2170,7 +2485,7 @@ pub fn fastConfigState(state: *server.ServerState) ?bool {
 }
 
 pub fn writeFastConfigOption(w: *std.Io.Writer, current: bool) !void {
-    try w.writeAll("{\"id\":\"fast\",\"name\":\"Fast Mode\",\"description\":\"Uses the model's fast lane\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":");
+    try w.writeAll("{\"id\":\"fast\",\"name\":\"Fast Mode\",\"description\":\"Uses the model's fast lane\",\"category\":\"model_config\",\"type\":\"select\",\"currentValue\":");
     try writeJsonStr(if (current) "true" else "false", w);
     try w.writeAll(",\"options\":[{\"value\":\"false\",\"name\":\"off\"},{\"value\":\"true\",\"name\":\"on\"}]}");
 }
@@ -2191,22 +2506,21 @@ test "writeFastConfigOption produces an off/on select with the current value" {
     try std.testing.expectEqualStrings("true", choices[1].object.get("value").?.string);
 }
 
-/// Active-session ultrafast selector state. The option is exposed only for a
-/// verified Gateway catalog model with the explicit capability.
+/// Active-session ultrafast selector state. The option is exposed only where
+/// `model_capabilities.ultrafastSupported` allows Ultrafast.
 pub fn ultrafastConfigState(state: *server.ServerState) ?bool {
     const active = if (state.active_session) |*session| session else return null;
-    if (active.provider != .gateway) return null;
     const bundle = state.cfg.provider_set.select(active.provider);
     const capabilities = state.capability_resolver.available(
         active.model,
         bundle.fallbackModelCapabilities(active.model),
     );
-    if (!capabilities.supports_ultrafast_mode) return null;
+    if (!model_capabilities.ultrafastSupported(capabilities, active.provider, active.model)) return null;
     return active.ultrafast_mode;
 }
 
 pub fn writeUltrafastConfigOption(w: *std.Io.Writer, current: bool) !void {
-    try w.writeAll("{\"id\":\"ultrafast\",\"name\":\"Ultrafast Mode\",\"description\":\"Uses the model's ultrafast Gateway lane\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":");
+    try w.writeAll("{\"id\":\"ultrafast\",\"name\":\"Ultrafast Mode\",\"description\":\"Uses the model's ultrafast Gateway lane\",\"category\":\"model_config\",\"type\":\"select\",\"currentValue\":");
     try writeJsonStr(if (current) "true" else "false", w);
     try w.writeAll(",\"options\":[{\"value\":\"false\",\"name\":\"off\"},{\"value\":\"true\",\"name\":\"on\"}]}");
 }
@@ -2224,25 +2538,18 @@ pub fn writeEffortConfigOption(
     efforts: model_capabilities.ReasoningEffortOptions,
     current: types.ReasoningEffort,
 ) !void {
+    // The select shows the level the model runs at: a saved effort the model
+    // does not list shows the level it fits to, so the value is always one of
+    // the model's own options (`model_capabilities.effectiveEffortIn`).
+    const runs_at = model_capabilities.effectiveEffortIn(efforts.slice(), current);
     try w.writeAll("{\"id\":\"effort\",\"name\":\"Reasoning Effort\",\"description\":\"Controls how much the model thinks before responding\",\"category\":\"thought_level\",\"type\":\"select\",\"currentValue\":");
-    try writeJsonStr(current.label(), w);
+    try writeJsonStr(runs_at.label(), w);
     try w.writeAll(",\"options\":[{\"value\":\"auto\",\"name\":\"default\"}");
-    var current_listed = current == .auto;
     for (efforts.slice()) |effort| {
-        if (effort.eql(current)) current_listed = true;
         try w.writeAll(",{\"value\":");
         try writeJsonStr(effort.label(), w);
         try w.writeAll(",\"name\":");
         try writeJsonStr(effort.displayLabel(), w);
-        try w.writeAll("}");
-    }
-    // A persisted effort the active model does not advertise still renders, so
-    // the select never shows a value outside its own option list.
-    if (!current_listed) {
-        try w.writeAll(",{\"value\":");
-        try writeJsonStr(current.label(), w);
-        try w.writeAll(",\"name\":");
-        try writeJsonStr(current.displayLabel(), w);
         try w.writeAll("}");
     }
     try w.writeAll("]}");
@@ -2279,24 +2586,26 @@ test "effortSupportedBy accepts auto and advertised names only" {
     try std.testing.expect(!effortSupportedBy(efforts, .literal("max")));
 }
 
-test "writeEffortConfigOption appends an unadvertised current effort" {
+test "writeEffortConfigOption shows the level an unadvertised current effort fits to, among the model's own options" {
     const alloc = std.testing.allocator;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     const efforts = model_capabilities.ReasoningEffortOptions.fromSlice(&.{
         types.ReasoningEffort.literal("low"),
+        types.ReasoningEffort.literal("xhigh"),
     });
     try writeEffortConfigOption(&out.writer, efforts, .literal("max"));
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
     defer parsed.deinit();
+    try std.testing.expectEqualStrings("xhigh", parsed.value.object.get("currentValue").?.string);
     const options = parsed.value.object.get("options").?.array;
     try std.testing.expectEqual(@as(usize, 3), options.items.len);
-    try std.testing.expectEqualStrings("max", options.items[2].object.get("value").?.string);
+    for (options.items) |option| try std.testing.expect(!std.mem.eql(u8, "max", option.object.get("value").?.string));
 }
 
 test "formatIso8601 produces valid format" {
     const alloc = std.testing.allocator;
-    const result = try formatIso8601(alloc, 1700000000000);
+    const result = (try formatIso8601(alloc, 1700000000000)) orelse return error.TestUnexpectedResult;
     defer alloc.free(result);
     try std.testing.expect(result.len > 0);
     try std.testing.expect(std.mem.endsWith(u8, result, "Z"));
@@ -2305,9 +2614,98 @@ test "formatIso8601 produces valid format" {
 
 test "formatIso8601 produces known timestamp" {
     const alloc = std.testing.allocator;
-    const result = try formatIso8601(alloc, 0);
+    const result = (try formatIso8601(alloc, 0)) orelse return error.TestUnexpectedResult;
     defer alloc.free(result);
     try std.testing.expectEqualStrings("1970-01-01T00:00:00Z", result);
+}
+
+test "formatIso8601 has no value outside 1970 to 9999 and keeps 9999-12-31" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect((try formatIso8601(alloc, -1)) == null);
+    try std.testing.expect((try formatIso8601(alloc, local_time.max_timestamp_ms + 1)) == null);
+    try std.testing.expect((try formatIso8601(alloc, std.math.maxInt(i64))) == null);
+    const last = (try formatIso8601(alloc, local_time.max_timestamp_ms)) orelse return error.TestUnexpectedResult;
+    defer alloc.free(last);
+    try std.testing.expectEqualStrings("9999-12-31T23:59:59Z", last);
+}
+
+test "provider option lists the catalog providers in order, then configured connections" {
+    const alloc = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    const definitions = [_]@import("../core/config/configured_provider.zig").Definition{.{
+        .id = "remote",
+        .protocol = .@"openai-chat-completions",
+        .base_url = "http://127.0.0.1:1",
+        .auth = .none,
+    }};
+    try writeProviderConfigOption(&out.writer, .google, &definitions);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("google", parsed.value.object.get("currentValue").?.string);
+    const expected = if (comptime host_target.is_wasm)
+        &[_][2][]const u8{ .{ "gateway", "Vercel AI Gateway" }, .{ "codex", "Codex subscription" } }
+    else
+        &[_][2][]const u8{
+            .{ "gateway", "Vercel AI Gateway" },
+            .{ "google", "Google" },
+            .{ "codex", "Codex subscription" },
+            .{ "grok", "Grok subscription" },
+            .{ "remote", "remote" },
+        };
+    const options = parsed.value.object.get("options").?.array.items;
+    try std.testing.expectEqual(expected.len, options.len);
+    for (expected, options) |want, option| {
+        try std.testing.expectEqualStrings(want[0], option.object.get("value").?.string);
+        try std.testing.expectEqualStrings(want[1], option.object.get("name").?.string);
+    }
+}
+
+test "with experimental.google off, the ACP provider option lists no google" {
+    const experiments = @import("../core/config/experiments.zig");
+    const alloc = std.testing.allocator;
+    experiments.forceForTest(.google, false);
+    defer experiments.forceForTest(.google, true);
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try writeProviderConfigOption(&out.writer, .gateway, &.{});
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+    defer parsed.deinit();
+    const options = parsed.value.object.get("options").?.array.items;
+    try std.testing.expect(options.len > 0);
+    for (options) |option| {
+        try std.testing.expect(!std.mem.eql(u8, option.object.get("value").?.string, "google"));
+    }
+}
+
+// ACP clients take the first option with category `model` as the model
+// picker (`tests/tla/acp/AcpConfigCategories.tla` ModelPickerFirst).
+test "only the model option uses the model config category" {
+    const alloc = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try out.writer.writeAll("[");
+    try writeProviderConfigOption(&out.writer, .gateway, &.{});
+    try out.writer.writeAll(",");
+    try writeModelConfigOption(&out.writer, "example/model", null);
+    try out.writer.writeAll(",");
+    try writeFastConfigOption(&out.writer, true);
+    try out.writer.writeAll(",");
+    try writeUltrafastConfigOption(&out.writer, false);
+    try out.writer.writeAll("]");
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+    defer parsed.deinit();
+    const expected = [_]struct { id: []const u8, category: []const u8 }{
+        .{ .id = "provider", .category = "model_config" },
+        .{ .id = "model", .category = "model" },
+        .{ .id = "fast", .category = "model_config" },
+        .{ .id = "ultrafast", .category = "model_config" },
+    };
+    try std.testing.expectEqual(expected.len, parsed.value.array.items.len);
+    for (expected, parsed.value.array.items) |want, item| {
+        try std.testing.expectEqualStrings(want.id, item.object.get("id").?.string);
+        try std.testing.expectEqualStrings(want.category, item.object.get("category").?.string);
+    }
 }
 
 test "writeModelConfigOption produces valid json with single model fallback" {
@@ -2391,6 +2789,91 @@ test "ACP load recognizes the retained active session exactly" {
     ));
 }
 
+test "ACP load of the active session keeps its subagent host and the session it appends to" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_path);
+    const test_home = try AcpSessionTestHome.install(alloc, home_path);
+    defer test_home.deinit();
+
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-output.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var state = try initAcpSessionTestState(arena, workspace_path, capture);
+    defer state.deinit();
+    state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
+
+    var new_msg = jsonrpc.Message{
+        .id = .{ .integer = 1 },
+        .method = "session/new",
+        .params_raw = "{\"mcpServers\":[]}",
+    };
+    try handleNewSession(&state, arena, &new_msg);
+    const active = &state.active_session.?;
+    _ = server.applySessionMode(state.cfg.mode_registry, active, "review");
+    const subagents = state.subagent_host.?;
+    const children = state.subagent_v2_children.?;
+    const parent = active.sink.v2;
+
+    for ([_]struct { method: []const u8, handler: *const fn (*server.ServerState, Allocator, *jsonrpc.Message) anyerror!void }{
+        .{ .method = "session/load", .handler = handleLoadSession },
+        .{ .method = "session/resume", .handler = handleResumeSession },
+    }, 0..) |request, index| {
+        var params: std.Io.Writer.Allocating = .init(arena);
+        defer params.deinit();
+        try params.writer.writeAll("{\"sessionId\":");
+        try writeJsonStr(active.session_id, &params.writer);
+        try params.writer.writeAll(",\"mcpServers\":[]}");
+        var msg = jsonrpc.Message{
+            .id = .{ .integer = @intCast(index + 2) },
+            .method = request.method,
+            .params_raw = params.writer.buffered(),
+        };
+        try request.handler(&state, arena, &msg);
+
+        // The host, its children, and the session they append to are the ones that were there.
+        try std.testing.expect(state.subagent_host.? == subagents);
+        try std.testing.expect(state.subagent_v2_children.? == children);
+        try std.testing.expect(state.active_session.?.sink.v2 == parent);
+        // What a reload always did still happens: the mode starts over.
+        try std.testing.expectEqualStrings(
+            test_session_mode_registry.default_mode_id,
+            state.active_session.?.mode,
+        );
+        _ = server.applySessionMode(state.cfg.mode_registry, &state.active_session.?, "review");
+    }
+
+    // A session whose host did not build when it opened gets one on a reload, as it always did.
+    server.disableSubagentHost(&state);
+    try std.testing.expect(state.subagent_host == null);
+    try std.testing.expect(state.subagent_v2_children == null);
+    var params: std.Io.Writer.Allocating = .init(arena);
+    defer params.deinit();
+    try params.writer.writeAll("{\"sessionId\":");
+    try writeJsonStr(state.active_session.?.session_id, &params.writer);
+    try params.writer.writeAll(",\"mcpServers\":[]}");
+    var again = jsonrpc.Message{
+        .id = .{ .integer = 4 },
+        .method = "session/load",
+        .params_raw = params.writer.buffered(),
+    };
+    try handleLoadSession(&state, arena, &again);
+    const rebuilt = state.subagent_host orelse return error.TestUnexpectedResult;
+    try std.testing.expect(state.subagent_v2_children != null);
+    try std.testing.expect(state.active_session.?.sink.v2 == parent);
+    // It is wired to the live server: a report a child posts reaches this session's queue.
+    try std.testing.expect(rebuilt.report_sink.?.context == @as(?*anyopaque, @ptrCast(&state)));
+}
+
 test "ACP history excludes typed summaries without filtering original user text" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -2462,7 +2945,7 @@ test "ACP interrupted history replay hides model-only abort context" {
     defer captured_file.close(io_mod.getIo());
     const captured = try io_mod.readFileToEnd(alloc, &captured_file, 16 * 1024);
     defer alloc.free(captured);
-    try std.testing.expect(std.mem.find(u8, captured, "cancelled") != null);
+    try std.testing.expect(std.mem.find(u8, captured, "Cancelled") != null);
     try std.testing.expect(std.mem.find(u8, captured, "Interrupted by user after completing") == null);
     try std.testing.expect(std.mem.find(u8, captured, "<turn_aborted>") == null);
 }
@@ -2495,6 +2978,40 @@ test "ACP history replays a resumed request as its line, not fx's note" {
     try std.testing.expect(std.mem.find(u8, captured, "session_resumed") == null);
     const line = std.mem.find(u8, captured, session_runtime.resumed_request_notice.body).?;
     try std.testing.expect(std.mem.find(u8, captured[line..], "RESUMED_ANSWER") != null);
+}
+
+test "ACP history replays a resume notice in steering as fx's notice, not the user's words" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-resume-notice.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+
+    var steering = [_]types.PersistedSteering{.{
+        .text = @constCast(turn_continuation.resume_notice),
+        .after_tool_step_count = 0,
+    }};
+    {
+        var state = try initAcpSessionTestState(arena, workspace, capture);
+        defer state.deinit();
+        try sendTestHistoryTurn(&state, arena, "session-1", .{ .assistant = .{
+            .user = .{ .text = try arena.dupe(u8, "work") },
+            .assistant = try arena.dupe(u8, "DONE_ANSWER"),
+            .execution = .{ .steering = &steering },
+        } });
+    }
+
+    const captured = try readCaptured(&capture, alloc);
+    defer alloc.free(captured);
+    try std.testing.expect(std.mem.find(u8, captured, turn_continuation.resume_notice) == null);
+    try std.testing.expect(std.mem.find(u8, captured, session_runtime.resumed_request_notice.body) != null);
+    try std.testing.expect(std.mem.find(u8, captured, "DONE_ANSWER") != null);
 }
 
 fn readCaptured(capture_file: *std.Io.File, alloc: Allocator) ![]u8 {
@@ -2804,6 +3321,173 @@ test "ACP load titles a read with the call from an earlier turn" {
     try std.testing.expect(std.mem.find(u8, captured, "Searching zig build test output for \\\"error:\\\"") != null);
 }
 
+test "ACP load and resume of a session another open holds are busy at once and name the holder's PID" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_path);
+    const test_home = try AcpSessionTestHome.install(alloc, home_path);
+    defer test_home.deinit();
+
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-busy.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    const requests = [_]struct { method: []const u8, handler: *const fn (*server.ServerState, Allocator, *jsonrpc.Message) anyerror!void }{
+        .{ .method = "session/load", .handler = handleLoadSession },
+        .{ .method = "session/resume", .handler = handleResumeSession },
+    };
+    var elapsed_ms: [requests.len]i64 = undefined;
+    {
+        var state = try initAcpSessionTestState(arena, workspace_path, capture);
+        defer state.deinit();
+        state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
+
+        var new_msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/new", .params_raw = "{\"mcpServers\":[]}" };
+        try handleNewSession(&state, arena, &new_msg);
+        try state.active_session.?.sink.v2.commitTurn(.{ .assistant = .{
+            .user = .{ .text = @constCast("hold me") },
+            .assistant = @constCast("held"),
+        } }, types.ConversationLanguage.default());
+        const sid = try arena.dupe(u8, state.active_session.?.session_id);
+        try server.releaseActiveSession(&state);
+
+        // Its own open of the lock file holds the flock, as another fx does.
+        const holder = try session_adapter.Session.resumeSession(alloc, &state.sessions_v2.?, .{ .id = sid }, workspace_path, .acp);
+        defer holder.close();
+
+        var params: std.Io.Writer.Allocating = .init(arena);
+        defer params.deinit();
+        try params.writer.writeAll("{\"sessionId\":");
+        try writeJsonStr(sid, &params.writer);
+        try params.writer.writeAll(",\"mcpServers\":[]}");
+        for (requests, 0..) |request, index| {
+            var msg = jsonrpc.Message{ .id = .{ .integer = @intCast(index + 2) }, .method = request.method, .params_raw = params.writer.buffered() };
+            const started = std.Io.Timestamp.now(io_mod.getIo(), .awake).toMilliseconds();
+            try request.handler(&state, arena, &msg);
+            elapsed_ms[index] = std.Io.Timestamp.now(io_mod.getIo(), .awake).toMilliseconds() - started;
+            try std.testing.expect(state.active_session == null);
+        }
+        try capture.sync(io_mod.getIo());
+    }
+    var captured_file = try tmp.dir.openFile(io_mod.getIo(), "acp-busy.jsonl", .{});
+    defer captured_file.close(io_mod.getIo());
+    const captured = try io_mod.readFileToEnd(alloc, &captured_file, 64 * 1024);
+    defer alloc.free(captured);
+    for (elapsed_ms, 0..) |ms, index| {
+        // A request that waited the default 2 s for the lock would take that long.
+        try std.testing.expect(ms < 1000);
+        const want = try alloc.print("\"id\":{d},\"error\":{{\"code\":-32603,\"message\":\"Session is busy\",\"data\":{{\"_meta\":{{\"fx\":{{\"holderPid\":{d}}}}}}}}}", .{ index + 2, std.c.getpid() });
+        defer alloc.free(want);
+        try std.testing.expect(std.mem.find(u8, captured, want) != null);
+    }
+}
+
+test "a busy answer leaves data out when the holder's PID cannot be read" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_path);
+    const test_home = try AcpSessionTestHome.install(alloc, home_path);
+    defer test_home.deinit();
+
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-busy-no-pid.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    {
+        var state = try initAcpSessionTestState(arena, workspace_path, capture);
+        defer state.deinit();
+        state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
+
+        var new_msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/new", .params_raw = "{\"mcpServers\":[]}" };
+        try handleNewSession(&state, arena, &new_msg);
+        try state.active_session.?.sink.v2.commitTurn(.{ .assistant = .{
+            .user = .{ .text = @constCast("hold me") },
+            .assistant = @constCast("held"),
+        } }, types.ConversationLanguage.default());
+        const sid = try arena.dupe(u8, state.active_session.?.session_id);
+        try server.releaseActiveSession(&state);
+
+        // The lock is free by the time the PID is read: the holder just exited.
+        var free_msg = jsonrpc.Message{ .id = .{ .integer = 2 }, .method = "session/load" };
+        try handleLoadFailure(&state, arena, &free_msg, sid, error.SessionBusy);
+        // The PID read fails: here the session is not in the store.
+        var missing_msg = jsonrpc.Message{ .id = .{ .integer = 3 }, .method = "session/load" };
+        try handleLoadFailure(&state, arena, &missing_msg, "no-such-session", error.SessionBusy);
+
+        // The holder's lock file names no PID.
+        const holder = try session_adapter.Session.resumeSession(alloc, &state.sessions_v2.?, .{ .id = sid }, workspace_path, .acp);
+        defer holder.close();
+        const lock_path = try std.Io.Dir.path.join(alloc, &.{ "home", ".fx", "sessions", "v2", sid, "lock" });
+        defer alloc.free(lock_path);
+        try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = lock_path, .data = "not-a-pid" });
+        var params: std.Io.Writer.Allocating = .init(arena);
+        defer params.deinit();
+        try params.writer.writeAll("{\"sessionId\":");
+        try writeJsonStr(sid, &params.writer);
+        try params.writer.writeAll(",\"mcpServers\":[]}");
+        var load_msg = jsonrpc.Message{ .id = .{ .integer = 4 }, .method = "session/load", .params_raw = params.writer.buffered() };
+        try handleLoadSession(&state, arena, &load_msg);
+        try std.testing.expect(state.active_session == null);
+        try capture.sync(io_mod.getIo());
+    }
+    var captured_file = try tmp.dir.openFile(io_mod.getIo(), "acp-busy-no-pid.jsonl", .{});
+    defer captured_file.close(io_mod.getIo());
+    const captured = try io_mod.readFileToEnd(alloc, &captured_file, 64 * 1024);
+    defer alloc.free(captured);
+    for ([_]u8{ 2, 3, 4 }) |id| {
+        const want = try alloc.print("\"id\":{d},\"error\":{{\"code\":-32603,\"message\":\"Session is busy\"}}}}\n", .{id});
+        defer alloc.free(want);
+        try std.testing.expect(std.mem.find(u8, captured, want) != null);
+    }
+    try std.testing.expect(std.mem.find(u8, captured, "holderPid") == null);
+}
+
+test "the history replay sends no empty agent chunk" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "history.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var state = try initAcpSessionTestState(arena, workspace, capture);
+    defer state.deinit();
+
+    var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
+    defer sources.deinit(arena);
+    // A turn that answered with no text of its own.
+    try sendHistoryTurnAsUpdates(&state, arena, "session-1", &sources, .{ .assistant = .{
+        .user = .{ .text = @constCast("list the files") },
+        .assistant = @constCast(""),
+    } });
+    // Every other replay sender passes the same function.
+    try sendAgentHistoryChunk(&state, arena, "session-1", "");
+
+    const captured = try readCaptured(&capture, alloc);
+    defer alloc.free(captured);
+    try std.testing.expect(std.mem.find(u8, captured, "\"sessionUpdate\":\"user_message_chunk\"") != null);
+    try std.testing.expect(std.mem.find(u8, captured, "agent_message_chunk") == null);
+}
+
 test "ACP load maps one-off child denial to invalid params" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -2831,6 +3515,7 @@ test "ACP load maps one-off child denial to invalid params" {
             &state,
             arena,
             &msg,
+            "child-session",
             error.OneOffSessionNotResumable,
         );
         try std.testing.expect(state.active_session == null);
@@ -2904,6 +3589,29 @@ const test_session_mode_registry = mode_registry.Registry{
     .modes = test_session_modes[0..],
 };
 
+/// AI Gateway's catalog with a fetch that fails at once, as on a runner with
+/// no network. Session requests in these tests still refresh the catalog,
+/// but never reach AI Gateway (R7.3), and no load outlives its test.
+const OfflineTestCatalog = struct {
+    var fetch_count = std.atomic.Value(usize).init(0);
+
+    fn fetch(_: ?*anyopaque, _: Allocator, _: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+        _ = fetch_count.fetchAdd(1, .monotonic);
+        return .{ .failure = .{ .category = .transport } };
+    }
+};
+
+const acp_session_test_bundle = bundle: {
+    var catalog = test_builtin_gateway.model_catalog_provider;
+    catalog.fetch_fn = OfflineTestCatalog.fetch;
+    // A catalog that reports no connection loads on the caller's thread
+    // (`CapabilityResolver.loadWithin`).
+    catalog.reports_connection = false;
+    var gateway_bundle = test_builtin_gateway.provider_bundle;
+    gateway_bundle.model_catalog = catalog;
+    break :bundle gateway_bundle;
+};
+
 fn acpSessionTestConfig() server.Config {
     return .{
         .default_model = "test/model",
@@ -2912,7 +3620,7 @@ fn acpSessionTestConfig() server.Config {
         .gateway_chat_url = "http://127.0.0.1/unused",
         .gateway_models_path = "/v1/models",
         .gateway_provider = test_builtin_gateway.provider,
-        .provider_set = provider_set.gateway_only(test_builtin_gateway.provider_bundle),
+        .provider_set = provider_set.gateway_only(acp_session_test_bundle),
         .secret_store = host.unavailable_secret_store,
         .prompt_policy = .{ .system_prompt = "test" },
         .ignored_list_entries = &.{},
@@ -2954,6 +3662,167 @@ fn initAcpSessionTestState(
         .agent_step_limit = 8,
         .max_tool_result_bytes = 64 * 1024,
     };
+}
+
+test "ACP session tests refresh the model catalog without AI Gateway" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_path);
+    const test_home = try AcpSessionTestHome.install(alloc, home_path);
+    defer test_home.deinit();
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-output.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+
+    var state = try initAcpSessionTestState(arena, workspace_path, capture);
+    defer state.deinit();
+    state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
+    var msg = jsonrpc.Message{
+        .id = .{ .integer = 1 },
+        .method = "session/new",
+        .params_raw = "{\"mcpServers\":[]}",
+    };
+    const fetches_before = OfflineTestCatalog.fetch_count.load(.monotonic);
+    try handleNewSession(&state, arena, &msg);
+
+    try std.testing.expectEqual(fetches_before + 1, OfflineTestCatalog.fetch_count.load(.monotonic));
+    try std.testing.expectEqual(
+        @as(?model_catalog.FailureCategory, .transport),
+        state.capability_resolver.downFailure(),
+    );
+}
+
+test "ACP session/new on a reader with no file to wait on, as libfx's, answers before the catalog and sends its update after the reply" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    // The catalog answers only once the test saw the reply.
+    const HeldCatalog = struct {
+        released: std.Io.Event = .unset,
+
+        fn fetch(raw: ?*anyopaque, a: Allocator, input: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            input.connected.?.store(true, .release);
+            const limit: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(10_000), .clock = .awake } };
+            self.released.waitTimeout(io_mod.getIo(), limit) catch return .{ .failure = .{ .category = .runtime } };
+            var entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
+            errdefer model_catalog.freeModelCatalog(a, &entries);
+            for ([_][]const u8{ "test/model", "test/later-model" }) |id| {
+                const owned_id = try a.dupe(u8, id);
+                errdefer a.free(owned_id);
+                const model_type = try a.dupe(u8, "language");
+                errdefer a.free(model_type);
+                try entries.append(a, .{ .id = owned_id, .model_type = model_type });
+            }
+            return .{ .catalog = entries };
+        }
+    };
+    // Every line fx writes; the reply releases the catalog.
+    const Capture = struct {
+        bytes: std.ArrayList(u8) = .empty,
+        alloc: Allocator,
+        catalog: *HeldCatalog,
+
+        fn write(raw: ?*anyopaque, line: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try self.bytes.appendSlice(self.alloc, line);
+            if (std.mem.startsWith(u8, line, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\"")) self.catalog.released.set(io_mod.getIo());
+        }
+    };
+    const NoInput = struct {
+        fn read(_: ?*anyopaque, _: []u8) usize {
+            return 0;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "workspace");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_path);
+    const test_home = try AcpSessionTestHome.install(alloc, home_path);
+    defer test_home.deinit();
+    var unused = try tmp.dir.createFile(io, "unused.jsonl", .{ .read = true });
+    defer unused.close(io);
+
+    var catalog: HeldCatalog = .{};
+    // Set before `state.deinit` joins the load, so a failed check never hangs.
+    defer catalog.released.set(io);
+    var capture: Capture = .{ .alloc = arena, .catalog = &catalog };
+    var reader = jsonrpc.Reader.initCallback(null, NoInput.read);
+    defer reader.deinit();
+    var state = try initAcpSessionTestState(arena, workspace_path, unused);
+    defer state.deinit();
+    state.cfg.provider_set.gateway.model_catalog = .{ .context = &catalog, .fetch_fn = HeldCatalog.fetch, .reports_connection = true };
+    state.writer = jsonrpc.Writer.initCallback(&capture, Capture.write);
+    state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
+    state.input_reader = &reader;
+    state.client_config_option_updates = true;
+    // A reader with no file gets no wake, as libfx's.
+    catalog_update.openWake(&state, &reader);
+    try std.testing.expect(!state.catalog_wake.isOpen());
+    var msg = jsonrpc.Message{
+        .id = .{ .integer = 1 },
+        .method = "session/new",
+        .params_raw = "{\"mcpServers\":[]}",
+    };
+    state.handled_request = &msg;
+    defer state.handled_request = null;
+    try handleNewSession(&state, arena, &msg);
+
+    var reply_at: ?usize = null;
+    var update_at: ?usize = null;
+    var lines = std.mem.splitScalar(u8, capture.bytes.items, '\n');
+    var index: usize = 0;
+    while (lines.next()) |line| : (index += 1) {
+        if (line.len == 0) continue;
+        const parsed = try std.json.parseFromSlice(std.json.Value, arena, line, .{});
+        const object = parsed.value.object;
+        if (object.get("id")) |id| if (id == .integer and id.integer == 1) {
+            reply_at = index;
+            // The reply lists the session's own model only.
+            const options = object.get("result").?.object.get("configOptions").?.array.items;
+            try std.testing.expectEqualStrings("[{\"value\":\"test/model\",\"name\":\"test/model\"}]", try modelOptionsJson(arena, options));
+        };
+        const params = object.get("params") orelse continue;
+        const update = params.object.get("update") orelse continue;
+        const kind = update.object.get("sessionUpdate") orelse continue;
+        if (!std.mem.eql(u8, kind.string, "config_option_update")) continue;
+        try std.testing.expect(update_at == null);
+        update_at = index;
+        const options = update.object.get("configOptions").?.array.items;
+        try std.testing.expectEqualStrings(
+            "[{\"value\":\"test/model\",\"name\":\"test/model\"},{\"value\":\"test/later-model\",\"name\":\"test/later-model\"}]",
+            try modelOptionsJson(arena, options),
+        );
+    }
+    // Not lost, and after the reply.
+    try std.testing.expect(reply_at != null);
+    try std.testing.expect(update_at != null);
+    try std.testing.expect(reply_at.? < update_at.?);
+}
+
+fn modelOptionsJson(alloc: Allocator, options: []const std.json.Value) ![]const u8 {
+    for (options) |option| {
+        if (!std.mem.eql(u8, option.object.get("id").?.string, "model")) continue;
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        try std.json.Stringify.value(option.object.get("options").?, .{}, &out.writer);
+        return out.writer.buffered();
+    }
+    return error.NoModelOption;
 }
 
 test "ACP project MCP loading expands workspace environment templates" {
@@ -3034,7 +3903,7 @@ test "ACP ultrafast new load and resume preserve configured baselines" {
             try handleNewSession(&state, arena, &msg);
             const active = &state.active_session.?;
             try std.testing.expectEqual(process orelse baseline, active.ultrafast_mode);
-            const v2 = active.v2.?;
+            const v2 = active.sink.v2;
             const preferences = try v2.currentPreferences(arena);
             try std.testing.expectEqual(baseline, preferences.ultrafast_mode);
             try v2.commitTurn(.{ .assistant = .{
@@ -3048,7 +3917,7 @@ test "ACP ultrafast new load and resume preserve configured baselines" {
                 try restore(&state, arena, &msg);
                 const resumed = &state.active_session.?;
                 try std.testing.expectEqual(process orelse baseline, resumed.ultrafast_mode);
-                const saved = (try resumed.v2.?.currentPreferences(arena)).ultrafast_mode;
+                const saved = (try resumed.sink.v2.currentPreferences(arena)).ultrafast_mode;
                 try std.testing.expectEqual(baseline, saved);
             }
         }
@@ -3227,7 +4096,7 @@ test "ACP new and loaded sessions provide a writable subagent host" {
         try handleNewSession(&state, arena, &new_msg);
 
         const new_active = &state.active_session.?;
-        const new_v2 = new_active.v2.?;
+        const new_v2 = new_active.sink.v2;
         try std.testing.expectEqualStrings(
             test_session_mode_registry.default_mode_id,
             new_active.mode,
@@ -3263,7 +4132,7 @@ test "ACP new and loaded sessions provide a writable subagent host" {
         try handleLoadSession(&state, arena, &load_msg);
 
         const loaded_active = &state.active_session.?;
-        try std.testing.expect(loaded_active.v2 != null);
+        try std.testing.expect(loaded_active.sink == .v2);
         try std.testing.expectEqual(@as(usize, 1), loaded_active.session_rt.historyLen());
         try std.testing.expectEqualStrings(
             test_session_mode_registry.default_mode_id,
@@ -3335,6 +4204,253 @@ test "a switch away from a session drops the reports its host queued and closes 
     try server.releaseActiveSession(&state);
     server.stopSubagentsForSwitch(&state);
     try std.testing.expect(state.active_session == null);
+}
+
+/// One `session/list` answer read back from the test's capture file: its session ids in order, and its nextCursor.
+const ListedPage = struct {
+    ids: []const []const u8,
+    next_cursor: ?[]const u8,
+};
+
+fn listOnePage(
+    state: *server.ServerState,
+    arena: Allocator,
+    capture: *std.Io.File,
+    request_id: i64,
+    cursor: ?[]const u8,
+) !ListedPage {
+    var params_raw: ?[]const u8 = null;
+    if (cursor) |value| {
+        var params_out: std.Io.Writer.Allocating = .init(arena);
+        try text_utils.writeJsonCompact(.{ .cursor = value }, &params_out.writer);
+        params_raw = params_out.written();
+    }
+    var msg = jsonrpc.Message{ .id = .{ .integer = request_id }, .method = "session/list", .params_raw = params_raw };
+    try handleListSessions(state, arena, &msg);
+
+    const captured = try readCaptured(capture, arena);
+    var lines = std.mem.splitScalar(u8, captured, '\n');
+    var last_line: []const u8 = "";
+    while (lines.next()) |raw| {
+        const text = std.mem.trim(u8, raw, " \r\t");
+        if (text.len > 0) last_line = text;
+    }
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, last_line, .{});
+    const result = parsed.object.get("result") orelse return error.TestUnexpectedResult;
+    const sessions = result.object.get("sessions") orelse return error.TestUnexpectedResult;
+    var ids: std.ArrayList([]const u8) = .empty;
+    for (sessions.array.items) |item| {
+        const id = (item.object.get("sessionId") orelse return error.TestUnexpectedResult).string;
+        try ids.append(arena, id);
+    }
+    const next_cursor = if (result.object.get("nextCursor")) |value| value.string else null;
+    return .{ .ids = ids.items, .next_cursor = next_cursor };
+}
+
+test "a paged session/list reads v1's sessions once for the whole listing" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    const profile_paths = @import("../core/shared/profile_paths.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "workspace");
+
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_path);
+    const test_home = try AcpSessionTestHome.install(alloc, home_path);
+    defer test_home.deinit();
+
+    var capture = try tmp.dir.createFile(io, "acp-output.jsonl", .{ .read = true });
+    defer capture.close(io);
+    var state = try initAcpSessionTestState(arena, workspace_path, capture);
+    defer state.deinit();
+    state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
+
+    // 101 v2 root sessions: one more than a page holds, so the listing takes two pages.
+    const v2_session_count: u64 = 101;
+    var id_buf: [32]u8 = undefined;
+    var i: u64 = 0;
+    while (i < v2_session_count) : (i += 1) {
+        const id = try std.mem.print(&id_buf, "list-{d:0>3}", .{i});
+        const s = try state.sessions_v2.?.manager.openImport(.{ .id = id, .workspace = workspace_path, .host = .ask, .created_ms = 1000 });
+        defer s.release();
+        _ = try s.appendAt(&.{ .turn_started, .turn_committed }, 5000 + i);
+        try s.publishImport();
+    }
+
+    // One v1 root session, copied as v1 left it: its folder and its three files, private.
+    const v1_id = "cb1PK0RGxCmY";
+    const fixture_dir_path = try std.Io.Dir.path.join(arena, &.{ @import("test_paths").source_root, "..", "tests", "fixtures", "v1-sessions", "plain", "sessions", v1_id });
+    var fixture_dir = try std.Io.Dir.cwd().openDir(io, fixture_dir_path, .{});
+    defer fixture_dir.close(io);
+    var home_dir = try tmp.dir.openDir(io, "home", .{});
+    defer home_dir.close(io);
+    var fx_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(home_dir, profile_paths.root_dir_name);
+    defer fx_dir.close();
+    var sessions_dir = try io_mod.openOrCreateVerifiedPrivateDir(&fx_dir, profile_paths.sessions_dir_name);
+    defer sessions_dir.close();
+    var v1_dir = try io_mod.openOrCreateVerifiedPrivateDir(&sessions_dir, v1_id);
+    defer v1_dir.close();
+    for ([_][]const u8{ "session.json", "events.jsonl", "permissions.json" }) |name| {
+        const bytes = try fixture_dir.readFileAlloc(io, name, arena, .limited(1 << 24));
+        try v1_dir.dir.writeFile(io, .{ .sub_path = name, .data = bytes, .flags = .{ .permissions = .fromMode(0o600) } });
+    }
+
+    const tmp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(tmp_path);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ tmp_path, "trace.log" });
+    defer alloc.free(trace_path);
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "core,acp");
+    defer debug_trace.resetForTest();
+
+    // Page through the listing as a client does, following each nextCursor.
+    const max_list_pages: usize = 10;
+    const expected_total_ids: usize = 102;
+    var seen = std.StringHashMap(void).init(alloc);
+    defer seen.deinit();
+    var total_ids: usize = 0;
+    var v1_hits: usize = 0;
+    var pages: usize = 0;
+    var next_id: i64 = 10;
+    var cursor: ?[]const u8 = null;
+    var listed_ids: std.ArrayList([]const u8) = .empty;
+    while (pages < max_list_pages) {
+        pages += 1;
+        const page = try listOnePage(&state, arena, &capture, next_id, cursor);
+        next_id += 1;
+        for (page.ids) |id| {
+            total_ids += 1;
+            if (std.mem.eql(u8, id, v1_id)) v1_hits += 1;
+            try seen.put(id, {});
+            try listed_ids.append(arena, id);
+        }
+        cursor = page.next_cursor;
+        if (cursor == null) break;
+    }
+    try std.testing.expect(cursor == null);
+
+    try std.testing.expectEqual(@as(usize, 2), pages);
+    try std.testing.expectEqual(expected_total_ids, total_ids);
+    try std.testing.expectEqual(total_ids, seen.count());
+    try std.testing.expectEqual(@as(usize, 1), v1_hits);
+
+    // An abandoned listing: page 1 with no cursor, never followed. It keeps its roots until the restart drops them.
+    const abandoned = try listOnePage(&state, arena, &capture, next_id, null);
+    next_id += 1;
+    try std.testing.expect(abandoned.ids.len <= listed_ids.items.len);
+    for (abandoned.ids, 0..) |id, index| try std.testing.expectEqualStrings(listed_ids.items[index], id);
+
+    // A restart: page 1 with no cursor, page 2 from its cursor (the listing ends), then page 2 again.
+    const restart_first = try listOnePage(&state, arena, &capture, next_id, null);
+    next_id += 1;
+    const restart_cursor = restart_first.next_cursor orelse return error.TestUnexpectedResult;
+    const restart_second = try listOnePage(&state, arena, &capture, next_id, restart_cursor);
+    next_id += 1;
+    try std.testing.expect(restart_second.next_cursor == null);
+    const repeated = try listOnePage(&state, arena, &capture, next_id, restart_cursor);
+
+    try std.testing.expectEqual(listed_ids.items.len, restart_first.ids.len + restart_second.ids.len);
+    for (restart_first.ids, 0..) |id, index| try std.testing.expectEqualStrings(listed_ids.items[index], id);
+    for (restart_second.ids, 0..) |id, index| {
+        try std.testing.expectEqualStrings(listed_ids.items[restart_first.ids.len + index], id);
+    }
+    try std.testing.expectEqual(restart_second.ids.len, repeated.ids.len);
+    for (repeated.ids, 0..) |id, index| try std.testing.expectEqualStrings(restart_second.ids[index], id);
+
+    // Closing the trace flushes it to disk before it is read.
+    debug_trace.resetForTest();
+    const trace = try tmp.dir.readFileAlloc(io, "trace.log", arena, .limited(1 << 20));
+    var catalog_reads: usize = 0;
+    var v1_roots_reused: usize = 0;
+    var v1_roots_read: usize = 0;
+    var v1_roots_dropped: usize = 0;
+    var dropped_by_new_listing: usize = 0;
+    var trace_lines = std.mem.splitScalar(u8, trace, '\n');
+    while (trace_lines.next()) |trace_line| {
+        if (std.mem.find(u8, trace_line, "session catalog cache reused=") != null) catalog_reads += 1;
+        if (std.mem.find(u8, trace_line, "session operation=list v1_roots=reused") != null) v1_roots_reused += 1;
+        if (std.mem.find(u8, trace_line, "session operation=list v1_roots=read") != null) v1_roots_read += 1;
+        if (std.mem.find(u8, trace_line, "session operation=list v1_roots=dropped") != null) v1_roots_dropped += 1;
+        if (std.mem.find(u8, trace_line, "v1_roots=dropped reason=new_listing") != null) dropped_by_new_listing += 1;
+    }
+    // Four reads: the first listing, the abandoned page 1, the restart's page 1, and the repeated cursor.
+    // Two reuses: page 2 of the first listing and page 2 of the restart. The restart drops the abandoned
+    // listing's roots, as a new listing. The repeated cursor reads again, since the restart's listing has ended.
+    try std.testing.expectEqual(@as(usize, 4), catalog_reads);
+    try std.testing.expectEqual(@as(usize, 2), v1_roots_reused);
+    try std.testing.expectEqual(@as(usize, 4), v1_roots_read);
+    try std.testing.expectEqual(@as(usize, 1), v1_roots_dropped);
+    try std.testing.expectEqual(@as(usize, 1), dropped_by_new_listing);
+}
+
+test "a session list leaves updatedAt out for a time past 9999 and keeps a normal one" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "workspace");
+
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_path);
+    const test_home = try AcpSessionTestHome.install(alloc, home_path);
+    defer test_home.deinit();
+
+    var capture = try tmp.dir.createFile(io, "acp-output.jsonl", .{ .read = true });
+    defer capture.close(io);
+    var state = try initAcpSessionTestState(arena, workspace_path, capture);
+    defer state.deinit();
+    state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
+
+    const normal = try state.sessions_v2.?.manager.openImport(.{ .id = "list-normal", .workspace = workspace_path, .host = .ask, .created_ms = 1000 });
+    defer normal.release();
+    // A session's time is its newest message (D110).
+    _ = try normal.appendAt(&.{ .turn_started, .{ .item = .{ .type = "user", .data = "{\"text\":\"list\"}" } }, .turn_committed }, 5000);
+    try normal.publishImport();
+
+    const late = try state.sessions_v2.?.manager.openImport(.{ .id = "list-late", .workspace = workspace_path, .host = .ask, .created_ms = 1000 });
+    defer late.release();
+    _ = try late.appendAt(&.{ .turn_started, .{ .item = .{ .type = "user", .data = "{\"text\":\"list\"}" } }, .turn_committed }, @as(u64, std.math.maxInt(i64)));
+    try late.publishImport();
+
+    var msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/list", .params_raw = null };
+    try handleListSessions(&state, arena, &msg);
+
+    const captured = try readCaptured(&capture, arena);
+    var lines = std.mem.splitScalar(u8, captured, '\n');
+    var last_line: []const u8 = "";
+    while (lines.next()) |raw| {
+        const text = std.mem.trim(u8, raw, " \r\t");
+        if (text.len > 0) last_line = text;
+    }
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, last_line, .{});
+    const result = parsed.object.get("result") orelse return error.TestUnexpectedResult;
+    const listed = result.object.get("sessions") orelse return error.TestUnexpectedResult;
+    var late_seen = false;
+    var normal_seen = false;
+    for (listed.array.items) |item| {
+        const id = (item.object.get("sessionId") orelse return error.TestUnexpectedResult).string;
+        const updated_at = item.object.get("updatedAt");
+        if (std.mem.eql(u8, id, "list-late")) {
+            late_seen = true;
+            try std.testing.expect(updated_at == null);
+        } else if (std.mem.eql(u8, id, "list-normal")) {
+            normal_seen = true;
+            try std.testing.expectEqualStrings("1970-01-01T00:00:05Z", (updated_at orelse return error.TestUnexpectedResult).string);
+        }
+    }
+    try std.testing.expect(late_seen and normal_seen);
 }
 
 test "a reload under another cwd and a libfx/new drop what the host they replace queued" {
@@ -3429,4 +4545,736 @@ test "libfx/new rejects a session id that is not header and path safe" {
     }
     const long = "{\"sessionId\":\"" ++ text_utils.repeat("a", 256) ++ "\"}";
     try std.testing.expectError(error.InvalidSessionId, requestedLibfxSessionId(alloc, long));
+}
+
+test "eb03: formatPendingInputsNotice formats singular and plural notices with prompt texts" {
+    const alloc = std.testing.allocator;
+    const single = try formatPendingInputsNotice(alloc, &.{"first steer"});
+    defer alloc.free(single);
+    try std.testing.expectEqualStrings(
+        "1 prompt you sent before fx stopped was not delivered:\n\nfirst steer",
+        single,
+    );
+
+    const multiple = try formatPendingInputsNotice(alloc, &.{ "first steer", "second steer" });
+    defer alloc.free(multiple);
+    try std.testing.expectEqualStrings(
+        "2 prompts you sent before fx stopped were not delivered:\n\nfirst steer\n\nsecond steer",
+        multiple,
+    );
+}
+
+test "eb03: ACP session/load and session/resume report pending accepted inputs once without altering history" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    inline for (.{ handleLoadSession, handleResumeSession }) |restore| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+        try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+        const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+        defer alloc.free(home_path);
+        const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+        defer alloc.free(workspace_path);
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-pending.jsonl", .{ .read = true });
+        defer capture.close(io_mod.getIo());
+        var state = try initAcpSessionTestState(arena, workspace_path, capture);
+        defer state.deinit();
+        state.cfg.auth_mode = .host_managed;
+        state.credential_source = .host_managed;
+        state.cfg.allow_acp_mcp = false;
+        state.cfg.home_override = home_path;
+        state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
+
+        var new_msg = jsonrpc.Message{
+            .id = .{ .integer = 1 },
+            .method = "session/new",
+            .params_raw = "{\"mcpServers\":[]}",
+        };
+        try handleNewSession(&state, arena, &new_msg);
+        const v2 = state.active_session.?.sink.v2;
+        try v2.commitTurn(.{ .assistant = .{
+            .user = .{ .text = @constCast("initial turn") },
+            .assistant = @constCast("initial reply"),
+        } }, types.ConversationLanguage.default());
+        _ = try v2.recordInputAccepted("undelivered steer one");
+        _ = try v2.recordInputAccepted("undelivered steer two");
+        const sid = try arena.dupe(u8, state.active_session.?.session_id);
+        try server.releaseActiveSession(&state);
+
+        // Truncate the capture file before the first restore so we inspect only restore output.
+        var restore_capture = try tmp.dir.createFile(io_mod.getIo(), "acp-restore.jsonl", .{ .read = true });
+        defer restore_capture.close(io_mod.getIo());
+        state.writer = .{ .stdout = restore_capture };
+
+        var restore_msg = jsonrpc.Message{
+            .id = .{ .integer = 2 },
+            .method = if (restore == handleLoadSession) "session/load" else "session/resume",
+            .params_raw = try arena.print("{{\"sessionId\":\"{s}\",\"mcpServers\":[]}}", .{sid}),
+        };
+        try restore(&state, arena, &restore_msg);
+        try restore_capture.sync(io_mod.getIo());
+
+        var read_first = try tmp.dir.openFile(io_mod.getIo(), "acp-restore.jsonl", .{});
+        defer read_first.close(io_mod.getIo());
+        const first_out = try io_mod.readFileToEnd(alloc, &read_first, 64 * 1024);
+        defer alloc.free(first_out);
+        try std.testing.expect(std.mem.find(u8, first_out, "2 prompts you sent before fx stopped were not delivered:") != null);
+        try std.testing.expect(std.mem.find(u8, first_out, "undelivered steer one") != null);
+        try std.testing.expect(std.mem.find(u8, first_out, "undelivered steer two") != null);
+        try std.testing.expectEqual(@as(usize, 1), state.active_session.?.session_rt.agent.history.items.len);
+
+        // A second restore does not report them again.
+        try server.releaseActiveSession(&state);
+        var second_capture = try tmp.dir.createFile(io_mod.getIo(), "acp-restore-2.jsonl", .{ .read = true });
+        defer second_capture.close(io_mod.getIo());
+        state.writer = .{ .stdout = second_capture };
+        try restore(&state, arena, &restore_msg);
+        try second_capture.sync(io_mod.getIo());
+        var read_second = try tmp.dir.openFile(io_mod.getIo(), "acp-restore-2.jsonl", .{});
+        defer read_second.close(io_mod.getIo());
+        const second_out = try io_mod.readFileToEnd(alloc, &read_second, 64 * 1024);
+        defer alloc.free(second_out);
+        try std.testing.expect(std.mem.find(u8, second_out, "were not delivered:") == null);
+    }
+}
+
+test "eb03: failed ACP restore notice still withdraws accepted inputs" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace_path);
+
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-init.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var state = try initAcpSessionTestState(arena, workspace_path, capture);
+    defer state.deinit();
+    state.cfg.auth_mode = .host_managed;
+    state.credential_source = .host_managed;
+    state.cfg.allow_acp_mcp = false;
+    state.cfg.home_override = home_path;
+    state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
+
+    var new_msg = jsonrpc.Message{
+        .id = .{ .integer = 1 },
+        .method = "session/new",
+        .params_raw = "{\"mcpServers\":[]}",
+    };
+    try handleNewSession(&state, arena, &new_msg);
+    const v2 = state.active_session.?.sink.v2;
+    try v2.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("initial turn") },
+        .assistant = @constCast("initial reply"),
+    } }, types.ConversationLanguage.default());
+    _ = try v2.recordInputAccepted("withdraw despite acp notice error");
+    const sid = try arena.dupe(u8, state.active_session.?.session_id);
+    try server.releaseActiveSession(&state);
+
+    const FailingWriter = struct {
+        fn write(_: ?*anyopaque, _: []const u8) !void {
+            return error.BrokenPipe;
+        }
+    };
+    var sink: u8 = 0;
+    state.writer = jsonrpc.Writer.initCallback(&sink, FailingWriter.write);
+    const reopened = try session_adapter.Session.resumeSession(alloc, &state.sessions_v2.?, .{ .id = sid }, workspace_path, .acp);
+    state.active_session = .{
+        .session_id = try alloc.dupe(u8, sid),
+        .sink = .{ .v2 = reopened },
+        .model = try alloc.dupe(u8, "m"),
+        .mode = "default",
+        .workspace_root = workspace_path,
+        .api_key = &.{},
+        .agent_step_limit = 1,
+        .max_tool_result_bytes = 1024,
+        .fast_mode = false,
+        .effort = .auto,
+        .first_call_tool_choice = .auto,
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = session_runtime.SessionRuntime.init(10),
+        .cancel_flag = std.atomic.Value(bool).init(false),
+        .pending_prompt_id = null,
+    };
+    defer {
+        state.active_session.?.session_rt.deinit(alloc);
+        alloc.free(state.active_session.?.session_id);
+        alloc.free(state.active_session.?.model);
+        state.active_session.?.sink.close();
+        state.active_session = null;
+    }
+
+    try notifyPendingAcceptedInputs(&state, alloc, sid);
+    var remaining = try reopened.pendingAcceptedInputs(alloc);
+    defer remaining.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), remaining.ids.len);
+
+    // Reloading on the same open handle sees the withdrawal at seq > opened_last_seq.
+    var second_calls: usize = 0;
+    const CountWriter = struct {
+        fn write(raw: ?*anyopaque, _: []const u8) !void {
+            const count: *usize = @ptrCast(@alignCast(raw.?));
+            count.* += 1;
+        }
+    };
+    state.writer = jsonrpc.Writer.initCallback(&second_calls, CountWriter.write);
+    try notifyPendingAcceptedInputs(&state, alloc, sid);
+    try std.testing.expectEqual(@as(usize, 0), second_calls);
+}
+
+test "eb03: notifyPendingAcceptedInputs scans without holding session_write_mutex" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace_path);
+
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-init-lock.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var state = try initAcpSessionTestState(arena, workspace_path, capture);
+    defer state.deinit();
+    state.cfg.auth_mode = .host_managed;
+    state.credential_source = .host_managed;
+    state.cfg.allow_acp_mcp = false;
+    state.cfg.home_override = home_path;
+    state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
+
+    var new_msg = jsonrpc.Message{
+        .id = .{ .integer = 1 },
+        .method = "session/new",
+        .params_raw = "{\"mcpServers\":[]}",
+    };
+    try handleNewSession(&state, arena, &new_msg);
+    const v2 = state.active_session.?.sink.v2;
+    try v2.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("initial turn") },
+        .assistant = @constCast("initial reply"),
+    } }, types.ConversationLanguage.default());
+    _ = try v2.recordInputAccepted("lock-free acp scan");
+    const sid = try arena.dupe(u8, state.active_session.?.session_id);
+    try server.releaseActiveSession(&state);
+
+    const reopened = try session_adapter.Session.resumeSession(alloc, &state.sessions_v2.?, .{ .id = sid }, workspace_path, .acp);
+
+    const SyncWriter = struct {
+        mutex: *std.Io.Mutex,
+        locked_ready: std.Io.Event = .unset,
+        scan_done: std.Io.Event = .unset,
+        saw_locked_during_scan: std.atomic.Value(bool) = .init(false),
+        frames: std.ArrayList(u8) = .empty,
+
+        fn write(raw: ?*anyopaque, line: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.mutex.tryLock()) {
+                self.mutex.unlock(io_mod.getIo());
+            } else {
+                self.saw_locked_during_scan.store(true, .release);
+            }
+            try self.frames.appendSlice(std.testing.allocator, line);
+            self.scan_done.set(io_mod.getIo());
+        }
+
+        fn holdLock(self: *@This()) void {
+            self.mutex.lockUncancelable(io_mod.getIo());
+            self.locked_ready.set(io_mod.getIo());
+            self.scan_done.waitUncancelable(io_mod.getIo());
+            self.mutex.unlock(io_mod.getIo());
+        }
+    };
+
+    state.active_session = .{
+        .session_id = try alloc.dupe(u8, sid),
+        .sink = .{ .v2 = reopened },
+        .model = try alloc.dupe(u8, "m"),
+        .mode = "default",
+        .workspace_root = workspace_path,
+        .api_key = &.{},
+        .agent_step_limit = 1,
+        .max_tool_result_bytes = 1024,
+        .fast_mode = false,
+        .effort = .auto,
+        .first_call_tool_choice = .auto,
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = session_runtime.SessionRuntime.init(10),
+        .cancel_flag = std.atomic.Value(bool).init(false),
+        .pending_prompt_id = null,
+    };
+    defer {
+        state.active_session.?.session_rt.deinit(alloc);
+        alloc.free(state.active_session.?.session_id);
+        alloc.free(state.active_session.?.model);
+        state.active_session.?.sink.close();
+        state.active_session = null;
+    }
+
+    var ctx = SyncWriter{ .mutex = &state.active_session.?.session_write_mutex };
+    defer ctx.frames.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&ctx, SyncWriter.write);
+
+    const holder = try std.Thread.spawn(.{}, SyncWriter.holdLock, .{&ctx});
+    ctx.locked_ready.waitUncancelable(io_mod.getIo());
+    try notifyPendingAcceptedInputs(&state, alloc, sid);
+    holder.join();
+
+    try std.testing.expect(ctx.saw_locked_during_scan.load(.acquire));
+    try std.testing.expect(std.mem.find(u8, ctx.frames.items, "lock-free acp scan") != null);
+    var remaining = try reopened.pendingAcceptedInputs(alloc);
+    defer remaining.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), remaining.ids.len);
+}
+
+test "eb03: failed ACP pending input scan sends error chunk and leaves records pending" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace_path);
+
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-init-err.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var state = try initAcpSessionTestState(arena, workspace_path, capture);
+    defer state.deinit();
+    state.cfg.auth_mode = .host_managed;
+    state.credential_source = .host_managed;
+    state.cfg.allow_acp_mcp = false;
+    state.cfg.home_override = home_path;
+    state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
+
+    var new_msg = jsonrpc.Message{
+        .id = .{ .integer = 1 },
+        .method = "session/new",
+        .params_raw = "{\"mcpServers\":[]}",
+    };
+    try handleNewSession(&state, arena, &new_msg);
+    const v2 = state.active_session.?.sink.v2;
+    try v2.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("initial turn") },
+        .assistant = @constCast("initial reply"),
+    } }, types.ConversationLanguage.default());
+    _ = try v2.recordInputAccepted("keep across failed acp scan");
+    const sid = try arena.dupe(u8, state.active_session.?.session_id);
+    try server.releaseActiveSession(&state);
+
+    var notice_capture = try tmp.dir.createFile(io_mod.getIo(), "acp-err-notice.jsonl", .{ .read = true });
+    defer notice_capture.close(io_mod.getIo());
+    state.writer = .{ .stdout = notice_capture };
+
+    const reopened = try session_adapter.Session.resumeSession(alloc, &state.sessions_v2.?, .{ .id = sid }, workspace_path, .acp);
+    state.active_session = .{
+        .session_id = try alloc.dupe(u8, sid),
+        .sink = .{ .v2 = reopened },
+        .model = try alloc.dupe(u8, "m"),
+        .mode = "default",
+        .workspace_root = workspace_path,
+        .api_key = &.{},
+        .agent_step_limit = 1,
+        .max_tool_result_bytes = 1024,
+        .fast_mode = false,
+        .effort = .auto,
+        .first_call_tool_choice = .auto,
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = session_runtime.SessionRuntime.init(10),
+        .cancel_flag = std.atomic.Value(bool).init(false),
+        .pending_prompt_id = null,
+    };
+    defer if (state.active_session != null) {
+        state.active_session.?.session_rt.deinit(alloc);
+        alloc.free(state.active_session.?.session_id);
+        alloc.free(state.active_session.?.model);
+        state.active_session.?.sink.close();
+        state.active_session = null;
+    };
+
+    const log_rel = try std.Io.Dir.path.join(alloc, &.{ "home", ".fx", "sessions", "v2", sid, "log.jsonl" });
+    defer alloc.free(log_rel);
+    const saved_log = try tmp.dir.readFileAlloc(io_mod.getIo(), log_rel, alloc, .limited(1 << 20));
+    defer alloc.free(saved_log);
+    {
+        var f = try tmp.dir.openFile(io_mod.getIo(), log_rel, .{ .mode = .read_write });
+        defer f.close(io_mod.getIo());
+        try f.writePositionalAll(io_mod.getIo(), "not valid json\n", 0);
+    }
+
+    try notifyPendingAcceptedInputs(&state, alloc, sid);
+    try notice_capture.sync(io_mod.getIo());
+    var read_out = try tmp.dir.openFile(io_mod.getIo(), "acp-err-notice.jsonl", .{});
+    defer read_out.close(io_mod.getIo());
+    const out = try io_mod.readFileToEnd(alloc, &read_out, 64 * 1024);
+    defer alloc.free(out);
+    try std.testing.expect(std.mem.find(u8, out, "Couldn't restore prompts sent before fx stopped: corrupt.") != null);
+
+    // Close active_session, restore log.jsonl, and verify the accepted record is still pending.
+    state.active_session.?.session_rt.deinit(alloc);
+    alloc.free(state.active_session.?.session_id);
+    alloc.free(state.active_session.?.model);
+    state.active_session.?.sink.close();
+    state.active_session = null;
+
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = log_rel, .data = saved_log });
+    const retry = try session_adapter.Session.resumeSession(alloc, &state.sessions_v2.?, .{ .id = sid }, workspace_path, .acp);
+    defer retry.close();
+    var remaining = try retry.pendingAcceptedInputs(alloc);
+    defer remaining.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), remaining.ids.len);
+    try std.testing.expectEqualStrings("keep across failed acp scan", remaining.texts[0]);
+}
+
+test "ACP profileMcpServers loads mod MCP servers and clash notes through shared helper" {
+    if (comptime build_options.libfx) return;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "home/.fx/mods");
+    try tmp.dir.createDirPath(io, "workspace");
+    try tmp.dir.createDirPath(io, "src-alpha");
+    try tmp.dir.createDirPath(io, "src-beta");
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const mods_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/mods");
+    defer alloc.free(mods_dir);
+    const alpha_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src-alpha");
+    defer alloc.free(alpha_src);
+    const beta_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src-beta");
+    defer alloc.free(beta_src);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src-alpha/mod.json",
+        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"mod_srv\":{\"command\":\"bin/srv\"},\"clash\":{\"command\":\"bin/c1\"}}}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src-beta/mod.json",
+        .data = "{\"name\":\"beta\",\"version\":\"1.0.0\",\"mcp\":{\"clash\":{\"command\":\"bin/c2\"}}}",
+    });
+
+    const mods_mod = @import("../core/mods/mods.zig");
+    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "alpha", alpha_src));
+    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "beta", beta_src));
+
+    var state: server.ServerState = .{
+        .alloc = alloc,
+        .cfg = .{
+            .default_model = "m",
+            .default_agent_step_limit = 1,
+            .gateway_retry_count = 0,
+            .gateway_chat_url = "",
+            .gateway_models_path = "",
+            .gateway_provider = test_builtin_gateway.provider,
+            .provider_set = provider_set.gateway_only(acp_session_test_bundle),
+            .secret_store = host.unavailable_secret_store,
+            .prompt_policy = .{ .system_prompt = "" },
+            .ignored_list_entries = &.{},
+            .max_list_entries = 0,
+            .max_read_file_bytes = 0,
+            .max_read_file_lines = 0,
+            .max_read_file_line_len = 0,
+            .max_command_output_bytes = 0,
+            .max_tool_result_bytes = 1024,
+            .max_history_turns = 10,
+            .context_registry = undefined,
+            .mode_registry = undefined,
+            .home_override = home,
+        },
+        .writer = undefined,
+    };
+
+    var configs: mcp_servers.OwnedServerConfigs = .{};
+    defer configs.deinit(alloc);
+    try appendMcpConfigs(&state, alloc, "{\"_meta\":{\"fx\":{\"profileMcpServers\":true}}}", workspace, &configs);
+
+    try std.testing.expectEqual(@as(usize, 1), configs.items.items.len);
+    try std.testing.expectEqualStrings("mod_srv", configs.items.items[0].name);
+    try std.testing.expectEqual(mcp_contract.ConfigSource.mod, configs.items.items[0].source);
+    try std.testing.expectEqualStrings("alpha", configs.items.items[0].mod_name.?);
+    try std.testing.expect(configs.mod_pins != null);
+    try std.testing.expectEqual(@as(usize, 1), configs.notes.len);
+    try std.testing.expect(std.mem.find(u8, configs.notes[0], "alpha, beta") != null);
+}
+
+test "ACP writeAvailableCommandsArray advertises native commands only outside minimal kernel" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    var state: server.ServerState = .{
+        .alloc = std.testing.allocator,
+        .cfg = .{
+            .default_model = "m",
+            .default_agent_step_limit = 1,
+            .gateway_retry_count = 0,
+            .gateway_chat_url = "",
+            .gateway_models_path = "",
+            .gateway_provider = test_builtin_gateway.provider,
+            .provider_set = provider_set.gateway_only(acp_session_test_bundle),
+            .secret_store = host.unavailable_secret_store,
+            .prompt_policy = .{ .system_prompt = "" },
+            .ignored_list_entries = &.{},
+            .max_list_entries = 0,
+            .max_read_file_bytes = 0,
+            .max_read_file_lines = 0,
+            .max_read_file_line_len = 0,
+            .max_command_output_bytes = 0,
+            .max_tool_result_bytes = 1024,
+            .max_history_turns = 10,
+            .context_registry = undefined,
+            .mode_registry = undefined,
+        },
+        .writer = undefined,
+    };
+    var native_out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer native_out.deinit();
+    try writeAvailableCommandsArray(&native_out.writer, &state);
+    try std.testing.expectEqualStrings(
+        "[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"}]",
+        native_out.writer.buffered(),
+    );
+
+    state.cfg.minimal_kernel = true;
+    var minimal_out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer minimal_out.deinit();
+    try writeAvailableCommandsArray(&minimal_out.writer, &state);
+    try std.testing.expectEqualStrings("[]", minimal_out.writer.buffered());
+}
+
+test "FXC-2427: an MCP identity lookup that runs out of memory fails the session replay" {
+    var fixture: fake_server.Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = fixture.server }};
+    var runtime: mcp_runtime.Runtime = undefined;
+    try runtime.start(std.testing.allocator, std.testing.io, &configs, &fixture.inherited, fixture.options());
+    defer runtime.deinit();
+    var mcp: mcp_host.Host = undefined;
+    try mcp.catalog.init(std.testing.allocator, std.testing.io, &runtime, .{});
+    defer mcp.catalog.deinit();
+    try std.testing.expect(mcp.catalog.hasTool("mcp_fake_echo", .unrestricted));
+    {
+        var check = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer check.deinit();
+        try std.testing.expect((try mcp.catalog.toolIdentity(check.allocator(), "mcp_fake_echo")) != null);
+    }
+
+    var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
+    defer sources.deinit(std.testing.allocator);
+    const replay_sources: ReplaySources = .{
+        .alloc = std.testing.allocator,
+        .workspace_root = "/tmp/workspace",
+        .sources = &sources,
+    };
+    const call: types.ToolCall = .{ .id = "call_1", .name = "mcp_fake_echo", .arguments_json = "{}" };
+    var recorded_server = "recorded_server".*;
+    var recorded_tool = "recorded_tool".*;
+    var recorded_title = "Recorded title".*;
+    var identities: tool_call_identities.Record = .{};
+    defer identities.deinit(std.testing.allocator);
+    try identities.remember(std.testing.allocator, .none, "mcp_fake_echo", .{
+        .server = recorded_server[0..],
+        .tool = recorded_tool[0..],
+        .title = recorded_title[0..],
+    });
+
+    // Each allocation in turn fails, once. An out-of-memory error that the
+    // replay swallows shows up as a success after the induced failure.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var backing = std.heap.ArenaAllocator.init(testing_allocator.no_resize);
+        defer backing.deinit();
+        var once: testing_allocator.OneShotFailure = .{ .child = backing.allocator(), .fail_index = fail_index };
+        if (planToolCallFrame(once.allocator(), builtin_tools.registry, &mcp, &identities, replay_sources, call, null)) |_| {
+            if (once.induced) {
+                const swallowed: anyerror = error.SwallowedOutOfMemory;
+                try std.testing.expectEqual(@as(anyerror, error.OutOfMemory), swallowed);
+            }
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+
+    // FXC-2586: without a live catalog the replay reads the recorded
+    // identity, and its out-of-memory errors fail the replay too.
+    fail_index = 0;
+    while (true) : (fail_index += 1) {
+        var backing = std.heap.ArenaAllocator.init(testing_allocator.no_resize);
+        defer backing.deinit();
+        var once: testing_allocator.OneShotFailure = .{ .child = backing.allocator(), .fail_index = fail_index };
+        if (planToolCallFrame(once.allocator(), builtin_tools.registry, null, &identities, replay_sources, call, null)) |_| {
+            if (once.induced) {
+                const swallowed: anyerror = error.SwallowedOutOfMemory;
+                try std.testing.expectEqual(@as(anyerror, error.OutOfMemory), swallowed);
+            }
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+}
+
+test "FXC-2586: session replay uses the live MCP identity over the recorded one, and the recorded one without a live catalog" {
+    var fixture: fake_server.Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = fixture.server }};
+    var runtime: mcp_runtime.Runtime = undefined;
+    try runtime.start(std.testing.allocator, std.testing.io, &configs, &fixture.inherited, fixture.options());
+    defer runtime.deinit();
+    var mcp: mcp_host.Host = undefined;
+    try mcp.catalog.init(std.testing.allocator, std.testing.io, &runtime, .{});
+    defer mcp.catalog.deinit();
+    try std.testing.expect(mcp.catalog.hasTool("mcp_fake_echo", .unrestricted));
+
+    var recorded_server = "recorded_server".*;
+    var recorded_tool = "recorded_tool".*;
+    var recorded_title = "Recorded title".*;
+    var identities: tool_call_identities.Record = .{};
+    defer identities.deinit(std.testing.allocator);
+    try identities.remember(std.testing.allocator, .none, "mcp_fake_echo", .{
+        .server = recorded_server[0..],
+        .tool = recorded_tool[0..],
+        .title = recorded_title[0..],
+    });
+
+    var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
+    defer sources.deinit(std.testing.allocator);
+    const replay_sources: ReplaySources = .{
+        .alloc = std.testing.allocator,
+        .workspace_root = "/tmp/workspace",
+        .sources = &sources,
+    };
+    const call: types.ToolCall = .{ .id = "call_1", .name = "mcp_fake_echo", .arguments_json = "{}" };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const live = try planToolCallFrame(arena_state.allocator(), builtin_tools.registry, &mcp, &identities, replay_sources, call, null);
+    try std.testing.expectEqualStrings("echo", live.title);
+    try std.testing.expectEqualStrings("fake", live.meta.mcp.?.server);
+
+    const recorded = try planToolCallFrame(arena_state.allocator(), builtin_tools.registry, null, &identities, replay_sources, call, null);
+    try std.testing.expectEqualStrings("Recorded title", recorded.title);
+}
+
+test "FXC-2245: ACP history replay uses display_output when present and falls back to output" {
+    const new_output = "Path not found: nowhere&quot;dir";
+    const old_output = "Path not found: old&quot;dir";
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "fxc2245-replay.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var state = try initAcpSessionTestState(arena, workspace, capture);
+    defer state.deinit();
+
+    var calls = [_]types.ToolCall{
+        .{ .id = "call_new", .name = "read_file", .arguments_json = "{\"path\":\"nowhere\\\"dir\"}" },
+        .{ .id = "call_old", .name = "read_file", .arguments_json = "{\"path\":\"old\\\"dir\"}" },
+    };
+    var results = [_]types.PersistedToolResult{
+        .{
+            .tool_call_id = @constCast("call_new"),
+            .tool_name = @constCast("read_file"),
+            .status = .failure,
+            .output = @constCast(new_output),
+            .display_output = @constCast("Path not found: nowhere\"dir"),
+            .output_bytes = new_output.len,
+            .stored_output_bytes = new_output.len,
+        },
+        .{
+            .tool_call_id = @constCast("call_old"),
+            .tool_name = @constCast("read_file"),
+            .status = .failure,
+            .output = @constCast(old_output),
+            .output_bytes = old_output.len,
+            .stored_output_bytes = old_output.len,
+        },
+    };
+    var steps = [_]types.ToolExecutionStep{.{
+        .tool_calls = calls[0..],
+        .tool_results = results[0..],
+    }};
+    try sendTestHistoryTurn(&state, arena, "session-fxc2245", .{ .assistant = .{
+        .user = .{ .text = @constCast("replay failures") },
+        .assistant = @constCast("Done."),
+        .execution = .{ .tool_steps = steps[0..] },
+    } });
+
+    const captured = try readCaptured(&capture, alloc);
+    defer alloc.free(captured);
+
+    try std.testing.expect(std.mem.find(u8, captured, "Path not found: nowhere\\\"dir") != null);
+    try std.testing.expect(std.mem.find(u8, captured, "nowhere&quot;dir") == null);
+    try std.testing.expect(std.mem.find(u8, captured, "Path not found: old&quot;dir") != null);
+}
+
+test "traceAcpWorkspaceDiagnostics emits lines only when mcp scope is enabled" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+
+    const diagnostics = [_]project_config.WorkspaceDiagnostic{.{
+        .cause = .missing_environment_variable,
+        .server_name = @constCast("diag-srv"),
+        .environment_field = .argument,
+        .environment_variable = @constCast("MISSING_VAR"),
+    }};
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+
+    traceAcpWorkspaceDiagnostics(&diagnostics);
+
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "paint");
+    traceAcpWorkspaceDiagnostics(&diagnostics);
+    debug_trace.shutdown();
+    const filtered_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(filtered_trace);
+    try std.testing.expectEqualStrings("", filtered_trace);
+
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "mcp");
+    traceAcpWorkspaceDiagnostics(&diagnostics);
+    debug_trace.shutdown();
+    const enabled_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(enabled_trace);
+    try std.testing.expect(std.mem.find(u8, enabled_trace, "[mcp] ACP workspace MCP config skipped cause=missing_environment_variable server=diag-srv field=argument variable=MISSING_VAR") != null);
 }

@@ -6,6 +6,7 @@ const display_width = @import("../../core/shared/display_width.zig");
 const render_request = @import("../render_request.zig");
 const ui_render = @import("../render.zig");
 const render_engine = @import("../render_engine.zig");
+const transcript_blocks = render_engine.transcript_blocks;
 const vt_emulator = @import("../../core/terminal/engine.zig");
 
 const frame_surface = render_engine.frame_surface;
@@ -25,7 +26,8 @@ pub const ActivityPaintInput = struct {
 
 pub const ActivityPaintStyle = enum {
     thinking,
-    /// `thinking`'s bullet and color with the bullet always shown.
+    /// `thinking`'s bullet, color, and blink with a still label, for a
+    /// status that is not the thinking row itself.
     live,
     tool_marker,
     neutral,
@@ -65,9 +67,12 @@ fn previewActivityRowLabel(alloc: std.mem.Allocator, label: []const u8, cols: u1
 
     const marker = omissionMarker(cols);
     const prefix = display_width.prefixByWidthIgnoringAnsi(row, @as(usize, cols) - marker.len);
-    const allocation = try alloc.alloc(u8, prefix.len + marker.len);
+    // A link that the cut leaves open would take in the marker, so it closes first.
+    const close: []const u8 = if (transcript_blocks.linkOpenAfter(prefix)) transcript_blocks.link_close else "";
+    const allocation = try alloc.alloc(u8, prefix.len + close.len + marker.len);
     @memcpy(allocation[0..prefix.len], prefix);
-    @memcpy(allocation[prefix.len..], marker);
+    @memcpy(allocation[prefix.len..][0..close.len], close);
+    @memcpy(allocation[prefix.len + close.len ..], marker);
     return .{ .bytes = allocation, .allocation = allocation };
 }
 
@@ -118,9 +123,15 @@ fn wrappedStaticActivityLabel(
         if (last_row and display_width.visibleWidthIgnoringAnsi(remaining) > available) {
             const marker = omissionMarker(@intCast(@min(available, std.math.maxInt(u16))));
             const content_width = available -| marker.len;
+            // `remaining` is always the end of `row`, so `row` up to it is the
+            // text the rows above drew. A link that it leaves open would take
+            // in the marker, so it closes first.
+            const drawn = row[0 .. row.len - remaining.len];
             if (preserve_trailing_context) {
                 const suffix = display_width.suffixByWidthIgnoringAnsi(remaining, content_width);
-                try appendStaticActivityLine(alloc, &out, prefix, continuation_indent_width, marker, first);
+                try appendStaticActivityLine(alloc, &out, prefix, continuation_indent_width, "", first);
+                if (transcript_blocks.linkOpenAfter(drawn)) try out.appendSlice(alloc, transcript_blocks.link_close);
+                try out.appendSlice(alloc, marker);
                 try out.appendSlice(alloc, suffix);
             } else {
                 var chunk = display_width.wrapCutIgnoringAnsi(remaining, content_width);
@@ -129,6 +140,9 @@ fn wrappedStaticActivityLabel(
                     chunk = remaining[0..unit.byte_len];
                 }
                 try appendStaticActivityLine(alloc, &out, prefix, continuation_indent_width, chunk, first);
+                if (transcript_blocks.linkOpenAfter(row[0 .. drawn.len + chunk.len])) {
+                    try out.appendSlice(alloc, transcript_blocks.link_close);
+                }
                 try out.appendSlice(alloc, marker);
             }
             remaining = "";
@@ -221,7 +235,7 @@ fn paintPlannedActivityRow(
         .thinking, .live => writeThinkingBlinkText(
             &buf,
             preview.bytes,
-            input.thinking_blink orelse markerBlinkVisible(input.shimmer_pos),
+            input.thinking_blink orelse render_request.markerBlinkVisible(input.shimmer_pos),
         ),
         .tool_marker => writeToolMarkerBlinkText(&buf, preview.bytes, input.shimmer_pos),
         .neutral => writeStaticStyledText(&buf, preview.bytes, ui_render.dim_style),
@@ -254,13 +268,6 @@ fn paintPlannedActivityRow(
     };
 }
 
-// A steady on/off blink with no fade. Folding in the padding keeps the phase
-// non-negative so the blink wraps seamlessly across the fixed cycle.
-fn markerBlinkVisible(shimmer_pos: i16) bool {
-    const half = render_request.blink_half_period_frames;
-    return @mod(shimmer_pos + render_request.animation_padding, 2 * half) < half;
-}
-
 fn writeThinkingBlinkText(out: []u8, label: []const u8, marker_visible: bool) []const u8 {
     const marker = "•";
     if (!std.mem.startsWith(u8, label, marker)) {
@@ -268,7 +275,7 @@ fn writeThinkingBlinkText(out: []u8, label: []const u8, marker_visible: bool) []
     }
     var w: std.Io.Writer = .fixed(out);
     if (marker_visible) {
-        w.print("{s}{s}{s}", .{ ui_render.permission_auto_style, marker, ui_render.reset_style }) catch return label;
+        w.print("{s}{s}{s}", .{ ui_render.accent_style, marker, ui_render.reset_style }) catch return label;
     } else {
         w.writeAll(" ") catch return label;
     }
@@ -305,17 +312,6 @@ test "thinking blink keeps the counter bright and dims only the token suffix" {
 
     const plain = writeThinkingBlinkText(&out, "• Thinking (5s)", true);
     try std.testing.expect(std.mem.find(u8, plain, ui_render.dim_style) == null);
-}
-
-test "marker blink is on and off for equal halves of the 40-frame cycle" {
-    var on: usize = 0;
-    var pos: i16 = -8;
-    while (pos <= 31) : (pos += 1) {
-        if (markerBlinkVisible(pos)) on += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 20), on);
-    try std.testing.expect(!markerBlinkVisible(31));
-    try std.testing.expect(markerBlinkVisible(-8));
 }
 
 fn writeStaticStyledText(out: []u8, label: []const u8, style: []const u8) []const u8 {
@@ -358,9 +354,9 @@ fn writeToolMarkerBlinkText(out: []u8, label: []const u8, shimmer_pos: i16) []co
 
     var marker_buf: [64]u8 = undefined;
     var marker_writer: std.Io.Writer = .fixed(&marker_buf);
-    if (markerBlinkVisible(shimmer_pos)) {
+    if (render_request.markerBlinkVisible(shimmer_pos)) {
         marker_writer.print("{s}{s}{s}", .{
-            ui_render.permission_auto_style,
+            ui_render.accent_style,
             label[marker_start..marker_end],
             ui_render.reset_style,
         }) catch return label;
@@ -577,6 +573,50 @@ test "static status truncation preserves recovery action and attempt suffix" {
         try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= 32);
     }
     try std.testing.expectEqual(@as(usize, 3), line_count);
+}
+
+test "activity label cuts close a link that the cut leaves open before the marker" {
+    const alloc = std.testing.allocator;
+    const link = "\x1b]8;;https://example.com\x1b\\";
+    const close = "\x1b]8;;\x1b\\";
+
+    // One row: the cut comes inside the link.
+    const one_row = try previewActivityRowLabel(alloc, "\u{2022} " ++ link ++ "aaaaaaaaaaaaaaaa" ++ close, 10);
+    defer one_row.deinit(alloc);
+    try std.testing.expectEqualStrings("\u{2022} " ++ link ++ "aaaaa" ++ close ++ "...", one_row.bytes);
+
+    // The last of 2 rows ends inside the link that the first row opened.
+    const leading = try wrappedStaticActivityLabel(alloc, "\u{2713} " ++ link ++ "aaaa bbbb cccc dddd eeee" ++ close, 10, 2, false);
+    defer leading.deinit(alloc);
+    try std.testing.expectEqualStrings("\u{2713} " ++ link ++ "aaaa\n  bbbb" ++ close ++ "...", leading.bytes);
+
+    // The marker comes before the kept end, after a row that left the link open.
+    const trailing = try wrappedStaticActivityLabel(alloc, "\u{26a0} " ++ link ++ "aaaa bbbb cccc dddd eeee ffff", 10, 2, true);
+    defer trailing.deinit(alloc);
+    try std.testing.expectEqualStrings("\u{26a0} " ++ link ++ "aaaa\n  " ++ close ++ "... ffff", trailing.bytes);
+
+    // A link closed before the cut gets no second close.
+    const closed = try previewActivityRowLabel(alloc, "\u{2022} " ++ link ++ "aa" ++ close ++ " bbbbbbbbbbbb", 10);
+    defer closed.deinit(alloc);
+    try std.testing.expectEqualStrings("\u{2022} " ++ link ++ "aa" ++ close ++ " bb...", closed.bytes);
+
+    // The link opens in the last row's own text, so the rows above do not
+    // show it, and it is still open at the cut.
+    const own_row = try wrappedStaticActivityLabel(alloc, "\u{2713} aaaa b" ++ link ++ "bbb cccc dddd eeee", 10, 2, false);
+    defer own_row.deinit(alloc);
+    try std.testing.expectEqualStrings("\u{2713} aaaa\n  b" ++ link ++ "bbb" ++ close ++ "...", own_row.bytes);
+
+    // The link closes in the part that the cut leaves out, but it is open
+    // where the marker goes, so it still closes before the marker.
+    const middle = try wrappedStaticActivityLabel(alloc, "\u{26a0} " ++ link ++ "aaaa bbbb cccc" ++ close ++ " dddd eeee ffff", 10, 2, true);
+    defer middle.deinit(alloc);
+    try std.testing.expectEqualStrings("\u{26a0} " ++ link ++ "aaaa\n  " ++ close ++ "... ffff", middle.bytes);
+
+    // A link with parameters that ends in BEL instead of ST.
+    const bel_link = "\x1b]8;id=1;https://example.com\x07";
+    const bel = try previewActivityRowLabel(alloc, "\u{2022} " ++ bel_link ++ "aaaaaaaaaaaaaaaa", 10);
+    defer bel.deinit(alloc);
+    try std.testing.expectEqualStrings("\u{2022} " ++ bel_link ++ "aaaaa" ++ close ++ "...", bel.bytes);
 }
 
 test "static status truncation preserves leading context for non-error statuses" {
@@ -812,13 +852,13 @@ test "activity surface painter blinks the live bullet with the thinking row" {
     // A retry status blinks its bullet in step with the thinking row, and
     // its text holds still.
     _ = try paintActivityIntoSurface(&hidden.surface, .{
-        .label = "• Gateway error · retrying · attempt 2",
+        .label = "• Gateway error · retrying (try 2)",
         .style = .live,
         .shimmer_pos = -render_request.animation_padding,
         .thinking_blink = false,
     });
     _ = try paintActivityIntoSurface(&visible.surface, .{
-        .label = "• Gateway error · retrying · attempt 2",
+        .label = "• Gateway error · retrying (try 2)",
         .style = .live,
         .shimmer_pos = 4,
         .thinking_blink = true,

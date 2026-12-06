@@ -2,7 +2,7 @@ const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
-/// The most bytes of a call's label that status and the agent list keep.
+/// The most bytes of a call's label that status keeps.
 pub const max_label_bytes = 160;
 const max_call_id_bytes = 128;
 /// The most bytes of a raw label read before encoding it; a longer one is cut
@@ -15,10 +15,9 @@ const max_masked_label_bytes = 2 * max_raw_label_bytes;
 const ellipsis = "\u{2026}";
 
 /// What a subagent's running turn reports to its parent while it runs: its
-/// token count, and its latest tool call that has not ended, for `status`
-/// and its row in the agent list. The child's turn writes it, on its slot
-/// thread or, in the interactive app, on the main thread; the parent reads
-/// it from any thread.
+/// token count, and its latest tool call that has not ended, for `status`.
+/// The child's turn writes it, on its slot thread or, in the interactive
+/// app, on the main thread; the parent reads it from any thread.
 pub const LiveMetrics = struct {
     input_tokens: std.atomic.Value(u64) = .init(0),
     call_mutex: std.Io.Mutex = .init,
@@ -183,6 +182,10 @@ test "a subagent's call label stays bounded, one line, and terminal-safe on fuzz
     });
 }
 
+test "every saved input of the subagent_call_label fuzz target starts with the length of bytes that fit its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").subagent_call_label, fuzz_call_label_bytes);
+}
+
 /// 200 four-byte characters, past the raw limit, so the cut lands inside one.
 const long_label_seed: [800]u8 = blk: {
     var bytes: [800]u8 = undefined;
@@ -190,11 +193,14 @@ const long_label_seed: [800]u8 = blk: {
     break :blk bytes;
 };
 
+/// The longest input `fuzzCallLabel` reads: past the longest label it masks.
+const fuzz_call_label_bytes = max_masked_label_bytes + 256;
+
 /// Whatever the bytes, the stored label fits its buffer and is valid UTF-8
 /// with no control bytes. The input runs past the secret search, so that
 /// limit is fuzzed too.
 fn fuzzCallLabel(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [max_masked_label_bytes + 256]u8 = undefined;
+    var buffer: [fuzz_call_label_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const input = buffer[0..len];
     var out: [max_label_bytes]u8 = undefined;

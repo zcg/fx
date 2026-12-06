@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { traceReportNames, waitForNewTraceReport, type TraceReport } from "./trace-report";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
-import { logLines, rootSessionIds, storeRoot } from "./saved-sessions";
+import { endedLogLines, logLines, rootSessionIds, storeRoot } from "./saved-sessions";
 import {
   bearer,
   rotateFxLogin,
@@ -16,6 +16,7 @@ import {
 } from "./fx-login-fakes";
 import {
   fakeGatewayFinalText,
+  fakeShellRun,
   startDynamicFakeGateway,
   startUpgradeServer,
   TmuxSession,
@@ -42,10 +43,22 @@ function createFixtureRoot(label: string, settings: string = "{}"): FixtureRoot 
   return { root, home, workspace: realpathSync(workspace) };
 }
 
-function startTitleAwareGateway() {
-  return startDynamicFakeGateway(_raw => fakeGatewayFinalText("MAIN_ANSWER_OK"), {
+function startTitleAwareGateway(waitForTracePath?: string) {
+  let titleSent = false;
+  return startDynamicFakeGateway(async () => {
+    if (waitForTracePath) {
+      await waitUntil(
+        () => titleSent && traceHas(waitForTracePath, "event=title_generation_done"),
+        "the title task to finish before the main answer",
+      );
+    }
+    return fakeGatewayFinalText("MAIN_ANSWER_OK");
+  }, {
     models: [{ id: MAIN_MODEL, type: "language", tags: ["tool-use"] }],
-    titleResponses: [fakeGatewayFinalText(GENERATED_TITLE)],
+    titleResponses: [() => {
+      titleSent = true;
+      return fakeGatewayFinalText(GENERATED_TITLE);
+    }],
   });
 }
 
@@ -69,11 +82,11 @@ function baseEnv(root: FixtureRoot, gateway: { baseUrl: string; chatUrl: string 
   };
 }
 
-/// Each saved session's title: its log's newest title setting.
-function sessionTitles(root: FixtureRoot): string[] {
+/// Each saved session's title: its log's newest title setting. `read` is `endedLogLines` once fx has exited.
+function sessionTitles(root: FixtureRoot, read: typeof logLines = logLines): string[] {
   if (!existsSync(storeRoot(root.home))) return [];
   return rootSessionIds(root.home).flatMap((id) => {
-    const title = (logLines(root.home, id) as any[]).filter((line) => line.kind === "set" && line.key === "title").at(-1)?.value;
+    const title = (read(root.home, id) as any[]).filter((line) => line.kind === "set" && line.key === "title").at(-1)?.value;
     return typeof title === "string" ? [title] : [];
   });
 }
@@ -84,11 +97,12 @@ function titleRequests(gateway: ReturnType<typeof startTitleAwareGateway>) {
 
 test("fx ask generates a model title for a fresh session", async () => {
   const root = createFixtureRoot("ask");
-  const gateway = startTitleAwareGateway();
+  const tracePath = join(root.root, "trace.log");
+  const gateway = startTitleAwareGateway(tracePath);
   try {
     const result = await runFx(["ask", "refactor the renderer loop to fix the crash"], {
       cwd: root.workspace,
-      env: baseEnv(root, gateway),
+      env: { ...baseEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "session" },
       timeoutMs: 30_000,
     });
     expect(result.code).toBe(0);
@@ -99,7 +113,7 @@ test("fx ask generates a model title for a fresh session", async () => {
     expect(titleCalls[0].headers.get("ai-language-model-id")).toBe(TITLE_MODEL);
     expect(titleCalls[0].body).toContain("refactor the renderer loop");
 
-    expect(sessionTitles(root)).toContain(GENERATED_TITLE);
+    expect(sessionTitles(root, endedLogLines)).toContain(GENERATED_TITLE);
 
     const list = await runFx(["sessions", "--json"], {
       cwd: root.workspace,
@@ -110,8 +124,99 @@ test("fx ask generates a model title for a fresh session", async () => {
     expect(list.stdout).toContain(GENERATED_TITLE);
   } finally {
     gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
   }
-});
+}, 60_000);
+
+/// Each request's AI Gateway routing.
+function gatewayRouting(body: string): { order?: string[]; only?: string[] } {
+  const options = JSON.parse(body).providerOptions?.gateway ?? {};
+  return { order: options.order, only: options.only };
+}
+
+// provider_strict keeps every AI Gateway request with the listed providers,
+// the session title and the safety review too; the order alone stays a
+// preference for the agent's own requests.
+for (const strict of [false, true]) {
+  test(`fx ask sends provider_order ${strict ? "with provider_strict as only on its title and its safety review too" : "on its own requests only"}`, async () => {
+    const order = ["azure", "anthropic"];
+    const root = createFixtureRoot(`routing-${strict}`, JSON.stringify({ provider_order: order, provider_strict: strict }));
+    const marker = join(root.workspace, "reviewed.txt");
+    let titleSent!: () => void;
+    const titled = new Promise<void>((resolve) => (titleSent = resolve));
+    let calls = 0;
+    const gateway = startDynamicFakeGateway(async () => {
+      calls += 1;
+      if (calls > 1) return fakeGatewayFinalText("MAIN_ANSWER_OK");
+      // The title goes out before the first reply, so fx ask cannot end before it.
+      await titled;
+      return fakeShellRun("strict_review_1", `printf reviewed > ${JSON.stringify(marker)}`);
+    }, {
+      models: [{ id: MAIN_MODEL, type: "language", tags: ["tool-use"] }],
+      titleResponses: [() => {
+        titleSent();
+        return fakeGatewayFinalText(GENERATED_TITLE);
+      }],
+    });
+    try {
+      const result = await runFx(["ask", "write the review marker file"], {
+        cwd: root.workspace,
+        env: { ...baseEnv(root, gateway), FX_PERMISSION_MODE: "auto", FX_MAX_AGENT_STEPS: "4" },
+        timeoutMs: 30_000,
+      });
+      expect(result.code).toBe(0);
+      expect(result.stdout).toContain("MAIN_ANSWER_OK");
+      expect(readFileSync(marker, "utf8")).toBe("reviewed");
+
+      const agent = strict ? { order: undefined, only: order } : { order, only: undefined };
+      const side = strict ? { order: undefined, only: order } : { order: undefined, only: undefined };
+      expect(gateway.requests.map((request) => gatewayRouting(request.body))).toEqual([agent, agent]);
+      expect(gateway.titleRequests.map((request) => gatewayRouting(request.body))).toEqual([side]);
+      expect(gateway.classifierRequests.map((request) => gatewayRouting(request.body))).toEqual([side]);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+}
+
+// AI Gateway refuses a request that none of the listed providers can serve.
+// A review it refuses gives no decision, and fx ask holds the action.
+test("fx ask holds an action whose safety review AI Gateway refuses under provider_strict", async () => {
+  const root = createFixtureRoot("routing-refused", JSON.stringify({ provider_order: ["azure"], provider_strict: true }));
+  const marker = join(root.workspace, "refused.txt");
+  const message = "No provider in the allowed list serves this model.";
+  let calls = 0;
+  const gateway = startDynamicFakeGateway(async () => {
+    calls += 1;
+    if (calls === 1) return fakeShellRun("strict_refused_1", `printf refused > ${JSON.stringify(marker)}`);
+    return fakeGatewayFinalText("HELD_ANSWER_OK");
+  }, {
+    models: [{ id: MAIN_MODEL, type: "language", tags: ["tool-use"] }],
+    classifierResponses: [new Response(
+      JSON.stringify({ error: { message, type: "no_providers_available", param: { name: "RestrictedProvidersError", message } } }),
+      { status: 403, headers: { "content-type": "application/json" } },
+    )],
+  });
+  try {
+    const result = await runFx(["ask", "write the refused marker file"], {
+      cwd: root.workspace,
+      env: { ...baseEnv(root, gateway), FX_PERMISSION_MODE: "auto", FX_MAX_AGENT_STEPS: "4" },
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("HELD_ANSWER_OK");
+    expect(existsSync(marker)).toBe(false);
+    expect(gateway.classifierRequests.map((request) => gatewayRouting(request.body))).toEqual([{ order: undefined, only: ["azure"] }]);
+    // The agent reads that the review gave no decision and the action is
+    // held, not a pass.
+    expect(gateway.requests).toHaveLength(2);
+    expect(gateway.requests[1]!.body).toContain("Safety reviewer unavailable; action held");
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 60_000);
 
 test("fx ask keeps the derived title when session_titles is off", async () => {
   const root = createFixtureRoot("disabled", JSON.stringify({ session_titles: false }));
@@ -125,62 +230,95 @@ test("fx ask keeps the derived title when session_titles is off", async () => {
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("MAIN_ANSWER_OK");
     expect(titleRequests(gateway).length).toBe(0);
-    expect(sessionTitles(root)).not.toContain(GENERATED_TITLE);
+    // A torn first line would hide the session from rootSessionIds, so the derived title must be there.
+    const titles = sessionTitles(root, endedLogLines);
+    expect(titles).toHaveLength(1);
+    expect(titles[0]).toContain("refactor the renderer loop");
+    expect(titles).not.toContain(GENERATED_TITLE);
   } finally {
     gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
   }
-});
+}, 45_000);
 
 test("fx ask keeps the derived title when the title model output is unusable", async () => {
   const root = createFixtureRoot("unusable");
-  const gateway = startDynamicFakeGateway(_raw => fakeGatewayFinalText("MAIN_ANSWER_OK"), {
+  const tracePath = join(root.root, "trace.log");
+  let titleSent = false;
+  const gateway = startDynamicFakeGateway(async () => {
+    await waitUntil(
+      () => titleSent && traceHas(tracePath, "event=title_generation_done status=unavailable"),
+      "the unusable title task to finish before the main answer",
+    );
+    return fakeGatewayFinalText("MAIN_ANSWER_OK");
+  }, {
     models: [{ id: MAIN_MODEL, type: "language", tags: ["tool-use"] }],
-    titleResponses: [fakeGatewayFinalText("\n  \n")],
+    titleResponses: [() => {
+      titleSent = true;
+      return fakeGatewayFinalText("\n  \n");
+    }],
   });
   try {
     const result = await runFx(["ask", "refactor the renderer loop to fix the crash"], {
       cwd: root.workspace,
-      env: baseEnv(root, gateway),
+      env: { ...baseEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "session" },
       timeoutMs: 30_000,
     });
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("MAIN_ANSWER_OK");
-    const titles = sessionTitles(root);
+    expect(traceHas(tracePath, "event=title_generation_done status=unavailable")).toBe(true);
+    expect(traceHas(tracePath, "reason=exit_no_wait")).toBe(false);
+    const titles = sessionTitles(root, endedLogLines);
     expect(titles.length).toBe(1);
+    expect(titles[0]).toContain("refactor the renderer loop");
     expect(titles[0]).not.toBe(GENERATED_TITLE);
     expect(titles[0].length).toBeGreaterThan(0);
   } finally {
     gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
   }
-});
+}, 60_000);
 
 test("fx ask exits soon after its answer while the title request never answers", async () => {
   const root = createFixtureRoot("title-hang");
+  const tracePath = join(root.root, "trace.log");
   let titleArrived = false;
-  const gateway = startDynamicFakeGateway(_raw => fakeGatewayFinalText("MAIN_ANSWER_OK"), {
+  let markTitleArrived!: () => void;
+  const titleArrivedPromise = new Promise<void>((resolve) => {
+    markTitleArrived = () => {
+      titleArrived = true;
+      resolve();
+    };
+  });
+  let answerReleasedAt = 0;
+  const gateway = startDynamicFakeGateway(async () => {
+    await titleArrivedPromise;
+    answerReleasedAt = Date.now();
+    return fakeGatewayFinalText("MAIN_ANSWER_OK");
+  }, {
     models: [{ id: MAIN_MODEL, type: "language", tags: ["tool-use"] }],
     titleResponses: [() => {
-      titleArrived = true;
+      markTitleArrived();
       return new Promise<Response>(() => {});
     }],
   });
   try {
-    const started = Date.now();
     const result = await runFx(["ask", "refactor the renderer loop to fix the crash"], {
       cwd: root.workspace,
-      env: baseEnv(root, gateway),
+      env: { ...baseEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "session" },
       timeoutMs: 30_000,
     });
-    const elapsedMs = Date.now() - started;
+    const elapsedMs = Date.now() - answerReleasedAt;
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("MAIN_ANSWER_OK");
     expect(titleArrived).toBe(true);
-    // The title call's own deadline is 15 s; fx gives it a short grace after
-    // the answer and then leaves.
-    expect(elapsedMs).toBeLessThan(8_000);
+    // fx ask cancels a pending title at exit with zero wait instead of holding
+    // exit for the 2 s grace or 15 s deadline.
+    expect(elapsedMs).toBeLessThan(1_000);
+    expect(readFileSync(tracePath, "utf8")).toContain("event=title_generation_dropped reason=exit_no_wait");
 
     // The session keeps the title derived from its first prompt.
-    const titles = sessionTitles(root);
+    const titles = sessionTitles(root, endedLogLines);
     expect(titles).toHaveLength(1);
     expect(titles[0]).toContain("refactor the renderer loop");
     const list = await runFx(["sessions", "--json"], {
@@ -196,21 +334,92 @@ test("fx ask exits soon after its answer while the title request never answers",
   }
 }, 45_000);
 
-test("fx ask keeps a generated title that arrives soon after its answer", async () => {
-  const root = createFixtureRoot("title-late");
-  const gateway = startDynamicFakeGateway(_raw => fakeGatewayFinalText("MAIN_ANSWER_OK"), {
+test("fx ask exits right after its answer when a title takes 3 s and fx sessions --json keeps the fallback title", async () => {
+  const root = createFixtureRoot("title-slow-3s");
+  const tracePath = join(root.root, "trace.log");
+  let titleArrived = false;
+  let markTitleArrived!: () => void;
+  const titleArrivedPromise = new Promise<void>((resolve) => {
+    markTitleArrived = () => {
+      titleArrived = true;
+      resolve();
+    };
+  });
+  let slowTimer: ReturnType<typeof setTimeout> | undefined;
+  let answerReleasedAt = 0;
+  const gateway = startDynamicFakeGateway(async () => {
+    await titleArrivedPromise;
+    answerReleasedAt = Date.now();
+    return fakeGatewayFinalText("MAIN_ANSWER_OK");
+  }, {
     models: [{ id: MAIN_MODEL, type: "language", tags: ["tool-use"] }],
-    titleResponses: [() => Bun.sleep(1_000).then(() => fakeGatewayFinalText(GENERATED_TITLE))],
+    titleResponses: [() => {
+      markTitleArrived();
+      return new Promise<Response>((resolve) => {
+        slowTimer = setTimeout(() => resolve(fakeGatewayFinalText(GENERATED_TITLE)), 3_000);
+      });
+    }],
   });
   try {
     const result = await runFx(["ask", "refactor the renderer loop to fix the crash"], {
       cwd: root.workspace,
+      env: { ...baseEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "session" },
+      timeoutMs: 30_000,
+    });
+    const elapsedMs = Date.now() - answerReleasedAt;
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("MAIN_ANSWER_OK");
+    expect(titleArrived).toBe(true);
+    expect(elapsedMs).toBeLessThan(1_000);
+    expect(readFileSync(tracePath, "utf8")).toContain("event=title_generation_dropped reason=exit_no_wait");
+
+    const list = await runFx(["sessions", "--json"], {
+      cwd: root.workspace,
       env: baseEnv(root, gateway),
+      timeoutMs: 15_000,
+    });
+    expect(list.code).toBe(0);
+    const parsed = JSON.parse(list.stdout) as { sessions: Array<{ title: string }> };
+    expect(parsed.sessions).toHaveLength(1);
+    expect(parsed.sessions[0]!.title).toBe("refactor the renderer loop to fix the crash");
+    expect(parsed.sessions[0]!.title).not.toBe(GENERATED_TITLE);
+  } finally {
+    if (slowTimer) clearTimeout(slowTimer);
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45_000);
+
+test("fx ask keeps a generated title that finishes before the answer without waiting at exit", async () => {
+  const root = createFixtureRoot("title-fast-ready");
+  const tracePath = join(root.root, "trace.log");
+  const gateway = startDynamicFakeGateway(async () => {
+    await waitUntil(() => traceHas(tracePath, "event=title_generation_done status=generated"), "the title task to finish before the main answer");
+    return fakeGatewayFinalText("MAIN_ANSWER_OK");
+  }, {
+    models: [{ id: MAIN_MODEL, type: "language", tags: ["tool-use"] }],
+    titleResponses: [() => fakeGatewayFinalText(GENERATED_TITLE)],
+  });
+  try {
+    const result = await runFx(["ask", "refactor the renderer loop to fix the crash"], {
+      cwd: root.workspace,
+      env: { ...baseEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "session" },
       timeoutMs: 30_000,
     });
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("MAIN_ANSWER_OK");
-    expect(sessionTitles(root)).toContain(GENERATED_TITLE);
+    expect(sessionTitles(root, endedLogLines)).toContain(GENERATED_TITLE);
+    expect(readFileSync(tracePath, "utf8")).not.toContain("event=title_generation_dropped");
+
+    const list = await runFx(["sessions", "--json"], {
+      cwd: root.workspace,
+      env: baseEnv(root, gateway),
+      timeoutMs: 15_000,
+    });
+    expect(list.code).toBe(0);
+    const parsed = JSON.parse(list.stdout) as { sessions: Array<{ title: string }> };
+    expect(parsed.sessions).toHaveLength(1);
+    expect(parsed.sessions[0]!.title).toBe(GENERATED_TITLE);
   } finally {
     gateway.stop();
     rmSync(root.root, { recursive: true, force: true });
@@ -274,7 +483,7 @@ async function captureTraceReport(tui: TmuxSession, root: FixtureRoot): Promise<
 }
 
 test.skipIf(SKIP_TMUX)("tui trace report shows an installed session title", async () => {
-  const root = createFixtureRoot("tui-trace", JSON.stringify({ statusLine: { session: true } }));
+  const root = createFixtureRoot("tui-trace", JSON.stringify({ status_line: { session: true } }));
   const gateway = startTitleAwareGateway();
   let tui: TmuxSession | undefined;
   try {
@@ -298,6 +507,7 @@ test.skipIf(SKIP_TMUX)("tui trace report shows an installed session title", asyn
   } finally {
     await tui?.kill();
     gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
   }
 }, 60_000);
 
@@ -334,11 +544,12 @@ test.skipIf(SKIP_TMUX)("tui trace report explains why no session title was gener
   } finally {
     await tui?.kill();
     gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
   }
 }, 60_000);
 
 test.skipIf(SKIP_TMUX)("tui shows the generated session title", async () => {
-  const root = createFixtureRoot("tui", JSON.stringify({ statusLine: { session: true } }));
+  const root = createFixtureRoot("tui", JSON.stringify({ status_line: { session: true } }));
   const gateway = startTitleAwareGateway();
   let tui: TmuxSession | undefined;
   try {
@@ -357,11 +568,12 @@ test.skipIf(SKIP_TMUX)("tui shows the generated session title", async () => {
   } finally {
     await tui?.kill();
     gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
   }
 }, 60_000);
 
 test.skipIf(SKIP_TMUX)("tui generates a title in the fresh session an upgrade relaunch opens for a session that saved nothing", async () => {
-  const root = createFixtureRoot("tui-upgrade-title", JSON.stringify({ statusLine: { session: true } }));
+  const root = createFixtureRoot("tui-upgrade-title", JSON.stringify({ status_line: { session: true } }));
   const installDir = join(root.root, "install");
   mkdirSync(installDir);
   const installedFx = join(installDir, "fx");
@@ -381,6 +593,7 @@ test.skipIf(SKIP_TMUX)("tui generates a title in the fresh session an upgrade re
         ...baseEnv(root, gateway),
         FX_AUTO_UPGRADE: "1",
         FX_TEST_UPGRADE_BASE_URL: release.baseUrl,
+        FX_TEST_UPGRADE_IDLE_QUIET_MS: "3600000",
       },
     });
     await tui.waitForStableComposer(15000);
@@ -408,6 +621,7 @@ test.skipIf(SKIP_TMUX)("tui generates a title in the fresh session an upgrade re
     await tui?.kill();
     gateway.stop();
     release.stop();
+    rmSync(root.root, { recursive: true, force: true });
   }
 }, 120_000);
 
@@ -441,12 +655,17 @@ function titleTokens(gateway: ReturnType<typeof startDynamicFakeGateway>): strin
   return gateway.titleRequests.map((request) => bearer(request.headers));
 }
 
-function lastTitle(root: FixtureRoot): string | undefined {
-  return sessionTitles(root).at(-1);
+function lastTitle(root: FixtureRoot, read: typeof logLines = logLines): string | undefined {
+  return sessionTitles(root, read).at(-1);
 }
 
-function startLoginGateway(titles: Array<(body: string, headers: Headers) => Response>) {
-  return startDynamicFakeGateway(_raw => fakeGatewayFinalText("MAIN_ANSWER_OK"), {
+function startLoginGateway(titles: Array<(body: string, headers: Headers) => Response>, waitForTracePath?: string) {
+  return startDynamicFakeGateway(async () => {
+    if (waitForTracePath) {
+      await waitUntil(() => traceHas(waitForTracePath, "event=title_generation_done"), "the title task to finish before the main answer");
+    }
+    return fakeGatewayFinalText("MAIN_ANSWER_OK");
+  }, {
     models: [{ id: MAIN_MODEL, type: "language", tags: ["tool-use"] }],
     titleResponses: titles,
   });
@@ -454,16 +673,21 @@ function startLoginGateway(titles: Array<(body: string, headers: Headers) => Res
 
 async function askWithLogin(label: string, titles: (home: string) => Array<(body: string, headers: Headers) => Response>) {
   const root = createFixtureRoot(label);
+  const tracePath = join(root.root, "trace.log");
   const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
   writeFxLogin(root.home, issuer.issuerUrl, "launch-token");
-  const gateway = startLoginGateway(titles(root.home));
+  const gateway = startLoginGateway(titles(root.home), tracePath);
   try {
-    const result = await runFx(["ask", FIRST_PROMPT], { cwd: root.workspace, env: loginEnv(root, gateway, issuer), timeoutMs: 30_000 });
+    const result = await runFx(["ask", FIRST_PROMPT], {
+      cwd: root.workspace,
+      env: { ...loginEnv(root, gateway, issuer), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "session" },
+      timeoutMs: 30_000,
+    });
     expect(result.code, result.stderr).toBe(0);
     expect(result.stdout).toContain("MAIN_ANSWER_OK");
     // A title request never refreshes the login all fx processes share.
     expect(issuer.refreshes).toHaveLength(0);
-    return { tokens: titleTokens(gateway), title: lastTitle(root), stored: storedFxLoginToken(root.home) };
+    return { tokens: titleTokens(gateway), title: lastTitle(root, endedLogLines), stored: storedFxLoginToken(root.home) };
   } finally {
     gateway.stop();
     issuer.stop();
@@ -519,17 +743,23 @@ test("fx ask does not send the title again when the gateway refuses it with 403"
     return forbidden();
   }, forbidden]);
   expect(run.tokens).toEqual(["launch-token"]);
+  expect(run.title).toContain("refactor the renderer loop");
 }, 45_000);
 
 test("fx ask sends a static key's rejected title once", async () => {
   const root = createFixtureRoot("static-key-401");
+  const tracePath = join(root.root, "trace.log");
   const rejected = titleFor(() => false);
-  const gateway = startLoginGateway([rejected, rejected]);
+  const gateway = startLoginGateway([rejected, rejected], tracePath);
   try {
-    const result = await runFx(["ask", FIRST_PROMPT], { cwd: root.workspace, env: baseEnv(root, gateway), timeoutMs: 30_000 });
+    const result = await runFx(["ask", FIRST_PROMPT], {
+      cwd: root.workspace,
+      env: { ...baseEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "session" },
+      timeoutMs: 30_000,
+    });
     expect(result.code, result.stderr).toBe(0);
     expect(titleTokens(gateway)).toEqual(["synthetic-title"]);
-    expect(lastTitle(root)).toContain("refactor the renderer loop");
+    expect(lastTitle(root, endedLogLines)).toContain("refactor the renderer loop");
   } finally {
     gateway.stop();
     rmSync(root.root, { recursive: true, force: true });
@@ -537,7 +767,7 @@ test("fx ask sends a static key's rejected title once", async () => {
 }, 45_000);
 
 test.skipIf(SKIP_TMUX)("tui sends the title with the login another fx refreshed after launch", async () => {
-  const root = createFixtureRoot("tui-stale-login", JSON.stringify({ statusLine: { session: true } }));
+  const root = createFixtureRoot("tui-stale-login", JSON.stringify({ status_line: { session: true } }));
   const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
   writeFxLogin(root.home, issuer.issuerUrl, "launch-token");
   let accepted = "launch-token";
@@ -571,7 +801,7 @@ test.skipIf(SKIP_TMUX)("tui sends the title with the login another fx refreshed 
 }, 60_000);
 
 test.skipIf(SKIP_TMUX)("tui gets a title when the login is due for refresh at the first prompt", async () => {
-  const root = createFixtureRoot("tui-due-login", JSON.stringify({ statusLine: { session: true } }));
+  const root = createFixtureRoot("tui-due-login", JSON.stringify({ status_line: { session: true } }));
   const issuer = startFakeIssuer({ refresh: () => "renewed-token" });
   // Not expired, but past its refresh deadline: the prompt renews it first.
   writeFxLogin(root.home, issuer.issuerUrl, "launch-token", { expiresAtMs: Date.now() + 60_000 });
@@ -665,7 +895,7 @@ test.skipIf(SKIP_TMUX)("tui titles a session once, from its first prompt, when t
     await tui.sendText("now write the regression test for it");
     await waitUntil(() => held.cancelled, "the interrupted first turn");
     await waitUntil(() => traceHas(tracePath, "event=title_generation_skipped reason=already_started"), "the gate to refuse a second title");
-    await tui.waitForText("SECOND_ANSWER_OK", 20000);
+    await tui.waitForReplyAndTurnEnd("SECOND_ANSWER_OK", 20000);
     expect(gateway.titleRequests).toHaveLength(1);
     expect(gateway.titleRequests[0]!.body).toContain("refactor the renderer loop");
     expect(sessionTitles(root)).not.toContain(GENERATED_TITLE);
@@ -678,7 +908,7 @@ test.skipIf(SKIP_TMUX)("tui titles a session once, from its first prompt, when t
 }, 60_000);
 
 test.skipIf(SKIP_TMUX)("tui titles the next session after /new when the first session's title failed", async () => {
-  const root = createFixtureRoot("tui-new-after-failed-title", JSON.stringify({ statusLine: { session: true } }));
+  const root = createFixtureRoot("tui-new-after-failed-title", JSON.stringify({ status_line: { session: true } }));
   const gateway = startDynamicFakeGateway(_raw => fakeGatewayFinalText("MAIN_ANSWER_OK"), {
     models: [{ id: MAIN_MODEL, type: "language", tags: ["tool-use"] }],
     titleResponses: [unauthorized(), fakeGatewayFinalText(GENERATED_TITLE)],
@@ -694,7 +924,7 @@ test.skipIf(SKIP_TMUX)("tui titles the next session after /new when the first se
     });
     await tui.waitForStableComposer(15000);
     await tui.sendText(FIRST_PROMPT);
-    await tui.waitForText("MAIN_ANSWER_OK", 20000);
+    await tui.waitForReplyAndTurnEnd("MAIN_ANSWER_OK", 20000);
     await waitUntil(() => gateway.titleRequests.length === 1, "the first title request");
     await tui.sendText("/new");
     await tui.waitForStableComposer(15000);

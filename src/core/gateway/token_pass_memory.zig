@@ -242,15 +242,21 @@ const posix_symbols = @import("../shared/posix_symbols.zig");
 const mkfifo = posix_symbols.mkfifo;
 
 test "token pass memory: a saved-answers file reads and rewrites on fuzzed bytes" {
-    try std.testing.fuzz({}, fuzzSavedAnswers, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "{\"teams\":{\"0123456789abcdef0123456789abcdef\":\"has_pass\"}}",
-            "{\"teams\":{\"0123456789abcdef0123456789abcdef\":\"maybe\",\"x\":\"no_pass\"}}",
-            "{\"teams\":[]}",
-            "not json",
-            "\xff\x00{",
-        }) ++ @import("fuzz_corpus").token_pass_memory.*),
-    });
+    // Each body with the least answer (no pass) and with has_pass.
+    const tails: []const []const @import("fuzz_seed").Read = &.{ &.{}, &.{comptime @import("fuzz_seed").value(bool, true)} };
+    const seeds = @import("fuzz_seed").slicesThen(.{
+        "{\"teams\":{\"0123456789abcdef0123456789abcdef\":\"has_pass\"}}",
+        "{\"teams\":{\"0123456789abcdef0123456789abcdef\":\"maybe\",\"x\":\"no_pass\"}}",
+        "{\"teams\":[]}",
+        "not json",
+        "\xff\x00{",
+    }, tails);
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzSavedAnswers, &seeds);
+    try std.testing.fuzz({}, fuzzSavedAnswers, .{ .corpus = &(seeds ++ @import("fuzz_corpus").token_pass_memory.*) });
+}
+
+test "every saved input of the token_pass_memory fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").token_pass_memory);
 }
 
 fn fuzzSavedAnswers(_: void, smith: *std.testing.Smith) anyerror!void {

@@ -30,6 +30,12 @@ pub fn close() void {
     fx_steering_close();
 }
 
+/// Whether the host asked the running turn to stop at its next safe point
+/// (`turn.yield()`): the web core reads no ACP message while a prompt runs.
+pub fn yieldRequested() bool {
+    return fx_steering_yield() > 0;
+}
+
 /// The host's steering for the running turn: closed once the turn takes no
 /// more, as when the user cancels it, or how many steers wait for a boundary
 /// and whether one that cannot join the turn waits to run next.

@@ -293,13 +293,19 @@ fn fuzzChildStatus(_: void, smith: *std.testing.Smith) anyerror!void {
 }
 
 test "doctor child status parser tolerates arbitrary bytes" {
-    try std.testing.fuzz({}, fuzzChildStatus, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "{\"name\":\"a\",\"status\":\"ready\",\"error\":null,\"tools\":[{\"name\":\"x\"}]}",
-            "{\"status\":\"needs_login\",\"error\":\"sign in\"}",
-            "{\"status\":\"ready\"",
-            "[]",
-            "\xff\x00{",
-        }) ++ @import("fuzz_corpus").doctor_child_status.*),
-    });
+    // Each body fed a byte at a time, and with a first piece of 3 and of 16 bytes.
+    const tails: []const []const @import("fuzz_seed").Read = &.{ &.{}, &.{.{ .int = 3 }}, &.{.{ .int = 16 }} };
+    const seeds = @import("fuzz_seed").slicesThen(.{
+        "{\"name\":\"a\",\"status\":\"ready\",\"error\":null,\"tools\":[{\"name\":\"x\"}]}",
+        "{\"status\":\"needs_login\",\"error\":\"sign in\"}",
+        "{\"status\":\"ready\"",
+        "[]",
+        "\xff\x00{",
+    }, tails);
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzChildStatus, &seeds);
+    try std.testing.fuzz({}, fuzzChildStatus, .{ .corpus = &(seeds ++ @import("fuzz_corpus").doctor_child_status.*) });
+}
+
+test "every saved input of the doctor_child_status fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").doctor_child_status);
 }

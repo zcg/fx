@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const wasm = @import("wasm.zig");
 
@@ -190,7 +191,15 @@ fn unavailableSecretStoreInteractiveWrite(
     return false;
 }
 
-pub const ClipboardError = error{CopyFailed};
+/// A failed read is an error, never an empty clipboard: `readText` returns null
+/// only when the host has no reader or the read gave no text.
+pub const ClipboardError = error{
+    CopyFailed,
+    ReadFailed,
+    ReadTimedOut,
+    ReadTooLarge,
+    OutOfMemory,
+};
 
 pub const unavailable_clipboard = Clipboard{
     .copy_fn = copyUnavailable,
@@ -204,6 +213,10 @@ fn copy_file_unavailable(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8) Cl
     return false;
 }
 
+fn read_text_unavailable(_: ?*anyopaque, _: std.mem.Allocator) ClipboardError!?[]u8 {
+    return null;
+}
+
 pub const Clipboard = struct {
     context: ?*anyopaque = null,
     copy_fn: *const fn (
@@ -215,6 +228,10 @@ pub const Clipboard = struct {
         std.mem.Allocator,
         []const u8,
     ) ClipboardError!bool = copy_file_unavailable,
+    read_text_fn: *const fn (
+        ?*anyopaque,
+        std.mem.Allocator,
+    ) ClipboardError!?[]u8 = read_text_unavailable,
 
     /// Borrows `text` for this call. The caller retains ownership. Returns
     /// `false` when the host has no clipboard implementation.
@@ -233,6 +250,17 @@ pub const Clipboard = struct {
         path: []const u8,
     ) ClipboardError!bool {
         return self.copy_file_fn(self.context, alloc, path);
+    }
+
+    /// Returns the clipboard text, owned by the caller. Returns null when the host
+    /// has no clipboard reader, or when the read worked and found no text (the
+    /// native host maps xclip's "target STRING not available" to this). A failed
+    /// read returns an error instead, so it is never taken for an empty clipboard.
+    pub fn readText(
+        self: Clipboard,
+        alloc: std.mem.Allocator,
+    ) ClipboardError!?[]u8 {
+        return self.read_text_fn(self.context, alloc);
     }
 };
 
@@ -287,7 +315,7 @@ pub fn operatingSystemText(alloc: std.mem.Allocator) std.mem.Allocator.Error![]u
     const sysname = std.mem.sliceTo(&uts.sysname, 0);
     const release = std.mem.sliceTo(&uts.release, 0);
     if (release.len == 0) return alloc.dupe(u8, sysname);
-    return alloc.print("{s} {s}", .{ sysname, release });
+    return fmt_rt.allocPrint(alloc, "{s} {s}", .{ sysname, release });
 }
 
 test "terminal title forwards borrowed label bytes and clear" {

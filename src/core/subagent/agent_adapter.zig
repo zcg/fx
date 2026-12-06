@@ -4,9 +4,11 @@ const agent_steps = @import("../config/agent_steps.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const skill_invocation = @import("../skills/skill_invocation.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
+const runtime_lifecycle = @import("../agent/runtime/lifecycle.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
+const oauth_transport = @import("../auth/oauth_transport.zig");
 const secret = @import("../auth/secret.zig");
 const model_provider = @import("../config/model_provider.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
@@ -39,6 +41,10 @@ const authority_mod = @import("authority.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const tool_host = @import("tool_host.zig");
 const child_state = @import("child_state.zig");
+const turn_capture = @import("../workspace/turn_capture.zig");
+const permission_request = @import("../permissions/permission_request.zig");
+const mcp_call_capability = @import("../tooling/mcp_call_capability.zig");
+const mcp_call_bridge = @import("../mcp_host/mcp_call_bridge.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -68,7 +74,7 @@ pub const Config = struct {
     model_prompt_overlay: ?[]const u8 = null,
     skill_catalog: skill_invocation.Catalog = .{ .skills = &.{} },
     /// The built-in tools the parent offers through toolbox; the child offers
-    /// the same.
+    /// those of them its profile allows.
     toolbox_behind: []const []const u8 = &toolbox.default_behind,
     advertised_tool_names: []const []const u8 = &.{},
     advertised_functions: []const model_tool_schema.FunctionSchema = &.{},
@@ -77,6 +83,13 @@ pub const Config = struct {
     context_enabled: bool,
     project_context: []const u8 = "",
     lifecycle_view: hooks.RuntimeView = hooks.RuntimeView.empty(),
+    /// The parent's capture target while `experimental.workspace_capture` is
+    /// on; the child's own session receives its captures (D98).
+    workspace_capture: ?turn_capture.Target = null,
+    /// The parent's hooks runtime, or null when hooks run nowhere on this surface.
+    user_hooks: ?*runtime_lifecycle.UserHooksRuntime = null,
+    /// Whether only hooks a person trusted may run here. Always true in production; the default is the safe value.
+    hooks_trust_required: bool = true,
 };
 
 const Context = struct {
@@ -89,6 +102,12 @@ const Context = struct {
     output_tokens: u64 = 0,
     turn_outcome: ?types.TurnPresentationOutcome = null,
     refreshed_credential: ?credentials.Credential = null,
+    /// Guards the sign-in in `config.tool_context`, which a refresh on the
+    /// run's thread replaces while a command's `fx mcp call` reads it.
+    credential_mutex: std.Io.Mutex = .init,
+    /// This run as the agent its commands' `fx mcp call` acts for, or 0
+    /// where no bridge exists (`McpCallRun`).
+    mcp_call: McpCallRun = .{},
 
     fn toolContext(self: *Context) tool_runtime.Context {
         var result = self.config.tool_context;
@@ -102,17 +121,15 @@ const Context = struct {
         result.permission_state_override = &self.admission.permission_state;
         result.advertised_dynamic_tool_names = self.admission.integration_names;
         result.mcp_access = if (self.admission.mcp_view) |*view|
-            .{ .scoped = .{
-                .captured = view,
-                .admission_authority_generation = self.admission.authority_generation,
-                .live = .{ .context = self, .resolve_fn = resolveLiveMcpView },
-            } }
+            .{ .scoped = .{ .captured = view } }
         else
             .disabled;
         result.subagent_host = self.config.host;
         result.subagent_caller_id = self.turn.child_id;
         result.session_child_capability = self.turn.childCapability() catch null;
         result.interactive = false;
+        result.questions_go_to_parent = true;
+        result.remote_setup_allowed = false;
         result.output_chunk_ctx = self;
         result.on_output_chunk = pushLiveOutputChunk;
         // A child's tool calls are no rows of the parent's, so neither are
@@ -132,16 +149,99 @@ const Context = struct {
             .session_id = self.turn.child_id,
             .subagent_id = self.subagent_id,
         };
+        // Every child of this engine is in the one host of the chat's agent
+        // (`subagent_host` above), so its own name is its whole path.
+        result.program_identity = .{
+            .session_id = self.config.tool_context.programIdentity().session_id,
+            .agent = self.turn.child_name,
+        };
+        result.agent_trace = .{ .kind = .subagent, .parent_session_id = self.admission.parent_id };
+        // Never the parent's: the child's commands act for the child.
+        result.mcp_call_agent = if (self.mcp_call.id != 0)
+            .{ .context = @ptrCast(self), .id = self.mcp_call.id, .open_fn = openMcpCall }
+        else
+            null;
         return result;
     }
+};
 
-    fn resolveLiveMcpView(
+/// A subagent's run outside the terminal app, as the agent its commands'
+/// `fx mcp call` acts for. The child is checked by its parent only inside a
+/// run, whose context lives as long as the run, so each run is an agent of
+/// its own: during it, a command's call is checked as the child's own direct
+/// call then, and asks the parent as such a call does; when it ends, the
+/// bridge lets the calls of its commands go, and a later call is refused.
+const McpCallRun = struct {
+    id: u32 = 0,
+    /// Set when the run ends, before the bridge hears it.
+    ended: std.atomic.Value(bool) = .init(false),
+    /// Requests that ask the parent now.
+    asking: std.atomic.Value(u32) = .init(0),
+
+    fn start(self: *McpCallRun) void {
+        if (comptime !mcp_call_bridge.supported) return;
+        self.id = mcp_call_capability.nextAgentId();
+    }
+
+    /// The run ends: a request that asks the parent hears no answer, and this
+    /// returns once no request of the run's commands uses the run.
+    fn end(self: *McpCallRun, turn: *execution.TurnContext) void {
+        if (comptime !mcp_call_bridge.supported) return;
+        if (self.id == 0) return;
+        self.ended.store(true, .seq_cst);
+        if (self.asking.load(.seq_cst) > 0) {
+            debug_trace.logf("mcp-call", "subagent run ended while a command's fx mcp call asked its parent; the question is dropped dropped=bridge_approval", .{});
+            // The run's own work is done, and the run's worker ends with it.
+            // A hosted run's worker is the app's child agent's, which the
+            // app's own end of the agent stops.
+            if (turn.hosted_worker == null) turn.worker.requestStop();
+        }
+        mcp_call_bridge.agentEnded(self.id);
+    }
+};
+
+/// Runs on a bridge thread: one request's check and call, built from the
+/// run's context now, with its own copy of the sign-in.
+fn openMcpCall(raw: *anyopaque, arena: Allocator, opening: mcp_call_capability.Opening) anyerror!mcp_call_capability.Capability {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    if (context.mcp_call.ended.load(.seq_cst)) return error.AgentEnded;
+    var ctx = blk: {
+        context.credential_mutex.lockUncancelable(io_mod.getIo());
+        defer context.credential_mutex.unlock(io_mod.getIo());
+        var ctx = context.toolContext();
+        ctx.api_key = try arena.dupe(u8, ctx.api_key);
+        ctx.gateway_team = if (ctx.gateway_team) |team| try arena.dupe(u8, team) else null;
+        ctx.account_id = if (ctx.account_id) |id| try arena.dupe(u8, id) else null;
+        break :blk ctx;
+    };
+    // Its prompts go to the parent, as the child's own direct calls' do.
+    const asker = try arena.create(RunAsker);
+    asker.* = .{ .context = context };
+    ctx.permission_prompter = .{ .context = @ptrCast(asker), .request_fn = RunAsker.request };
+    // No command of its own, and no part of the run's cancel.
+    ctx.mcp_call_agent = null;
+    ctx.cancel_flag = null;
+    return tool_runtime.openBridgeRequest(arena, .{ .ctx = ctx }, opening);
+}
+
+/// The child's prompter, which a run's end can stop (`McpCallRun.end`).
+const RunAsker = struct {
+    context: *Context,
+
+    fn request(
         raw: *anyopaque,
         alloc: Allocator,
-    ) !tool_mcp_runtime.ResolvedLiveView {
-        const self: *Context = @ptrCast(@alignCast(raw));
-        var authority = try self.turn.resolveLiveAuthority(alloc);
-        return execution.liveMcpViewFrom(alloc, &authority);
+        request_value: permission_request.PermissionRequest,
+        call: types.ToolCall,
+        review: ?*const diff_mod.FileReview,
+        grants: ?[]const types.PermissionGrant,
+    ) anyerror!permission_request.OwnedPermissionResponse {
+        const self: *RunAsker = @ptrCast(@alignCast(raw));
+        const bridge_run = &self.context.mcp_call;
+        _ = bridge_run.asking.fetchAdd(1, .seq_cst);
+        defer _ = bridge_run.asking.fetchSub(1, .seq_cst);
+        if (bridge_run.ended.load(.seq_cst)) return error.PermissionPromptUnavailable;
+        return self.context.turn.permissionPrompter().request(alloc, request_value, call, review, grants);
     }
 };
 
@@ -166,14 +266,21 @@ pub fn run(
         admission.provider,
         config.tool_context.credential_source,
     )) {
+        // The child's cancel ends its refresh before the refresh sends.
+        var transport: oauth_transport.Cancellable = .{
+            .inner = config.tool_context.oauth_transport,
+            .cancel_flag = cancel,
+            .cancel_until_sent = true,
+        };
         routed_credential = auth_runtime.prepareCredential(
             turn.alloc,
-            config.tool_context.oauth_transport,
+            transport.provider(),
             config.tool_context.secret_store,
             admission.provider,
             config.tool_context.credential_source,
         ) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (err == error.Cancelled) return error.Cancelled;
             turn.setFailureDiagnostic("model_credential_resolution_failed", @errorName(err));
             return error.ProviderFailed;
         };
@@ -220,7 +327,16 @@ pub fn run(
         .cancel = cancel,
         .subagent_id = trace_context.subagent_id,
     };
+    // The parent's runtime outlives this frame, as the one `fx acp` holds does, so a command this run
+    // yielded must not call back into `context` after return.
     defer if (context.refreshed_credential) |*credential| credential.deinit(turn.alloc);
+    // Declared after the deinit above, so it runs first: no field of `context` changes before it is detached.
+    defer if (routed_config.tool_context.managed_executions) |runtime| runtime.detachOutputContext(@ptrCast(&context));
+    context.mcp_call.start();
+    // Declared last, so it runs first: the calls of the run's commands use `context`.
+    defer context.mcp_call.end(turn);
+    turn.workspace_capture = config.workspace_capture;
+    turn.capture_cancel = cancel;
     turn.beginTurn() catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         turn.setFailureDiagnostic("turn_open_failed", @errorName(err));
@@ -229,31 +345,30 @@ pub fn run(
     // The child has done work in this run, whatever its replies report: the
     // run's `subagents` result lists it (`usage_ledger.zig`).
     if (turn.child_id) |child_id| try config.host.noteChildTurnStarted(child_id, turn.child_name);
-    const history = turn.sessionRuntime().snapshotHistory(arena) catch return error.OutOfMemory;
+    const history = try turn.sessionRuntime().snapshotHistory(arena);
     const prompt = worker_runtime.QueuedPrompt{
         .turn_id = trace_context.turn_id,
-        .prompt = arena.dupe(u8, message.content) catch return error.OutOfMemory,
+        // The parent's message opens the child's turn. The child trusts only
+        // the user's words the parent passes down in the config below.
+        .author = .parent,
+        .prompt = try arena.dupe(u8, message.content),
         .images = &.{},
-        .model = arena.dupe(u8, admission.model) catch return error.OutOfMemory,
+        .model = try arena.dupe(u8, admission.model),
         .provider = admission.provider,
-        .api_key = arena.dupe(u8, routed_config.tool_context.api_key) catch return error.OutOfMemory,
+        .api_key = try arena.dupe(u8, routed_config.tool_context.api_key),
         .gateway_team = if (routed_config.tool_context.gateway_team) |team|
-            arena.dupe(u8, team) catch return error.OutOfMemory
+            try arena.dupe(u8, team)
         else
             null,
         .credential_source = routed_config.tool_context.credential_source,
         .account_id = if (routed_config.tool_context.account_id) |account_id|
-            arena.dupe(u8, account_id) catch return error.OutOfMemory
+            try arena.dupe(u8, account_id)
         else
             null,
         .permission_mode = admission.permission_mode,
         .history = history,
         .unversioned_history_count = turn.sessionRuntime().unversionedHistoryEnd(),
-        .root_user_intent_context = if (message.root_user_intent_context.len > 0)
-            arena.dupe(u8, message.root_user_intent_context) catch return error.OutOfMemory
-        else
-            &.{},
-        .grants = types.dupePermissionGrantSlice(arena, admission.grants) catch return error.OutOfMemory,
+        .grants = try types.dupePermissionGrantSlice(arena, admission.grants),
         .agent_settings = .{
             .max_tool_result_bytes = config.tool_context.max_tool_result_bytes,
             .auto_compact_percent = config.tool_context.auto_compact_percent,
@@ -281,15 +396,23 @@ pub fn run(
         config.tool_context.tool_registry,
         .{ .profile = .{ .value = profile, .behind = config.toolbox_behind } },
     );
+    // Its toolbox lists, finds, and opens only the tools behind it that the
+    // profile allows, as it is sent only those it allows directly.
+    const child_behind = try childToolNames(
+        arena,
+        config.toolbox_behind,
+        config.tool_context.tool_registry,
+        .{ .profile = .{ .value = profile, .behind = config.toolbox_behind } },
+    );
     // This engine never gives a child subagents of its own, so main
     // started every child it runs.
-    const child_system_prompt = childSystemPrompt(
+    const child_system_prompt = try childSystemPrompt(
         arena,
         profile,
         config.system_prompt,
         .{ .name = turn.child_name orelse turn.child_id orelse "subagent", .parent = profiles.main_name },
         message.system_prompt_overlay,
-    ) catch return error.OutOfMemory;
+    );
     debug_trace.eventf(
         "subagent",
         "trace_identity",
@@ -319,12 +442,20 @@ pub fn run(
                 .subagent_id = trace_context.subagent_id,
             },
             .outcome_allocator = turn.alloc,
+            .user_hooks = config.user_hooks,
+            .trust_required = config.hooks_trust_required,
+            .parent_session_id = admission.parent_id,
+            // The same chat and name as the child's programs get (`Context.toolContext`).
+            .program_identity = .{
+                .session_id = config.tool_context.programIdentity().session_id,
+                .agent = turn.child_name,
+            },
         },
         .{
             .system_prompt = child_system_prompt,
             .model_prompt_overlay = config.model_prompt_overlay,
             .skill_catalog = config.skill_catalog,
-            .toolbox_behind = config.toolbox_behind,
+            .toolbox_behind = child_behind,
             .toolbox_mcp_servers = try viewServerNames(
                 arena_for_toolbox,
                 if (admission.mcp_view) |*view| view else null,
@@ -348,7 +479,7 @@ pub fn run(
             .workspace_root = config.tool_context.workspace_root,
             .access_scope = config.tool_context.access_scope,
             .origin = .subagent,
-            .root_user_intent_context = prompt.root_user_intent_context,
+            .root_user_intent_context = message.root_user_intent_context,
             .root_user_messages = message.root_user_messages,
             .root_user_evidence_complete = message.root_user_evidence_complete,
             .session_child_capability = turn.childCapability() catch null,
@@ -544,13 +675,14 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .tool_activity_recorder = context.turn.toolActivityRecorder(),
         .append_runtime_context = appendRuntimeContext,
         .append_static_context = appendStaticContext,
-        .validate_tool_call = validateToolCall,
+        .validate_tool_call_texts = validateToolCallTexts,
         .snapshot_mcp_definition = snapshotMcpDefinition,
         .check_tool_availability = checkToolAvailability,
         .resolve_unselected_mcp_tool = resolveUnselectedMcpTool,
         .request_tool_permission = requestToolPermission,
         .request_prepared_file_mutation_permission = requestPreparedFileMutationPermission,
         .resolve_tool_action_display_target = resolveToolActionDisplayTarget,
+        .resolve_command_placement = resolveCommandPlacement,
         .describe_tool_action = describeToolAction,
         .describe_tool_action_completed = describeToolAction,
         .describe_tool_action_denied = describeToolActionDenied,
@@ -558,6 +690,8 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .propagate_history_turn = propagateHistoryTurn,
+        .start_workspace_capture = if (context.turn.capturesWorkspace()) startWorkspaceCapture else null,
+        .reach_workspace = if (context.turn.capturesWorkspace()) reachWorkspace else null,
         .commit_context_compaction = .{ .commit = commitContextCompaction },
         .propagate_grant = discardGrant,
         .push_event = pushLiveEvent,
@@ -566,6 +700,7 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .push_diff_block = pushLiveDiff,
         .push_system_notice = pushLiveNotice,
         .push_route_recovery_status = pushLiveRouteRecoveryStatus,
+        .save_route_recovery_status = saveRouteRecoveryStatus,
         .push_command_output_complete = pushLiveCommandOutputComplete,
         .push_http_error = captureHttpError,
         .refresh_gateway_credential = refreshGatewayCredential,
@@ -573,6 +708,16 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .report_usage = reportUsage,
         .record_usage = recordUsage,
     };
+}
+
+fn startWorkspaceCapture(raw: *anyopaque, fresh: bool, step: agent_runtime.AgentRuntimeDeps.WorkspaceCaptureStep) void {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    context.turn.startWorkspaceCapture(fresh, step);
+}
+
+fn reachWorkspace(raw: *anyopaque, dir: []const u8, tool_name: []const u8) void {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    context.turn.reachWorkspace(dir, tool_name);
 }
 
 fn availableModelCapabilities(raw: *anyopaque, model: []const u8) model_capabilities.Capabilities {
@@ -670,7 +815,7 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
                 .on_output_chunk = Fixture.output,
                 .cancel_flag = &parent_cancel,
             },
-            .provider_set = .{ .gateway = .{ .model_catalog = .{ .context = &fixture, .fetch_fn = Fixture.fetch } }, .codex = .{}, .grok = .{} },
+            .provider_set = .{ .gateway = .{ .model_catalog = .{ .context = &fixture, .fetch_fn = Fixture.fetch } }, .codex = .{}, .grok = .{}, .google = .{} },
             .system_prompt = "",
             .context_registry = registry,
             .context_enabled = false,
@@ -681,6 +826,8 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
         .subagent_id = 1,
     };
     const deps = runtimeDeps(&context);
+    // A child's tool context never starts remote setup (spec U2).
+    try std.testing.expect(!context.toolContext().remote_setup_allowed);
     const fallback = model_capabilities.capabilitiesForModel("legacy-fast");
     try model_capabilities.expectCapabilitiesEqualForTest(fallback, deps.available_model_capabilities(deps.ctx, "legacy-fast"));
     try model_capabilities.expectCapabilitiesEqualForTest(fallback, try deps.resolve_model_capabilities(deps.ctx, alloc, "legacy-fast"));
@@ -732,8 +879,13 @@ fn refreshGatewayCredential(
         debug_trace.logf("auth", "credential refresh skipped source={t} reason=verified_recently", .{source});
         return null;
     }
+    var transport: oauth_transport.Cancellable = .{
+        .inner = context.config.tool_context.oauth_transport,
+        .cancel_flag = context.cancel,
+        .cancel_until_sent = true,
+    };
     var refreshed = (try auth_runtime.refreshCredentialForAccount(
-        context.config.tool_context.oauth_transport,
+        transport.provider(),
         context.turn.alloc,
         source,
         mode,
@@ -756,6 +908,9 @@ fn refreshGatewayCredential(
 
     const worker_token = try alloc.dupe(u8, refreshed.token);
     errdefer secret.zeroAndFree(alloc, worker_token);
+    // A command's `fx mcp call` copies the sign-in under this lock.
+    context.credential_mutex.lockUncancelable(io_mod.getIo());
+    defer context.credential_mutex.unlock(io_mod.getIo());
     if (context.refreshed_credential) |*current| current.deinit(context.turn.alloc);
     context.refreshed_credential = refreshed;
     refreshed.token = &.{};
@@ -778,15 +933,22 @@ fn optionalCredentialFieldEqual(left: ?[]const u8, right: ?[]const u8) bool {
 
 fn finalizeTurn(
     raw: *anyopaque,
-    _: u64,
+    turn_id: u64,
     outcome: types.TurnPresentationOutcome,
-    _: ?types.ProviderCompletionDisposition,
+    disposition: ?types.ProviderCompletionDisposition,
 ) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     context.turn_outcome = outcome;
+    // The parent hears why, such as a reply cut off at the output limit, in
+    // place of `agent_turn_failed`; a failure set earlier stays first.
+    if (context.turn.failureDiagnostic() == null) {
+        if (types.turnFailureFor(.{ .turn_id = turn_id, .outcome = outcome, .disposition = disposition })) |failure| {
+            context.turn.failure_diagnostic = failure;
+        }
+    }
 }
 
-fn appendRuntimeContext(raw: *anyopaque, arena: Allocator, messages: *std.ArrayList(types.ChatMessage)) !void {
+fn appendRuntimeContext(raw: *anyopaque, arena: Allocator, model: []const u8, messages: *std.ArrayList(types.ChatMessage)) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     const tool_ctx = context.toolContext();
     try context.config.context_registry.appendDefaultTransient(.{
@@ -794,6 +956,7 @@ fn appendRuntimeContext(raw: *anyopaque, arena: Allocator, messages: *std.ArrayL
         .access_scope = tool_ctx.access_scope,
         .interactive = false,
         .permission_mode = context.admission.permission_mode,
+        .model = model,
     }, arena, messages);
 }
 
@@ -828,18 +991,8 @@ test "a subagent's toolbox lists every server in its captured view" {
     defer arena_state.deinit();
     var servers = [_]mcp_access.ServerIdentity{ .{
         .name = @constCast("chrome-devtools"),
-        .source = .profile,
-        .scope = .profile,
-        .connection_generation = 1,
-        .catalog_generation = 2,
-        .auth_generation = 3,
     }, .{
         .name = @constCast("later"),
-        .source = .profile,
-        .scope = .profile,
-        .connection_generation = 0,
-        .catalog_generation = 0,
-        .auth_generation = 0,
     } };
     const view = mcp_access.View{
         .runtime_generation = 1,
@@ -882,9 +1035,9 @@ fn snapshotMcpDefinition(raw: *anyopaque, arena: Allocator, name: []const u8, kn
     return tool_runtime.snapshotMcpDefinition(context.toolContext(), arena, name, known);
 }
 
-fn validateToolCall(raw: *anyopaque, arena: Allocator, call: types.ToolCall) !agent_runtime.ToolCallValidationResult {
+fn validateToolCallTexts(raw: *anyopaque, arena: Allocator, call: types.ToolCall) !agent_runtime.ToolCallValidationTexts {
     const context: *Context = @ptrCast(@alignCast(raw));
-    return tool_runtime.validateToolCall(context.toolContext(), arena, call);
+    return tool_runtime.validateToolCallTexts(context.toolContext(), arena, call);
 }
 
 /// An MCP tool the child's request didn't send, for a toolbox run that carries
@@ -975,6 +1128,7 @@ fn describeToolAction(raw: *anyopaque, arena: Allocator, call: types.ToolCall, f
         .call = call,
         .workspace_root = context.config.tool_context.workspace_root,
         .display_target = file_path,
+        .command_placement = call.command_placement,
     });
 }
 
@@ -988,6 +1142,11 @@ fn resolveToolActionDisplayTarget(raw: *anyopaque, arena: Allocator, call: types
         context.config.tool_context.managed_executions,
         call,
     );
+}
+
+fn resolveCommandPlacement(raw: *anyopaque, arena: Allocator, call: types.ToolCall) !?types.CommandPlacement {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    return tool_admission.runCommandPlacement(context.toolContext().admissionInput(), arena, call);
 }
 
 fn describeToolActionDenied(raw: *anyopaque, arena: Allocator, call: types.ToolCall, file_path: ?[]const u8, label: []const u8, dynamic_names: []const []const u8) ![]const u8 {
@@ -1050,6 +1209,15 @@ fn recordUsage(raw: *anyopaque, usage: types.Usage) !void {
     try child.recordUsage(usage);
 }
 
+/// Saves a recovery status in the child's own log, as the root saves its
+/// own (`model_recovery`).
+fn saveRouteRecoveryStatus(raw: *anyopaque, status: types.RouteRecoveryStatus) !void {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    // A hosted run has no session here; its own agent saves its statuses.
+    const child = context.turn.child orelse return;
+    try child.saveModelRecovery(status);
+}
+
 fn publishCommittedFileHandoff(_: *anyopaque, _: file_mutation.CommittedFileHandoff) agent_runtime.SecondaryPublicationReport {
     return .{ .diff = .skipped, .tracker = .skipped };
 }
@@ -1058,7 +1226,7 @@ fn formatToolExecutionError(_: *anyopaque, arena: Allocator, tool_name: []const 
     return tool_result_errors.formatToolExecutionErrorJson(arena, tool_name, err);
 }
 
-fn discardGrant(_: *anyopaque, _: []const u8, _: []const u8) !void {}
+fn discardGrant(_: *anyopaque, _: []const u8, _: []const u8, _: u64) !void {}
 fn pushLiveText(raw: *anyopaque, emission: agent_runtime.TextEmission) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     switch (emission) {
@@ -1066,7 +1234,7 @@ fn pushLiveText(raw: *anyopaque, emission: agent_runtime.TextEmission) !void {
         .assistant_source => {},
         .assistant_rendered => |text| context.turn.appendLiveText(text),
         .assistant_restarted => |text| context.turn.appendLiveText(text),
-        .operational => |text| context.turn.appendLiveText(text),
+        .operational, .turn_failure, .saved_reply => |text| context.turn.appendLiveText(text),
     }
 }
 fn pushLiveNotice(raw: *anyopaque, text: []const u8) !void {
@@ -1084,8 +1252,8 @@ fn pushLiveToolLifecycle(
 }
 
 /// Keeps the turn's current call, with the label its own rows use, for the
-/// parent's status and agent list, and relays a shell command that crossed
-/// the quiet limit to the parent (`Runtime.noteChildQuiet`).
+/// parent's status, and relays a shell command that crossed the quiet limit
+/// to the parent (`Runtime.noteChildQuiet`).
 fn noteCallActivity(context: *Context, event: types.ToolLifecycleEvent) void {
     switch (event) {
         .authoritative_started => |started| {
@@ -1205,4 +1373,395 @@ test "a profile that replaces the system prompt still leaves a child its role" {
     try std.testing.expect(std.mem.startsWith(u8, prompt, "Review only.\n\n<subagent_role>\n"));
     try std.testing.expect(std.mem.find(u8, prompt, "You are the subagent \"helper\", started by \"lead\".") != null);
     try std.testing.expect(std.mem.find(u8, prompt, "base prompt") == null);
+}
+
+test "a yielded command that prints after its subagent's run returns never reaches the run's context" {
+    const agent_stream = @import("../agent/stream_provider.zig");
+    const authority = @import("authority.zig");
+    const builtin_tools = @import("../../builtins/tools.zig");
+    const managed_execution = @import("../execution/managed_execution.zig");
+    const Hooks = struct {
+        fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
+            return authority.HostAuthority.capture(alloc, &.{"shell"}, &.{}, .{}, &.{});
+        }
+        fn output(_: *anyopaque, _: ?types.ToolLifecycleId, _: command_output_content.Stream, _: []const u8) anyerror!void {}
+    };
+    // The model's first reply calls shell; once that call yields, its second reply ends the turn.
+    const YieldingModel = struct {
+        managed: *managed_execution.Runtime,
+        call: types.ToolCall,
+        captured: ?*anyopaque = null,
+        turns: usize = 0,
+
+        fn stream(raw: ?*anyopaque, _: Allocator, request: agent_stream.ModelRequest) anyerror!agent_stream.Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            self.turns += 1;
+            if (self.turns == 1) {
+                return .{ .completed = .{
+                    .completion = .{
+                        .content = "",
+                        .tool_calls = (&self.call)[0..1],
+                        .finish_reason = .tool_calls,
+                    },
+                } };
+            }
+            // The command has yielded and still waits for the gate file, so it is the run's output target now.
+            self.captured = commandOutputTarget(self.managed) orelse return error.TestNoCommandTarget;
+            try std.testing.expect(self.managed.commandRunningForOutputContext(self.captured.?, self.call.id));
+            return .{ .completed = .{
+                .completion = .{
+                    .content = "done",
+                    .finish_reason = .stop,
+                },
+            } };
+        }
+
+        fn commandOutputTarget(managed: *managed_execution.Runtime) ?*anyopaque {
+            const io = io_mod.getIo();
+            managed.mutex.lockUncancelable(io);
+            defer managed.mutex.unlock(io);
+            for (managed.entries) |slot| {
+                const entry = slot orelse continue;
+                entry.output_mutex.lockUncancelable(io);
+                defer entry.output_mutex.unlock(io);
+                if (entry.output_chunk_ctx) |target| return target;
+            }
+            return null;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "w");
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "w");
+    defer alloc.free(dir);
+    const gate = try std.Io.Dir.path.join(arena, &.{ dir, "gate" });
+    // The command prints only after the test makes the gate file, which is after run returns.
+    const command = try arena.print(
+        "PATH=/usr/bin:/bin; until [ -f '{s}' ]; do sleep 0.05; done; printf 'LATE-OUTPUT\\n'",
+        .{gate},
+    );
+    var arguments: std.Io.Writer.Allocating = .init(arena);
+    try arguments.writer.writeAll("{\"action\":\"run\",\"yield_time_ms\":100,\"timeout_ms\":30000,\"command\":");
+    try std.json.Stringify.value(command, .{}, &arguments.writer);
+    try arguments.writer.writeAll("}");
+    const call: types.ToolCall = .{
+        .id = "shell-yield",
+        .name = "shell",
+        .arguments_json = try arguments.toOwnedSlice(),
+    };
+
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const host = try tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = Hooks.resolve }, .{});
+    defer host.deinit();
+    const session_adapter = @import("../session/session_adapter.zig");
+    const child = try session_adapter.Session.openChild(alloc, &parent.store, parent.parent.id(), "yielding-child", parent.home, parent.seed(""));
+    defer child.close();
+    var turn = try execution.TurnContext.init(alloc, child, 0);
+    defer turn.deinit();
+    turn.active_work_id = "work-yield";
+    const store = parent.stateStore();
+    var child_registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer child_registry.deinit(alloc);
+    var work = child_state.ActiveWork{
+        .id = try alloc.dupe(u8, "work-yield"),
+        .message = try alloc.dupe(u8, "run the command"),
+        .permission_mode = .yolo,
+        .created_at_ms = 1,
+    };
+    defer work.deinit(alloc);
+    try child_registry.appendPersistent(alloc, "yielding-child", "worker", "", work);
+    try store.save(alloc, child_registry);
+    var resolver = authority.Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{ .resolve_fn = Hooks.resolve },
+    };
+    turn.live_authority = &resolver;
+    turn.child_id = "yielding-child";
+    var admission = try domain.captureAdmission(alloc, .{
+        .parent_id = parent.parent.id(),
+        .source_id = parent.parent.id(),
+        .model = "parent-model",
+        .effort = .auto,
+        .permission_mode = .yolo,
+    });
+    defer admission.deinit(alloc);
+    // The parent's runtime outlives this run, as the one `fx acp` holds does.
+    var managed = managed_execution.Runtime.init(alloc);
+    defer managed.deinit();
+
+    var model = YieldingModel{ .managed = &managed, .call = call };
+    var cancel = std.atomic.Value(bool).init(false);
+    var parent_cancel = std.atomic.Value(bool).init(false);
+    const registry = context_contract.Registry{ .default_provider = context_contract.empty_provider };
+    const config = Config{
+        .host = host,
+        .tool_context = .{
+            .workspace_root = dir,
+            .ignored_list_entries = &.{},
+            .max_list_entries = 100,
+            .max_read_file_bytes = 65536,
+            .max_read_file_lines = 400,
+            .max_read_file_line_len = 2000,
+            .max_command_output_bytes = 65536,
+            .api_key = "",
+            .model = "parent-model",
+            .provider = .gateway,
+            .credential_source = .host_managed,
+            .gateway_retry_count = 1,
+            .gateway_chat_url = "",
+            .agent_step_limit = 8,
+            .permission_mode = .yolo,
+            .permission_grants = &.{},
+            .permission_rules = .{},
+            .worker = turn.workerRuntime(),
+            .session = turn.sessionRuntime(),
+            .context_registry = registry,
+            .tool_registry = builtin_tools.registry,
+            .managed_executions = &managed,
+            .output_chunk_ctx = undefined,
+            .on_output_chunk = Hooks.output,
+            .cancel_flag = &parent_cancel,
+        },
+        .provider_set = .{
+            .gateway = .{ .agent_stream = .{ .context = &model, .stream_fn = YieldingModel.stream } },
+            .codex = .{},
+            .grok = .{},
+            .google = .{},
+        },
+        .system_prompt = "",
+        .advertised_tool_names = &.{"shell"},
+        .context_registry = registry,
+        .context_enabled = false,
+    };
+    const message: domain.QueuedMessage = .{
+        .id = @constCast("yield-message"),
+        .source_id = @constCast("parent"),
+        .content = @constCast("run the command"),
+        .created_at_ms = 0,
+    };
+
+    const outcome = try run(config, &turn, message, admission, &cancel);
+    try std.testing.expectEqual(execution.RunOutcome.completed, outcome);
+    const captured = model.captured orelse return error.TestNoCommandTarget;
+    // The command still runs, because the gate file does not exist yet, but run's detach already unbound it.
+    const bound_to_run_context = managed.commandRunningForOutputContext(captured, call.id);
+    try std.testing.expect(!bound_to_run_context);
+
+    // Read the execution while the command waits for the gate file: `list` skips an entry that has ended.
+    const items = try managed.list(arena);
+    try std.testing.expectEqual(@as(usize, 1), items.len);
+    var gate_file = try tmp.dir.createFile(io_mod.getIo(), "w/gate", .{});
+    gate_file.close(io_mod.getIo());
+    var finished = try managed.wait(alloc, items[0].execution_id, 30_000, null);
+    defer finished.deinit(alloc);
+    try std.testing.expect(std.meta.activeTag(finished.snapshot.state) == .completed);
+    try std.testing.expect(std.mem.find(u8, finished.snapshot.output_delta, "LATE-OUTPUT") != null);
+}
+
+test "a cancel during a child's expired Codex login refresh ends the run as a cancel" {
+    const authority = @import("authority.zig");
+    const profile_paths = @import("../shared/profile_paths.zig");
+    const stored_login_testing = @import("../auth/stored_login_testing.zig");
+    const builtin_tools = @import("../../builtins/tools.zig");
+    const Hooks = struct {
+        fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
+            return authority.HostAuthority.capture(alloc, &.{}, &.{}, .{}, &.{});
+        }
+        /// Sets the child's cancel while the refresh waits before its send, as
+        /// a Ctrl-C does, and ends the refresh through its gate.
+        fn execute(raw: ?*anyopaque, _: Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+            const cancel: *std.atomic.Value(bool) = @ptrCast(@alignCast(raw.?));
+            const gate = request.send_gate orelse return error.TestUnexpectedResult;
+            cancel.store(true, .seq_cst);
+            if (gate.cancelBeforeSend()) return error.Cancelled;
+            return error.TestUnexpectedResult;
+        }
+        fn output(_: *anyopaque, _: ?types.ToolLifecycleId, _: command_output_content.Stream, _: []const u8) anyerror!void {}
+    };
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = ".fx/" ++ profile_paths.chatgpt_auth_file_name,
+        .data = "{\"version\":1,\"access_token\":\"expired-access\",\"refresh_token\":\"saved-refresh\",\"expires_at_ms\":1,\"account_id\":\"acct_fixture\"}",
+        .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
+    });
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const host = try tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = Hooks.resolve }, .{});
+    defer host.deinit();
+    const child = try parent.openChild("cancelled-refresh-child", &.{});
+    defer child.close();
+    var turn = try execution.TurnContext.init(alloc, child, 0);
+    defer turn.deinit();
+    var admission = try domain.captureAdmission(alloc, .{
+        .parent_id = parent.parent.id(),
+        .source_id = parent.parent.id(),
+        .model = "gpt-5.4-mini",
+        .effort = .auto,
+        .permission_mode = .yolo,
+        .provider = .codex,
+    });
+    defer admission.deinit(alloc);
+    var cancel = std.atomic.Value(bool).init(false);
+    var parent_cancel = std.atomic.Value(bool).init(false);
+    const registry = context_contract.Registry{ .default_provider = context_contract.empty_provider };
+    const config = Config{
+        .host = host,
+        .tool_context = .{
+            .workspace_root = "/tmp/workspace",
+            .ignored_list_entries = &.{},
+            .max_list_entries = 100,
+            .max_read_file_bytes = 65536,
+            .max_read_file_lines = 400,
+            .max_read_file_line_len = 2000,
+            .max_command_output_bytes = 65536,
+            .api_key = "",
+            .model = "parent-model",
+            .provider = .gateway,
+            // Unauthorized for Codex, so run asks for the Codex login.
+            .credential_source = .ai_gateway_api_key,
+            .gateway_retry_count = 1,
+            .gateway_chat_url = "",
+            .agent_step_limit = 8,
+            .permission_mode = .yolo,
+            .permission_grants = &.{},
+            .permission_rules = .{},
+            .worker = turn.workerRuntime(),
+            .session = turn.sessionRuntime(),
+            .context_registry = registry,
+            .tool_registry = builtin_tools.registry,
+            .output_chunk_ctx = undefined,
+            .on_output_chunk = Hooks.output,
+            .cancel_flag = &parent_cancel,
+            .oauth_transport = .{ .context = &cancel, .execute_fn = Hooks.execute },
+        },
+        .provider_set = .{
+            .gateway = .{},
+            .codex = .{},
+            .grok = .{},
+            .google = .{},
+        },
+        .system_prompt = "",
+        .advertised_tool_names = &.{"shell"},
+        .context_registry = registry,
+        .context_enabled = false,
+    };
+    const message: domain.QueuedMessage = .{
+        .id = @constCast("cancel-message"),
+        .source_id = @constCast("parent"),
+        .content = @constCast("hello"),
+        .created_at_ms = 0,
+    };
+
+    try std.testing.expectError(error.Cancelled, run(config, &turn, message, admission, &cancel));
+}
+
+test "a cancel during a mid-turn Codex login refresh ends the refresh as a cancel" {
+    const authority = @import("authority.zig");
+    const profile_paths = @import("../shared/profile_paths.zig");
+    const stored_login_testing = @import("../auth/stored_login_testing.zig");
+    const builtin_tools = @import("../../builtins/tools.zig");
+    const Hooks = struct {
+        fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
+            return authority.HostAuthority.capture(alloc, &.{}, &.{}, .{}, &.{});
+        }
+        fn execute(raw: ?*anyopaque, _: Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+            const cancel: *std.atomic.Value(bool) = @ptrCast(@alignCast(raw.?));
+            const gate = request.send_gate orelse return error.TestUnexpectedResult;
+            cancel.store(true, .seq_cst);
+            if (gate.cancelBeforeSend()) return error.Cancelled;
+            return error.TestUnexpectedResult;
+        }
+        fn output(_: *anyopaque, _: ?types.ToolLifecycleId, _: command_output_content.Stream, _: []const u8) anyerror!void {}
+    };
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = ".fx/" ++ profile_paths.chatgpt_auth_file_name,
+        .data = "{\"version\":1,\"access_token\":\"expired-access\",\"refresh_token\":\"saved-refresh\",\"expires_at_ms\":1,\"account_id\":\"acct_fixture\"}",
+        .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
+    });
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const host = try tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = Hooks.resolve }, .{});
+    defer host.deinit();
+    const child = try parent.openChild("mid-turn-refresh-child", &.{});
+    defer child.close();
+    var turn = try execution.TurnContext.init(alloc, child, 0);
+    defer turn.deinit();
+    var admission = try domain.captureAdmission(alloc, .{
+        .parent_id = parent.parent.id(),
+        .source_id = parent.parent.id(),
+        .model = "gpt-5.4-mini",
+        .effort = .auto,
+        .permission_mode = .yolo,
+        .provider = .codex,
+    });
+    defer admission.deinit(alloc);
+    var cancel = std.atomic.Value(bool).init(false);
+    var parent_cancel = std.atomic.Value(bool).init(false);
+    const registry = context_contract.Registry{ .default_provider = context_contract.empty_provider };
+    const config = Config{
+        .host = host,
+        .tool_context = .{
+            .workspace_root = "/tmp/workspace",
+            .ignored_list_entries = &.{},
+            .max_list_entries = 100,
+            .max_read_file_bytes = 65536,
+            .max_read_file_lines = 400,
+            .max_read_file_line_len = 2000,
+            .max_command_output_bytes = 65536,
+            .api_key = "",
+            .model = "parent-model",
+            .provider = .gateway,
+            .credential_source = .ai_gateway_api_key,
+            .gateway_retry_count = 1,
+            .gateway_chat_url = "",
+            .agent_step_limit = 8,
+            .permission_mode = .yolo,
+            .permission_grants = &.{},
+            .permission_rules = .{},
+            .worker = turn.workerRuntime(),
+            .session = turn.sessionRuntime(),
+            .context_registry = registry,
+            .tool_registry = builtin_tools.registry,
+            .output_chunk_ctx = undefined,
+            .on_output_chunk = Hooks.output,
+            .cancel_flag = &parent_cancel,
+            .oauth_transport = .{ .context = &cancel, .execute_fn = Hooks.execute },
+        },
+        .provider_set = .{
+            .gateway = .{},
+            .codex = .{},
+            .grok = .{},
+            .google = .{},
+        },
+        .system_prompt = "",
+        .advertised_tool_names = &.{"shell"},
+        .context_registry = registry,
+        .context_enabled = false,
+    };
+    var context: Context = .{
+        .config = config,
+        .turn = &turn,
+        .admission = admission,
+        .cancel = &cancel,
+        .subagent_id = 0,
+    };
+    try std.testing.expectError(error.Cancelled, refreshGatewayCredential(&context, alloc, .chatgpt_subscription, .force, null, null));
 }

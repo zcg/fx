@@ -1,4 +1,6 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
+const collections = @import("../shared/collections.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const io_mod = @import("../shared/io.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
@@ -16,7 +18,8 @@ else
 const Allocator = std.mem.Allocator;
 const ambiguous_skill_suffix_fmt = "; {d} additional advertised location{s} omitted by the {d}-byte tool-result limit. Refresh available skills and retry with an advertised name and location.";
 const discovery_model_notice = "<skill_discovery_warning details=\"context_notice\" />\n";
-const content_name_prefix = "<skill_content name=\"";
+/// How a skill's text starts when a call opens the skill.
+pub const content_name_prefix = "<skill_content name=\"";
 const test_workspace_roots = [_]skill_contract.RootSpec{
     .{ .source = .workspace_shared, .path = "skills" },
 };
@@ -173,9 +176,9 @@ pub fn buildExplicitPromptSection(
 
     const failed = binding_plan.len - loaded;
     const summary = if (failed == 0)
-        try alloc.print("{d} requested skill{s} loaded{s}", .{ loaded, if (loaded == 1) "" else "s", load_rows.written() })
+        try fmt_rt.allocPrint(alloc, "{d} requested skill{s} loaded{s}", .{ loaded, if (loaded == 1) "" else "s", load_rows.written() })
     else
-        try alloc.print("Requested skills · {d} loaded · {d} failed (ctrl+o for details){s}", .{ loaded, failed, load_rows.written() });
+        try fmt_rt.allocPrint(alloc, "Requested skills · {d} loaded · {d} failed (ctrl+o for details){s}", .{ loaded, failed, load_rows.written() });
     errdefer alloc.free(summary);
     const details = if (load_details.written().len > 0) try load_details.toOwnedSlice() else null;
     errdefer if (details) |value| alloc.free(value);
@@ -205,11 +208,11 @@ pub const skill_used_open_tag = "<" ++ model_context_encoding.skill_used_tag ++ 
 fn appendExplicitLoadRow(alloc: Allocator, out: *std.Io.Writer, name: []const u8, failure: ?[]const u8) !void {
     const row = if (failure) |detail|
         if (detail.len > 0)
-            try alloc.print("Could not load {s}: {s}", .{ name, detail })
+            try fmt_rt.allocPrint(alloc, "Could not load {s}: {s}", .{ name, detail })
         else
-            try alloc.print("Could not load {s}", .{name})
+            try fmt_rt.allocPrint(alloc, "Could not load {s}", .{name})
     else
-        try alloc.print("Loaded skill {s}", .{name});
+        try fmt_rt.allocPrint(alloc, "Loaded skill {s}", .{name});
     defer alloc.free(row);
     const sanitized = try tool_result_limits.prepareSanitizedOutput(alloc, row);
     defer alloc.free(sanitized);
@@ -475,19 +478,19 @@ fn buildExplicitBindingPlan(
 
     var plan: std.ArrayList(PlannedSkill) = .empty;
     defer plan.deinit(alloc);
-    var loaded_paths = std.StringHashMap(void).init(alloc);
-    defer loaded_paths.deinit();
+    var loaded_paths: collections.StringArrayMap(void) = .empty;
+    defer loaded_paths.deinit(alloc);
 
     for (bindings) |binding| {
         if (loaded_paths.contains(binding.path)) continue;
-        try loaded_paths.put(binding.path, {});
+        try loaded_paths.put(alloc, binding.path, {});
         try plan.append(alloc, .{ .bound = binding });
     }
     for (selections) |selection| switch (selection) {
         .skill => |index| {
             const skill = skills[index];
             if (loaded_paths.contains(skill.path)) continue;
-            try loaded_paths.put(skill.path, {});
+            try loaded_paths.put(alloc, skill.path, {});
             try plan.append(alloc, .{ .bound = .{ .name = skill.name, .path = skill.path } });
         },
         .ambiguous => |name| {

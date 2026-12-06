@@ -3,13 +3,16 @@ const session_notices = @import("../session/session.zig");
 const agents = @import("../agents/agents.zig");
 const credentials = @import("../auth/credentials.zig");
 const activity_status = @import("../output/activity_status.zig");
+const compaction_activity = @import("../output/compaction_activity.zig");
+const turn_clock = @import("../output/turn_clock.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
-const token_pass_check = @import("token_pass_check.zig");
+const token_pass_runtime = @import("token_pass_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
+const app_commands = @import("app_commands.zig");
+const personal_shortcut_runtime = @import("personal_shortcut_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const diff_mod = @import("../output/diff.zig");
-const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
 const command_output_content = @import("../tooling/command_output_content.zig");
 const io_mod = @import("../shared/io.zig");
 const permission_request = @import("../permissions/permission_request.zig");
@@ -29,6 +32,8 @@ const interaction_state = @import("../../ui/footer/interaction_state.zig");
 const render_request = @import("../../ui/render_request.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const program_status = @import("../../ui/terminal/program_status.zig");
+const terminal_progress = @import("../../ui/terminal/terminal_progress.zig");
+const approval_ui = @import("../../ui/footer/approval_ui.zig");
 
 const WorkerEvent = worker_runtime.WorkerEvent;
 const HeadSegmentScan = worker_runtime.HeadSegmentScan;
@@ -63,6 +68,10 @@ fn discardCodeBlock(_: *anyopaque, block: assistant_presentation.CodeBlockPayloa
 }
 
 fn discardThematicRule(_: *anyopaque) !void {}
+fn discardPicker(_: *anyopaque) !void {}
+fn discardAssistantTail(_: *anyopaque, events: []assistant_presentation.Event) !void {
+    assistant_presentation.freeEventSlice(std.heap.c_allocator, events);
+}
 fn discardContextCompaction(_: *anyopaque, _: worker_runtime.ContextCompaction) !void {}
 fn discardCredentialRefresh(_: *anyopaque, _: credentials.Credential) !void {}
 fn holdNoModelCall(_: *anyopaque, _: types.ModelCallRecord) !bool {
@@ -72,6 +81,7 @@ fn holdNoModelCall(_: *anyopaque, _: types.ModelCallRecord) !bool {
 /// A retained delivery owns its own payload; a settled delivery acknowledges history.
 pub const HistoryDelivery = union(enum) {
     retained,
+    commit_failed: anyerror,
     settled: assistant_pacer.FinishResult,
 };
 
@@ -84,11 +94,13 @@ pub const WorkerEventHandlers = struct {
     append_table: *const fn (*anyopaque, assistant_presentation.TablePayload) anyerror!void = discardTable,
     append_code_block: *const fn (*anyopaque, assistant_presentation.CodeBlockPayload) anyerror!void = discardCodeBlock,
     append_thematic_rule: *const fn (*anyopaque) anyerror!void = discardThematicRule,
+    append_assistant_tail: *const fn (*anyopaque, []assistant_presentation.Event) anyerror!void = discardAssistantTail,
     drain_assistant_text: *const fn (*anyopaque) anyerror!AssistantTextDrainResult,
     /// Holds a call's Ctrl+O line until the paced text before it is shown;
     /// false when nothing is pending and the line is written now.
     hold_model_call: *const fn (*anyopaque, types.ModelCallRecord) anyerror!bool = holdNoModelCall,
     open_model_picker: *const fn (*anyopaque) anyerror!void,
+    open_google_api_key_picker: *const fn (*anyopaque) anyerror!void = discardPicker,
     semantic_notice: *const fn (*anyopaque, types.SemanticNotice) anyerror!void,
     credential_refreshed: *const fn (*anyopaque, credentials.Credential) anyerror!void = discardCredentialRefresh,
     command_output: *const fn (*anyopaque, ?types.ToolLifecycleId, command_output_content.Stream, []const u8) anyerror!void,
@@ -123,20 +135,27 @@ fn recordRouteRecoveryNotice(app: anytype, status: types.RouteRecoveryStatus) !v
 }
 
 /// One settled model call as the full-only notice Ctrl+O shows where it
-/// happened; a failed call shows as an error.
+/// happened (`full_transcript_metadata.modelCallTone`). `of_stopped_turn`
+/// says that the call is of the turn the person stopped, whose `Cancelled`
+/// line fx already wrote (`types.SemanticNotice.of_stopped_turn`).
 pub fn writeModelCallNotice(
     ctx: *anyopaque,
     write: *const fn (*anyopaque, types.SemanticNotice) anyerror!void,
     record: types.ModelCallRecord,
+    of_stopped_turn: bool,
 ) !void {
     var body: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
     defer body.deinit();
     try full_transcript_metadata.writeModelCallText(&body.writer, record);
     try write(ctx, .{
         .topic = full_transcript_metadata.model_call_topic,
-        .tone = if (record.outcome == .failed) .@"error" else .neutral,
+        .tone = full_transcript_metadata.modelCallTone(record),
         .body = body.written(),
         .visibility = .full_only,
+        // The line can show well after the call settled, once fx knows
+        // what came of it; it keeps the call's time, as a resume shows it.
+        .at_ms = record.at_ms,
+        .of_stopped_turn = of_stopped_turn,
     });
 }
 
@@ -165,7 +184,7 @@ fn writeRouteRecoveryBody(
     }
 }
 
-test "shutdown settles queued and pacer-owned finishes exactly once" {
+test "shutdown settles queued finishes once without double-saving a pacer-deferred presentation" {
     const session_runtime = @import("../session/session.zig");
     const session_adapter = @import("../session/session_adapter.zig");
     const ShutdownApp = struct {
@@ -235,13 +254,16 @@ test "shutdown settles queued and pacer-owned finishes exactly once" {
             .snapshot_file_ownership = ownership.handle(),
         };
         if (pacer_owned) {
+            try app_session_runtime.Runtime(ShutdownApp).appendFinishedPrompt(&app, (&app).agent(), finished);
             try app.pacer.enqueue(alloc, "unrendered tail");
-            try std.testing.expect(try app.pacer.deferFinish(alloc, finished));
+            try std.testing.expect(app.pacer.deferFinish(assistant_pacer.DeferredPresentation.fromFinishedPrompt(finished)));
+            try std.testing.expectEqual(@as(usize, 1), app.agent().session.historyLen());
         } else {
             try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = finished });
         }
-        // A later queued finish must follow the pacer-owned turn. Neither a
-        // begin nor a presentation event may invoke UI or admit another prompt.
+        // Shutdown drains queued worker finishes without double-saving a turn
+        // whose presentation remained deferred in the pacer. Neither a begin nor
+        // a presentation event may invoke UI or admit another prompt.
         try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = .{ .text = @constCast("later prompt") } });
         try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .assistant_presentation = .{ .text = @constCast("do not render") } });
         try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{ .turn = .{ .assistant = .{
@@ -250,7 +272,7 @@ test "shutdown settles queued and pacer-owned finishes exactly once" {
         } } } });
         app.agent().worker.requestShutdown();
         app_session_runtime.Runtime(ShutdownApp).recordShutdownFailure((&app).agent(), error.PreviousSessionSaveFailed);
-        try std.testing.expectEqual(@as(usize, 0), app.agent().session.historyLen());
+        try std.testing.expectEqual(@as(usize, if (pacer_owned) 1 else 0), app.agent().session.historyLen());
 
         try Runtime(ShutdownApp).settleFinishedPromptsForShutdown(&app, (&app).agent());
         try Runtime(ShutdownApp).settleFinishedPromptsForShutdown(&app, (&app).agent());
@@ -258,7 +280,7 @@ test "shutdown settles queued and pacer-owned finishes exactly once" {
         try std.testing.expectEqual(@as(usize, 1), ownership.transfers);
         try std.testing.expectEqual(@as(usize, 0), ownership.references);
         try std.testing.expectEqual(@as(usize, 0), app.agent().worker.worker_events.items.len);
-        try std.testing.expect(app.pacer.deferred_turn == null);
+        try std.testing.expectEqual(pacer_owned, app.pacer.deferred_presentation != null);
         // Close the session before reloading so only what it saved can pass.
         const id = try alloc.dupe(u8, app.agent().session_persistence.v2.?.id());
         defer alloc.free(id);
@@ -346,7 +368,7 @@ fn batchSegmentIsInterrupted(events: []const WorkerEvent, cancelled_turn_id: ?u6
 /// Whether `event` begins a new prompt, and so a new segment.
 fn startsSegment(event: WorkerEvent) bool {
     return switch (event) {
-        .begin_prompt, .begin_prompt_with_skill_bindings, .begin_presented_prompt, .begin_resumed_prompt => true,
+        .begin_prompt, .begin_prompt_with_skill_bindings, .begin_presented_prompt, .begin_resumed_prompt, .begin_continued_prompt => true,
         else => false,
     };
 }
@@ -373,7 +395,8 @@ fn scanSegment(state: HeadSegmentScan, events: []const WorkerEvent) HeadSegmentS
 fn scanSegmentEvent(state: HeadSegmentScan, event: WorkerEvent) HeadSegmentScan {
     if (state == .settled) return state;
     return switch (event) {
-        .begin_presented_prompt, .begin_resumed_prompt => |id| .{ .turn = id },
+        .begin_presented_prompt => |id| .{ .turn = id },
+        .begin_resumed_prompt, .begin_continued_prompt => |started| .{ .turn = started.turn_id },
         .turn_phase_update => |phase| .{ .turn = phase.turn_id },
         .tool_lifecycle => |lifecycle| switch (lifecycle) {
             .turn_finished => |finished| .{ .settled = finished.outcome == .interrupted },
@@ -417,6 +440,7 @@ pub fn Runtime(comptime App: type) type {
             return switch (event) {
                 .assistant_presentation,
                 .open_model_picker,
+                .open_google_api_key_picker,
                 .semantic_notice,
                 .command_output,
                 .turn_token_update,
@@ -427,6 +451,8 @@ pub fn Runtime(comptime App: type) type {
                 .route_recovery_status => .drop,
                 // A stopped turn's calls still show where they happened.
                 .model_call => .admit,
+                // The check stands for the turns after a stopped one.
+                .launch_effort_settled => .admit,
                 .command_output_complete => |lifecycle_id| if (cancelledCommandCompletionMatches(presenter, lifecycle_id))
                     .admit
                 else
@@ -445,6 +471,7 @@ pub fn Runtime(comptime App: type) type {
                 .begin_prompt_with_skill_bindings,
                 .begin_presented_prompt,
                 .begin_resumed_prompt,
+                .begin_continued_prompt,
                 .append_user_feedback,
                 .append_agent_message,
                 .notification,
@@ -470,11 +497,10 @@ pub fn Runtime(comptime App: type) type {
             return record.phase == .terminal and record.activity_kind == .command;
         }
 
-        /// After the worker joins, persist finished turns without presenting output
-        /// or admitting work. The pacer owns the finish preceding queued events.
+        /// After the worker joins, persist queued finished turns without presenting output
+        /// or admitting work. Any deferred presentation in the pacer belongs to a turn
+        /// that was already committed at drain.
         pub fn settleFinishedPromptsForShutdown(app: *App, agent: *AppAgent) !void {
-            try settleDeferredFinish(app, agent);
-
             var batch = DetachedWorkerEventBatch.init(
                 std.heap.c_allocator,
                 agent.worker.takeEvents(),
@@ -500,68 +526,30 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        fn settleDeferredFinish(app: *App, agent: *AppAgent) !void {
-            if (comptime !@hasField(@TypeOf(app.pacer), "deferred_turn")) return;
-            if (app.pacer.deferred_turn) |finished| {
-                app.pacer.deferred_turn = null;
-                app.pacer.deferred_started_ns = null;
-                defer types.freeFinishedPrompt(app.alloc, finished);
-                try persistFinishedPrompt(app, agent, finished);
-            }
-        }
-
-        /// Tells `agent`'s worker that a finished turn it pushed is gone
-        /// without a commit, so its commit gate stops waiting for it
-        /// (`WorkerRuntime.acknowledgeFinishDropped`). Every place that frees
-        /// a finished turn unsaved calls this or goes through `clearPacer` or
-        /// `deferFinish`; a turn that is saved is acknowledged by
-        /// `appendFinishedPrompt`.
+        /// Tells `agent`'s worker that a finished turn it pushed could not be
+        /// saved, so its commit gate stops waiting for it
+        /// (`WorkerRuntime.acknowledgeFinishDropped`).
         pub fn acknowledgeDroppedFinish(agent: *AppAgent, reason: []const u8) void {
-            if (comptime @hasField(AppAgent, "worker") and
+            if (comptime agents.hasAgentField(App, "worker") and
                 @hasDecl(@TypeOf(agent.worker), "acknowledgeFinishDropped"))
             {
                 agent.worker.acknowledgeFinishDropped(reason);
             }
         }
 
-        fn pacerHoldsFinish(app: *App) bool {
-            if (comptime !@hasField(@TypeOf(app.pacer), "deferred_turn")) return false;
-            return app.pacer.deferred_turn != null;
-        }
-
-        /// Clears the pacer of `agent`, the agent in context: the text it had
-        /// not shown, and a finished turn it deferred, which is never saved
-        /// then. A cancel and a session switch clear it. `reason` names which.
+        /// Clears the pacer of `app`: pending presentation text, tail slots, held
+        /// call lines, and any deferred presentation. History is already committed
+        /// at drain, so clearing the pacer never drops an unsaved turn.
         pub fn clearPacer(app: *App, agent: *AppAgent, reason: []const u8) void {
-            const held_finish = pacerHoldsFinish(app);
+            _ = agent;
+            if (app.pacer.takeDeferredSaveFailure()) |failure| {
+                app_session_runtime.Runtime(App).writeDroppedSaveFailureNotice(app, failure, reason);
+            }
             app.pacer.clear(app.alloc);
-            if (held_finish) {
-                debug_trace.logf("worker", "pacer cleared a deferred finished turn unsaved reason={s}", .{reason});
-                acknowledgeDroppedFinish(agent, reason);
-            }
-        }
-
-        /// Defers `finished` in the pacer of `agent` while text is still being
-        /// shown. A finished turn the pacer already held is replaced and never
-        /// saved, so that one is acknowledged as dropped.
-        pub fn deferFinish(app: *App, agent: *AppAgent, finished: types.FinishedPrompt) !bool {
-            const replaced = pacerHoldsFinish(app);
-            const retained = app.pacer.deferFinish(app.alloc, finished) catch |err| {
-                if (replaced and !pacerHoldsFinish(app)) acknowledgeDroppedFinish(agent, "pacer_replaced");
-                return err;
-            };
-            if (retained and replaced) {
-                debug_trace.logf("worker", "pacer replaced a deferred finished turn unsaved", .{});
-                acknowledgeDroppedFinish(agent, "pacer_replaced");
-            }
-            return retained;
         }
 
         fn preserveFinishedAfterDrainFailure(app: *App, agent: *AppAgent, batch: *DetachedWorkerEventBatch, may_persist: bool) void {
             var can_persist = may_persist;
-            if (can_persist) settleDeferredFinish(app, agent) catch {
-                can_persist = false;
-            };
             while (batch.claim()) |event| {
                 defer worker_runtime.freeWorkerEvent(batch.alloc, event);
                 switch (event) {
@@ -642,13 +630,26 @@ pub fn Runtime(comptime App: type) type {
             return error.ContextCompactionPersistenceUnavailable;
         }
 
-        pub fn propagateGrant(app: *App, agent: *AppAgent, tool_name: []const u8, target_path: []const u8) !void {
+        pub fn propagateGrant(app: *App, agent: *AppAgent, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) !void {
             if (comptime @hasDecl(App, "propagateGrant")) {
-                try app.propagateGrant(tool_name, target_path);
+                try app.propagateGrant(tool_name, target_path, shell_epoch);
                 return;
             }
-            try app_permission_runtime.Runtime(App).allowAtOnce(app, agent, tool_name, target_path);
-            try agent.worker.propagateGrant(std.heap.c_allocator, tool_name, target_path);
+            try app_permission_runtime.Runtime(App).allowAtOnce(app, agent, tool_name, target_path, shell_epoch);
+            try agent.worker.propagateGrant(std.heap.c_allocator, tool_name, target_path, shell_epoch);
+        }
+
+        /// Shows the effort a turn settled for a launch `--effort`
+        /// (`WorkerRuntime.settleLaunchEffort`) as the session's, unless the
+        /// person chose an effort since. A launch effort that the model did
+        /// not list is not tried again in the sessions this launch opens.
+        fn applySettledLaunchEffort(app: *App, agent: *AppAgent, effort: types.ReasoningEffort) void {
+            if (comptime !agents.hasAgentField(App, "session_persistence") or !agents.hasAgentField(App, "effort")) return;
+            const launch = agent.session_persistence.process_effort_override orelse return;
+            if (!launch.eql(effort)) agent.session_persistence.process_effort_override = null;
+            if (!agent.effort.eql(launch)) return;
+            agent.effort = effort;
+            app.shell.render_requests.request(.footer);
         }
 
         pub fn pushEvent(app: *App, agent: *AppAgent, event: WorkerEvent) !void {
@@ -698,6 +699,10 @@ pub fn Runtime(comptime App: type) type {
             try pushEvent(app, agent, .{ .assistant_presentation = .thematic_rule });
         }
 
+        pub fn pushAssistantTail(app: *App, agent: *AppAgent, events: []assistant_presentation.Event) !void {
+            try pushEvent(app, agent, .{ .assistant_presentation = .{ .assistant_tail = events } });
+        }
+
         pub fn pushCommandOutput(
             app: *App,
             agent: *AppAgent,
@@ -730,7 +735,28 @@ pub fn Runtime(comptime App: type) type {
             agent: *AppAgent,
             event: types.ToolLifecycleEvent,
         ) !void {
-            try pushEvent(app, agent, .{ .tool_lifecycle = event });
+            var scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+            defer scratch.deinit();
+            try pushEvent(app, agent, .{ .tool_lifecycle = try withMcpToolName(app, agent, scratch.allocator(), event) });
+        }
+
+        /// `event`, with the MCP tool a starting call runs
+        /// (`app_session_runtime.Runtime.liveMcpToolName`); any other event
+        /// as it is. The name lives in `arena`.
+        fn withMcpToolName(app: *App, agent: *AppAgent, arena: std.mem.Allocator, event: types.ToolLifecycleEvent) !types.ToolLifecycleEvent {
+            if (comptime !@hasField(App, "main_agent")) return event;
+            const Session = app_session_runtime.Runtime(App);
+            var named = event;
+            switch (named) {
+                .provisional => |*started| if (started.mcp_tool == null) if (started.tool_name) |name| {
+                    started.mcp_tool = try Session.liveMcpToolName(app, agent, arena, name, started.arguments_json);
+                },
+                .authoritative_started => |*started| if (started.mcp_tool == null) {
+                    started.mcp_tool = try Session.liveMcpToolName(app, agent, arena, started.tool_name, started.arguments_json);
+                },
+                else => {},
+            }
+            return named;
         }
 
         pub fn pushWebSearchProgress(app: *App, agent: *AppAgent, call_id: []const u8, progress: types.WebSearchProgress) !void {
@@ -777,6 +803,30 @@ pub fn Runtime(comptime App: type) type {
             try pushOwnedEvent(app, agent, .{ .diff_block = payload });
         }
 
+        /// Mirrors the pending request's file review into the approval prompt.
+        /// The prompt gets its own copy, taken under the worker's lock
+        /// (`WorkerRuntime.copyPendingReview`): the tool call that built the
+        /// review frees it as soon as its request is answered, and the answer
+        /// can come from another thread, so the snapshot's pointer only tells
+        /// one review from another and is never read. Returns whether the
+        /// prompt's review changed.
+        fn syncApprovalReview(
+            app: *App,
+            agent: *AppAgent,
+            waiting: ?worker_runtime.PendingPermissionReview,
+        ) bool {
+            const prompt = &agent.approval_prompt;
+            if (waiting) |pending| {
+                if (prompt.reviewCopyMatches(pending.request_id, pending.review)) return false;
+                const review = agent.worker.copyPendingReview(app.alloc, pending.request_id) catch |err| {
+                    debug_trace.logf("approval", "review copy dropped request={d} reason={s}", .{ pending.request_id, @errorName(err) });
+                    return false;
+                };
+                return prompt.adoptReview(app.alloc, pending.request_id, pending.review, review);
+            }
+            return prompt.adoptReview(app.alloc, null, null, null);
+        }
+
         pub fn syncState(
             app: *App,
             agent: *AppAgent,
@@ -816,19 +866,31 @@ pub fn Runtime(comptime App: type) type {
                 false
             else
                 agent.approval_prompt.syncRequest(app.alloc, pending_request) catch false;
-            const review_changed = if (comptime @hasDecl(@TypeOf(agent.approval_prompt), "syncReview")) blk: {
+            // A command's `fx mcp call` asks the person, never main, so its
+            // prompt is lent and named for the subagent even in a run main
+            // started (`app_agents_runtime` parentRoutedApproval).
+            if (comptime @hasField(@TypeOf(snapshot), "pending_permission_any_time") and
+                @hasField(@TypeOf(agent.approval_prompt), "any_time"))
+            {
+                if (!keep_lent and pending_request != null and agent.approval_prompt.isActive()) {
+                    agent.approval_prompt.any_time = snapshot.pending_permission_any_time;
+                }
+            }
+            const review_changed = if (comptime @hasDecl(@TypeOf(agent.approval_prompt), "adoptReview") and
+                @hasDecl(@TypeOf(agent.worker), "copyPendingReview"))
+            blk: {
                 if (keep_lent) break :blk false;
-                const review = if (comptime @hasField(@TypeOf(snapshot), "pending_permission_review"))
+                const waiting: ?worker_runtime.PendingPermissionReview = if (comptime @hasField(@TypeOf(snapshot), "pending_permission_review"))
                     if (snapshot.pending_permission_review) |pending|
                         if (pending_request) |request|
-                            if (pending.request_id == request.id) pending.review else null
+                            if (pending.request_id == request.id) pending else null
                         else
                             null
                     else
                         null
                 else
                     null;
-                break :blk agent.approval_prompt.syncReview(review);
+                break :blk syncApprovalReview(app, agent, waiting);
             } else false;
             if (approval_changed and in_child and agent.approval_prompt.isActive()) {
                 debug_trace.eventf("host", "approval_requested", .{}, "agent={s}", .{subagentIdOf(app, agent).?});
@@ -896,13 +958,19 @@ pub fn Runtime(comptime App: type) type {
                 agent.stream.turn_started_ms = io_mod.milliTimestamp();
                 app.shell.render_requests.request(.footer);
             }
-            // Waiting on an approval or question is not thinking: freeze the
-            // elapsed clock for the duration of the wait.
-            activity_status.syncWaitingClock(&agent.stream, modal_active, io_mod.milliTimestamp());
+            // Waiting on an approval, a question, or a compaction is not the
+            // turn's work: freeze the elapsed clock for the duration of the
+            // wait. A compaction shows a clock of its own meanwhile.
+            const compaction: compaction_activity.Snapshot = if (comptime @hasDecl(@TypeOf(agent.worker), "compactionActivitySnapshot"))
+                agent.worker.compactionActivitySnapshot()
+            else
+                .{};
+            const now_ms = io_mod.milliTimestamp();
+            activity_status.syncWaitingClock(&agent.stream, turn_clock.waits(modal_active, compaction), now_ms);
 
             if (comptime @hasField(App, "program_status")) {
                 reportProgramStatus(app, agent, !cancellation_stops_turn and
-                    (agent.stream.active or snapshot.processing or snapshot.queued_count > 0));
+                    (agent.stream.active or snapshot.processing or snapshot.queued_count > 0), compaction, now_ms);
             }
         }
 
@@ -910,6 +978,11 @@ pub fn Runtime(comptime App: type) type {
         fn subagentIdOf(app: *App, agent: *AppAgent) ?[]const u8 {
             if (comptime !@hasDecl(App, "subagentIdOf")) return null;
             return app.subagentIdOf(agent);
+        }
+
+        fn screenSubagentsWorking(app: *App) bool {
+            if (comptime !@hasDecl(App, "screenSubagentsWorking")) return false;
+            return app.screenSubagentsWorking();
         }
 
         /// True when `agent` is a subagent's, on screen or not.
@@ -928,34 +1001,50 @@ pub fn Runtime(comptime App: type) type {
 
         /// Tells the terminal what the user would see: a decision prompt,
         /// running work, or the result of the last turn.
-        fn reportProgramStatus(app: *App, agent: *AppAgent, busy: bool) void {
+        fn reportProgramStatus(
+            app: *App,
+            agent: *AppAgent,
+            busy: bool,
+            compaction: compaction_activity.Snapshot,
+            now_ms: i64,
+        ) void {
             if (offScreen(app, agent)) return;
-            if (comptime @hasDecl(@TypeOf(agent.worker), "compactionActivitySnapshot")) {
-                app.program_status.noteCompaction(agent.worker.compactionActivitySnapshot());
-            }
+            app.program_status.noteCompaction(compaction);
+            var message: program_status.MessageBuilder = .{};
             const activity: program_status.Activity = if (agent.approval_prompt.isActive())
-                .{ .blocked = .{
-                    .kind = .permission,
-                    .message = if (agent.approval_prompt.request) |*request| request.view().label else "",
-                } }
+                .{ .blocked = .{ .kind = .permission, .message = permissionMessage(agent, &message) } }
             else if (agent.question_prompt.isActive())
-                .{ .blocked = .{ .kind = .question, .message = activeQuestionText(app, agent) } }
-            else if (busy)
+                .{ .blocked = .{ .kind = .question, .message = questionMessage(agent, &message) } }
+            else if (busy or screenSubagentsWorking(app))
                 .working
             else
                 .settled;
-            const report = app.program_status.update(activity) orelse return;
-            debug_trace.logf("program_status", "report activity={s} settled={s}", .{
-                @tagName(activity),
-                @tagName(app.program_status.settled),
-            });
-            app.writeProgramStatus(report);
+            if (app.program_status.update(activity)) |report| {
+                debug_trace.logf("program_status", "report activity={s} settled={s}", .{
+                    @tagName(activity),
+                    @tagName(app.program_status.settled),
+                });
+                app.writeProgramStatus(report);
+            }
+            if (comptime @hasField(App, "terminal_progress")) {
+                const progress_state: terminal_progress.State = switch (activity) {
+                    .working => .working,
+                    .blocked => .blocked,
+                    .settled => if (app.program_status.settled == .@"error") .@"error" else .clear,
+                };
+                if (app.terminal_progress.update(progress_state, now_ms)) |report| {
+                    app.writeTerminalProgress(report);
+                }
+            }
         }
 
-        fn activeQuestionText(_: *const App, agent: *const AppAgent) []const u8 {
-            const projection = agent.question_prompt.projection() orelse return "";
-            const entry = projection.current_entry orelse return "";
-            return entry.question;
+        fn permissionMessage(agent: *const AppAgent, message: *program_status.MessageBuilder) []const u8 {
+            const owned = if (agent.approval_prompt.request) |*request| request else return "";
+            return approval_ui.programStatusMessage(owned.view(), message);
+        }
+
+        fn questionMessage(agent: *const AppAgent, message: *program_status.MessageBuilder) []const u8 {
+            return program_status.questionMessage(agent.question_prompt.projection() orelse return "", message);
         }
 
         /// A turn began with `author`'s prompt.
@@ -1002,12 +1091,22 @@ pub fn Runtime(comptime App: type) type {
             syncState(app, agent, event_handlers.tool_lifecycle);
 
             const now_ms = io_mod.milliTimestamp();
-            _ = advanceVisibleAnimation(
+            const advanced = advanceVisibleAnimation(
                 app,
                 agent,
                 event_handlers.tool_lifecycle,
                 now_ms,
             );
+            if (!advanced) _ = advanceLoadingMarkerBlink(app, now_ms);
+        }
+
+        /// Keeps frames coming while the footer shows a loading marker, such
+        /// as a server that connects in `/mcp`, so the marker blinks with or
+        /// without a turn.
+        fn advanceLoadingMarkerBlink(app: *App, now_ms: i64) bool {
+            if (comptime !@hasField(@TypeOf(app.shell), "loading_marker_active")) return false;
+            if (!app.shell.loading_marker_active) return false;
+            return app.shell.render_requests.requestAnimationDue(now_ms);
         }
 
         fn advanceVisibleAnimation(
@@ -1016,6 +1115,9 @@ pub fn Runtime(comptime App: type) type {
             presenter: activity_runtime.LifecyclePresenter,
             now_ms: i64,
         ) bool {
+            // The compaction row's number moves with the time handed in here,
+            // before this frame reads it.
+            if (comptime @hasDecl(@TypeOf(agent.worker), "observeCompactionActivity")) agent.worker.observeCompactionActivity(now_ms);
             const compaction: @import("../output/compaction_activity.zig").Snapshot = if (comptime @hasDecl(@TypeOf(agent.worker), "compactionActivitySnapshot")) agent.worker.compactionActivitySnapshot() else .{};
             app.shell.render_requests.observeCompactionRevision(compaction.revision);
             if (comptime @hasDecl(@TypeOf(agent.worker), "expireCompactionActivity")) {
@@ -1054,7 +1156,7 @@ pub fn Runtime(comptime App: type) type {
             if (agent.approval_prompt.isActive() or agent.question_prompt.isActive() or !app.shell.shimmer_active) return false;
             // A worker status, such as a failed request, shows in its place.
             switch (app.shell.activityProjection()) {
-                .turn_thinking => |thinking| if (thinking.tone != .thinking) return false,
+                .turn_thinking => |status| if (!status.tone.blinks()) return false,
                 .none, .tool_slot => {},
             }
             // Counting walks every subagent, so wait until a frame is due.
@@ -1071,17 +1173,20 @@ pub fn Runtime(comptime App: type) type {
             now_ms: i64,
             buf: []u8,
         ) ?[]const u8 {
+            // A worker status, such as a request fx sends again, shows in the
+            // turn's place. Its label holds still, so only frames move its
+            // bullet.
             switch (app.shell.activityProjection()) {
-                .turn_thinking => |thinking| if (thinking.tone != .thinking) return null,
+                .turn_thinking => |status| return if (status.tone.blinks()) status.label else null,
                 .none, .tool_slot => {},
             }
-            switch (activity_status.compactionProjection(buf, compaction, agent.stream, now_ms)) {
-                .turn_thinking => |thinking| return if (thinking.tone == .thinking) thinking.label else null,
+            switch (activity_status.compactionProjection(buf, compaction, now_ms)) {
+                .turn_thinking => |thinking| return if (thinking.tone.blinks()) thinking.label else null,
                 .none, .tool_slot => {},
             }
             // Existence guard only: pass no clock so the label skips the counter.
             if (!agent.stream.active and app.pacer.hasCompletedAssistantPresentationTail()) {
-                return activity_status.buildTurnLabel(buf, .{ .active = true }, 0);
+                return activity_status.buildTurnLabel(buf, .{ .active = true, .phase = .generating }, 0);
             }
             if (activity_status.buildTurnLabel(buf, agent.stream, 0)) |label| return label;
             if (agent.stream.last_activity_kind == .ask) return ui_render.ask_activity_label;
@@ -1242,19 +1347,24 @@ pub fn Runtime(comptime App: type) type {
                             return error.PresentedPromptUnsupported;
                         }
                     },
-                    .begin_resumed_prompt => {
+                    .begin_resumed_prompt, .begin_continued_prompt => |started| {
                         if (!try requireAssistantTextDrain(handlers)) {
                             try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
                             drain_owns_current = false;
                             break :events;
                         }
                         resetStream(app, agent, true);
-                        // A resumed request is the user's own, resent on resume.
-                        noteTurnStarted(app, agent, .user);
+                        // The turn keeps the author of the message that opened
+                        // it, so one a subagent's report opened is never the
+                        // user's, after a restart as before it (R4.4).
+                        noteTurnStarted(app, agent, started.author);
                         agent.stream.active = true;
                         agent.stream.turn_started_ms = io_mod.milliTimestamp();
                         app.shell.render_requests.request(.footer);
-                        try handlers.semantic_notice(handlers.ctx, session_notices.resumed_request_notice);
+                        try handlers.semantic_notice(handlers.ctx, if (event == .begin_continued_prompt)
+                            session_notices.continued_turn_notice
+                        else
+                            session_notices.resumed_request_notice);
                     },
                     .append_user_feedback, .append_agent_message => |text| {
                         if (!try requireAssistantTextDrain(handlers)) {
@@ -1299,11 +1409,22 @@ pub fn Runtime(comptime App: type) type {
                                 drain_owns_current = false;
                                 try handlers.append_thematic_rule(handlers.ctx);
                             },
+                            .assistant_tail => |events| {
+                                if (!isSubagent(app, agent)) {
+                                    drain_owns_current = false;
+                                    try handlers.append_assistant_tail(handlers.ctx, events);
+                                }
+                            },
                             .attempt_start => {
                                 // Earlier text has shown, so the transcript
                                 // ends where this attempt's output begins.
                                 if (comptime @hasDecl(@TypeOf(app.shell), "markAssistantAttemptStart")) {
                                     app.shell.markAssistantAttemptStart();
+                                }
+                            },
+                            .operational_text_shown => {
+                                if (comptime @hasDecl(@TypeOf(app.shell), "markOperationalText")) {
+                                    app.shell.markOperationalText();
                                 }
                             },
                             .attempt_restart => |fallback| {
@@ -1345,6 +1466,11 @@ pub fn Runtime(comptime App: type) type {
                                 if (comptime @hasDecl(App, "notePromptAsked")) {
                                     if (isSubagent(app, agent)) app.notePromptAsked(agent, .question);
                                 }
+                                // Main hears of a wait it cannot answer, with a
+                                // fixed reason and none of the item's text.
+                                if (comptime @hasDecl(App, "noteChildQuestionPrompt")) {
+                                    if (isSubagent(app, agent)) app.noteChildQuestionPrompt(agent, question_snapshot.source);
+                                }
                                 app.shell.render_requests.request(.modal);
                                 if (comptime @hasDecl(App, "dispatchAttentionRequired")) {
                                     app.dispatchAttentionRequired(
@@ -1369,6 +1495,15 @@ pub fn Runtime(comptime App: type) type {
                         try handlers.open_model_picker(handlers.ctx);
                         app.shell.render_requests.request(.modal);
                     },
+                    .open_google_api_key_picker => {
+                        if (!try requireAssistantTextDrain(handlers)) {
+                            try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
+                            drain_owns_current = false;
+                            break :events;
+                        }
+                        try handlers.open_google_api_key_picker(handlers.ctx);
+                        app.shell.render_requests.request(.modal);
+                    },
                     .semantic_notice => |notice| {
                         if (!try requireAssistantTextDrain(handlers)) {
                             try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
@@ -1378,10 +1513,11 @@ pub fn Runtime(comptime App: type) type {
                         observeTokenPassDenial(app, notice);
                         try handlers.semantic_notice(handlers.ctx, notice);
                     },
+                    .launch_effort_settled => |effort| applySettledLaunchEffort(app, agent, effort),
                     .model_call => |record| {
                         if (comptime @hasField(App, "model_cache")) {
                             if (record.outcome == .completed) {
-                                if (record.served_by) |served_by| token_pass_check.Runtime(App).observeServedBy(app, served_by);
+                                if (record.served_by) |served_by| token_pass_runtime.Runtime(App).observeServedBy(app, served_by);
                             }
                         }
                         // After the text the call wrote. The line shows only
@@ -1389,7 +1525,9 @@ pub fn Runtime(comptime App: type) type {
                         // out instead of showing that text early, as in
                         // front of an approval.
                         if (!try handlers.hold_model_call(handlers.ctx, record)) {
-                            try writeModelCallNotice(handlers.ctx, handlers.semantic_notice, record);
+                            // A call of a turn the person stopped can settle
+                            // after fx wrote the turn's Cancelled line.
+                            try writeModelCallNotice(handlers.ctx, handlers.semantic_notice, record, interrupted_segment);
                         }
                     },
                     .route_recovery_status => |status| {
@@ -1500,9 +1638,6 @@ pub fn Runtime(comptime App: type) type {
                     .finish_prompt => |finished| {
                         var accepted = false;
                         errdefer if (!accepted) {
-                            settleDeferredFinish(app, agent) catch {
-                                can_persist_finished = false;
-                            };
                             if (can_persist_finished) {
                                 persistFinishedPrompt(app, agent, finished) catch {
                                     can_persist_finished = false;
@@ -1513,12 +1648,27 @@ pub fn Runtime(comptime App: type) type {
                             }
                         };
                         try flushPendingCommandOutputAtTurnBoundary(app, handlers);
+                        const stream_before_reset = agent.stream;
                         resetStream(app, agent, false);
                         app.shell.render_requests.request(.footer);
                         const delivery = try handlers.append_history_turn(handlers.ctx, finished);
                         accepted = true;
                         switch (delivery) {
-                            .retained => {},
+                            .retained => {
+                                if (comptime @hasField(App, "pacer")) {
+                                    app.pacer.attachDeferredStreamMetrics(
+                                        stream_before_reset.turn_started_ms,
+                                        stream_before_reset.token_progress,
+                                    );
+                                }
+                            },
+                            .commit_failed => |err| {
+                                if (comptime agents.hasAgentField(App, "session_persistence")) {
+                                    app_session_runtime.Runtime(App).recordShutdownFailure(agent, err);
+                                }
+                                can_persist_finished = false;
+                                return err;
+                            },
                             .settled => |result| switch (result) {
                                 .committed => {},
                                 .presentation_failed => |err| return err,
@@ -1542,26 +1692,69 @@ pub fn Runtime(comptime App: type) type {
                         app.shell.render_requests.request(.footer);
                         try handlers.error_text(handlers.ctx, notice);
                     },
-                    .restore_failed_prompt => |prompt| {
-                        // Never clobber a draft the user typed while the doomed
-                        // turn was still retrying; only an empty composer gets
-                        // the failed prompt back.
-                        if (app.input_runtime.edit_state.input.items.len == 0) {
-                            try app.input_runtime.textReplacementState().replace(app.alloc, prompt);
-                            app.shell.render_requests.request(.footer);
-                        } else {
-                            debug_trace.logf(
-                                "worker",
-                                "event=restore_failed_prompt_skipped reason=composer_occupied",
-                                .{},
-                            );
-                        }
-                    },
+                    .restore_failed_prompt => |prompt| try restoreFailedPrompt(app, agent, prompt),
                 }
             }
 
             lifecycle_cleanup_attempted = true;
             try handlers.tool_lifecycle.finish_batch(app.alloc);
+        }
+
+        /// Puts a failed prompt back into an empty composer as one fresh
+        /// edit, so Undo and Down find nothing from before it. A draft typed
+        /// while the turn retried stays, and the prompt is not restored.
+        fn restoreFailedPrompt(app: *App, agent: *AppAgent, prompt: []const u8) !void {
+            // The composer and its menus belong to the agent on screen. A
+            // hidden agent's prompt goes back to the draft that agent keeps
+            // until it is on screen again.
+            if (offScreen(app, agent)) return restoreHiddenFailedPrompt(app, agent, prompt);
+            if (giveBackBorrowedComposer(app, "failed_prompt_restored")) app.shell.render_requests.request(.footer);
+            if (app.input_runtime.composerHoldsInput()) {
+                debug_trace.logf("worker", "event=restore_failed_prompt_skipped reason=composer_occupied prompt_bytes={d}", .{prompt.len});
+                return;
+            }
+            try app.input_runtime.textReplacementState().replace(app.alloc, prompt);
+            app.input_runtime.composer_history.resetNavigation(app.alloc);
+            app.shell.render_requests.request(.footer);
+        }
+
+        /// Puts a hidden agent's failed prompt into the draft it keeps off
+        /// screen, unless that draft already holds something.
+        fn restoreHiddenFailedPrompt(app: *App, agent: *AppAgent, prompt: []const u8) !void {
+            if (comptime !@hasField(App, "agent_on_screen")) return;
+            const draft = app_agents_runtime.Runtime(App).hiddenDraftOf(app, agent) orelse {
+                debug_trace.logf("input", "event=restore_failed_prompt_skipped reason=no_hidden_draft prompt_bytes={d}", .{prompt.len});
+                return;
+            };
+            if (draft.holdsInput()) {
+                debug_trace.logf("input", "event=restore_failed_prompt_skipped reason=hidden_draft_occupied prompt_bytes={d}", .{prompt.len});
+                return;
+            }
+            try draft.fillEmpty(app.alloc, prompt);
+            debug_trace.logf("input", "event=restore_failed_prompt_kept_with_hidden_agent prompt_bytes={d}", .{prompt.len});
+        }
+
+        /// Closes every menu that holds the composer as its query, as Esc
+        /// would, and gives back the draft that `/effort`, help, or the model
+        /// picker set aside, so a failed or restored prompt meets the person's
+        /// real draft and never lands in a menu's query. `reason` names the
+        /// prompt in the trace. True when one closed.
+        pub fn giveBackBorrowedComposer(app: *App, reason: []const u8) bool {
+            if (comptime !@hasDecl(@TypeOf(app.input_runtime), "cancelEffortMenu")) return false;
+            var closed = app.input_runtime.cancelEffortMenu(app.alloc, reason);
+            if (comptime @hasField(@TypeOf(app.input_runtime), "usage_menu")) {
+                if (app.input_runtime.usage_menu.active) closed = true;
+                app_commands.Handlers(App).closeUsageMenu(app, reason);
+            }
+            // Help clears its own query and gives back the draft it set aside.
+            if (app.input_runtime.closeHelpMenu(app.alloc, reason)) closed = true;
+            const agent = if (comptime agents.hasAgentField(App, "session_persistence")) agents.screenAgentOf(app) else {};
+            if (app_commands.Handlers(App).closeQueryMenus(app, agent, reason)) closed = true;
+            // The agent list gives its draft back as it closes.
+            if (comptime @hasDecl(App, "openAgentsMenu")) {
+                if (app_agents_runtime.Runtime(App).closeMenu(app)) closed = true;
+            }
+            return closed;
         }
 
         /// Replaces what the TUI showed of an answer attempt that restarts:
@@ -1651,6 +1844,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime agents.hasAgentField(App, "child_run")) {
                 if (lifecycle == .turn_finished) app_agents_runtime.Runtime(App).noteChildTurnFinished(app, agent, lifecycle.turn_finished);
             }
+            if (lifecycle == .turn_finished) personal_shortcut_runtime.Runtime(App).reloadAfterTurn(app);
             if (transition.applied_activity_kind) |kind| {
                 applyToolActivity(&agent.stream, kind);
             }
@@ -1684,7 +1878,7 @@ pub fn Runtime(comptime App: type) type {
         fn observeTokenPassDenial(app: *App, notice: types.SemanticNotice) void {
             if (comptime !@hasField(App, "model_cache")) return;
             if (notice.tone != .warning and notice.tone != .@"error") return;
-            token_pass_check.Runtime(App).observeErrorText(app, notice.body);
+            token_pass_runtime.Runtime(App).observeErrorText(app, notice.body);
         }
 
         fn resetStream(app: *App, agent: *AppAgent, clear_route_recovery: bool) void {
@@ -1854,9 +2048,14 @@ const FakeWorker = struct {
     admission_snapshot: worker_runtime.InteractiveAdmissionSnapshot = .open,
     /// Finished turns the app told this worker it dropped without saving.
     dropped_finishes: usize = 0,
+    committed_finishes: usize = 0,
 
     pub fn acknowledgeFinishDropped(self: *FakeWorker, _: []const u8) void {
         self.dropped_finishes += 1;
+    }
+
+    pub fn acknowledgeFinishCommitted(self: *FakeWorker) void {
+        self.committed_finishes += 1;
     }
 
     pub fn compactionActivitySnapshot(self: *FakeWorker) @import("../output/compaction_activity.zig").Snapshot {
@@ -1952,6 +2151,15 @@ const FakeWorker = struct {
         };
     }
 
+    /// A copy of the review the pending request waits on, as
+    /// `WorkerRuntime.copyPendingReview` gives the app one.
+    pub fn copyPendingReview(self: *FakeWorker, alloc: std.mem.Allocator, request_id: u64) std.mem.Allocator.Error!?diff_mod.OwnedReview {
+        const request = self.pending_permission_request orelse return null;
+        if (request.id != request_id) return null;
+        const review = self.pending_permission_review orelse return null;
+        return try diff_mod.OwnedReview.init(alloc, review);
+    }
+
     pub fn interactiveAdmissionSnapshot(self: *FakeWorker) worker_runtime.InteractiveAdmissionSnapshot {
         return self.admission_snapshot;
     }
@@ -1992,7 +2200,7 @@ const FakeWorker = struct {
         self.propagated_history_turns += 1;
     }
 
-    pub fn propagateGrant(self: *FakeWorker, alloc: std.mem.Allocator, tool_name: []const u8, target_path: []const u8) !void {
+    pub fn propagateGrant(self: *FakeWorker, alloc: std.mem.Allocator, tool_name: []const u8, target_path: []const u8, _: u64) !void {
         _ = alloc;
         _ = tool_name;
         _ = target_path;
@@ -2004,12 +2212,23 @@ const FakeApprovalPrompt = struct {
     sync_count: usize = 0,
     force_active: bool = false,
     request: ?permission_request.OwnedPermissionRequest = null,
-    review: ?*const diff_mod.FileReview = null,
+    review: ?diff_mod.OwnedReview = null,
+    /// The review the owned copy was taken from, only to tell one review from
+    /// another, as `ApprovalPrompt` does.
+    review_source: ?*const diff_mod.FileReview = null,
     review_request_id: u64 = 0,
 
     fn deinit(self: *FakeApprovalPrompt, alloc: std.mem.Allocator) void {
         if (self.request) |*request| request.deinit(alloc);
         self.request = null;
+        self.clearReview(alloc);
+    }
+
+    fn clearReview(self: *FakeApprovalPrompt, alloc: std.mem.Allocator) void {
+        if (self.review) |*owned| owned.deinit(alloc);
+        self.review = null;
+        self.review_source = null;
+        self.review_request_id = 0;
     }
 
     fn syncRequest(
@@ -2027,21 +2246,38 @@ const FakeApprovalPrompt = struct {
         const changed = self.request != null;
         if (self.request) |*current| current.deinit(alloc);
         self.request = null;
-        self.review = null;
-        self.review_request_id = 0;
+        self.clearReview(alloc);
         return changed;
     }
 
-    pub fn syncReview(self: *FakeApprovalPrompt, review: ?*const diff_mod.FileReview) bool {
-        const request = self.request orelse {
+    fn reviewCopyMatches(self: *const FakeApprovalPrompt, request_id: u64, source: ?*const diff_mod.FileReview) bool {
+        return self.review_request_id == request_id and self.review_source == source;
+    }
+
+    /// Takes `review` as this fake's copy, freeing it when it cannot keep it,
+    /// as `ApprovalPrompt.adoptReview` does.
+    pub fn adoptReview(
+        self: *FakeApprovalPrompt,
+        alloc: std.mem.Allocator,
+        request_id: ?u64,
+        source: ?*const diff_mod.FileReview,
+        review: ?diff_mod.OwnedReview,
+    ) bool {
+        var incoming = review;
+        const keeps = if (request_id) |id|
+            if (self.request) |request| request.id == id else false
+        else
+            false;
+        if (!keeps) {
+            if (incoming) |*owned| owned.deinit(alloc);
             const changed = self.review != null;
-            self.review = null;
-            self.review_request_id = 0;
+            self.clearReview(alloc);
             return changed;
-        };
-        if (self.review == review and self.review_request_id == request.id) return false;
-        self.review = review;
-        self.review_request_id = if (review == null) 0 else request.id;
+        }
+        self.clearReview(alloc);
+        self.review = incoming;
+        self.review_source = source;
+        self.review_request_id = if (incoming == null) 0 else request_id.?;
         return true;
     }
 
@@ -2050,16 +2286,30 @@ const FakeApprovalPrompt = struct {
     }
 };
 
+const question_prompt = @import("../agent/question_prompt.zig");
+
 const FakeQuestionPrompt = struct {
     active: bool = false,
     activate_on_sync: bool = true,
     sync_count: usize = 0,
     clear_count: usize = 0,
     question: []const u8 = "",
+    options: []const question_prompt.OwnedQuestionOption = &.{},
+    entry_count: usize = 1,
 
-    fn projection(self: *const FakeQuestionPrompt) ?struct { current_entry: ?struct { question: []const u8 } } {
+    fn projection(self: *const FakeQuestionPrompt) ?question_prompt.Projection {
         if (!self.active) return null;
-        return .{ .current_entry = .{ .question = self.question } };
+        return .{
+            .current_entry = .{
+                .question = self.question,
+                .options = self.options,
+                .choice_index = 0,
+                .freeform_buffer = "",
+                .freeform_cursor = 0,
+            },
+            .current_index = 0,
+            .entry_count = self.entry_count,
+        };
     }
 
     fn syncFrom(self: *FakeQuestionPrompt, alloc: std.mem.Allocator, entries: anytype) !void {
@@ -2092,6 +2342,7 @@ const FakeCommandOutputDisplay = struct {
 const FakeShell = struct {
     command_output_display: FakeCommandOutputDisplay = .{},
     shimmer_active: bool = false,
+    loading_marker_active: bool = false,
     native_history_active: bool = false,
     render_requests: render_request.RenderRequestState = .{},
     lifecycle: transcript_runtime.TranscriptRuntime = .{
@@ -2239,7 +2490,7 @@ const FakeShell = struct {
 const FakePacer = struct {
     flushed: usize = 0,
     completed_assistant_presentation_tail: bool = false,
-    deferred_turn: ?types.FinishedPrompt = null,
+    deferred_presentation: ?assistant_pacer.DeferredPresentation = null,
     deferred_started_ns: ?i128 = null,
 
     fn flushPendingText(self: *FakePacer, callbacks: anytype) !void {
@@ -2249,6 +2500,12 @@ const FakePacer = struct {
 
     fn hasCompletedAssistantPresentationTail(self: *const FakePacer) bool {
         return self.completed_assistant_presentation_tail;
+    }
+
+    fn attachDeferredStreamMetrics(_: *FakePacer, _: ?i64, _: ?types.TurnTokenProgress) void {}
+
+    fn takeDeferredSaveFailure(_: *FakePacer) ?anyerror {
+        return null;
     }
 };
 
@@ -2284,6 +2541,7 @@ const FakeApp = struct {
         session_persistence: app_session_runtime.Persistence = .{},
         worker: FakeWorker = .{},
         stream: types.StreamState = .{},
+        session_title: std.ArrayList(u8) = .empty,
     } = .{},
     approval_screen: interaction_state.ApprovalScreenState = .{},
     input_runtime: InputRuntime = .{},
@@ -2306,19 +2564,27 @@ const FakeApp = struct {
     program_status: program_status.Reporter = .{},
     program_status_reports: std.ArrayList(u8) = .empty,
     program_status_capture_failed: bool = false,
+    terminal_progress: terminal_progress.Reporter = .{},
+    terminal_progress_reports: std.ArrayList(u8) = .empty,
+    terminal_progress_capture_failed: bool = false,
+    /// Lets the session runtime set the terminal title in tests, as the app does.
+    selected_model: std.ArrayList(u8) = .empty,
+    terminal_title_label: [160]u8 = undefined,
+    terminal_title_label_len: usize = 0,
 
     fn init(alloc: std.mem.Allocator) FakeApp {
         return .{ .alloc = alloc };
     }
 
     fn deinit(self: *FakeApp) void {
-        if (self.pacer.deferred_turn) |finished| types.freeFinishedPrompt(self.alloc, finished);
         for (self.persisted_finishes.items) |finished| types.freeFinishedPrompt(self.alloc, finished);
         self.persisted_finishes.deinit(self.alloc);
         self.program_status_reports.deinit(self.alloc);
+        self.terminal_progress_reports.deinit(self.alloc);
         self.agent().session_persistence.deinit(self.alloc);
         self.agent().worker.deinit();
         self.agent().approval_prompt.deinit(self.alloc);
+        self.agent().session_title.deinit(self.alloc);
         self.input_runtime.deinit(self.alloc);
         self.shell.deinit(self.alloc);
         self.subagents.deinit(self.alloc);
@@ -2330,6 +2596,7 @@ const FakeApp = struct {
     }
 
     pub fn appendFinishedPrompt(self: *FakeApp, finished: types.FinishedPrompt) !void {
+        defer self.agent().worker.acknowledgeFinishCommitted();
         if (self.finish_persistence_error) |err| return err;
         const owned = try types.dupeFinishedPrompt(self.alloc, finished);
         errdefer types.freeFinishedPrompt(self.alloc, owned);
@@ -2404,6 +2671,36 @@ const FakeApp = struct {
         };
     }
 
+    fn writeTerminalProgress(self: *FakeApp, report: []const u8) void {
+        self.terminal_progress_reports.appendSlice(self.alloc, report) catch {
+            self.terminal_progress_capture_failed = true;
+        };
+    }
+
+    pub fn terminalTitle(self: *FakeApp) @import("../hosts/host.zig").TerminalTitle {
+        return .{
+            .context = self,
+            .set_fn = setTerminalTitleForTest,
+            .clear_fn = clearTerminalTitleForTest,
+        };
+    }
+
+    fn setTerminalTitleForTest(raw: ?*anyopaque, label: []const u8) void {
+        const self: *FakeApp = @ptrCast(@alignCast(raw.?));
+        const len = @min(label.len, self.terminal_title_label.len);
+        @memcpy(self.terminal_title_label[0..len], label[0..len]);
+        self.terminal_title_label_len = len;
+    }
+
+    fn clearTerminalTitleForTest(raw: ?*anyopaque) void {
+        const self: *FakeApp = @ptrCast(@alignCast(raw.?));
+        self.terminal_title_label_len = 0;
+    }
+
+    fn terminalTitleText(self: *const FakeApp) []const u8 {
+        return self.terminal_title_label[0..self.terminal_title_label_len];
+    }
+
     pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
         return &self.main_agent;
     }
@@ -2412,6 +2709,13 @@ const FakeApp = struct {
 fn expectProgramStatusReports(app: *FakeApp, expected: []const u8) !void {
     try std.testing.expect(!app.program_status_capture_failed);
     const reports = try app.program_status_reports.toOwnedSlice(app.alloc);
+    defer app.alloc.free(reports);
+    try std.testing.expectEqualStrings(expected, reports);
+}
+
+fn expectTerminalProgressReports(app: *FakeApp, expected: []const u8) !void {
+    try std.testing.expect(!app.terminal_progress_capture_failed);
+    const reports = try app.terminal_progress_reports.toOwnedSlice(app.alloc);
     defer app.alloc.free(reports);
     try std.testing.expectEqualStrings(expected, reports);
 }
@@ -2433,15 +2737,22 @@ test "core.app_worker_runtime program status follows decision prompts to the tur
     try tickNoop(&app);
     try expectProgramStatusReports(
         &app,
-        "\x1b]7501;state=blocked:kind=permission:app=fx:msg=c2hlbGwucnVuIGdpdCBwdXNo\x1b\\",
+        // shell.run git push [1] Yes [2] Yes, and don't ask again for this exact command [3] No
+        "\x1b]7501;state=blocked:kind=permission:app=fx:msg=c2hlbGwucnVuIGdpdCBwdXNoIFsxXSBZZXMgWzJdIFllcywgYW5kIGRvbid0IGFzayBhZ2FpbiBmb3IgdGhpcyBleGFjdCBjb21tYW5kIFszXSBObw==\x1b\\",
     );
 
     app.agent().worker.pending_permission_request = null;
     app.agent().worker.pending_question = true;
     app.agent().question_prompt.question = "Which branch?";
+    app.agent().question_prompt.options = &.{
+        .{ .label = "main" },
+        .{ .label = question_prompt.freeform_option_label, .is_freeform_slot = true },
+    };
+    app.agent().question_prompt.entry_count = 2;
     try app.agent().worker.pushEvent(std.heap.c_allocator, .question_requested);
     try tickNoop(&app);
-    try expectProgramStatusReports(&app, "\x1b]7501;state=blocked:kind=question:app=fx:msg=V2hpY2ggYnJhbmNoPw==\x1b\\");
+    // Q1 of 2: Which branch? [1] main [2] Other (free text)
+    try expectProgramStatusReports(&app, "\x1b]7501;state=blocked:kind=question:app=fx:msg=UTEgb2YgMjogV2hpY2ggYnJhbmNoPyBbMV0gbWFpbiBbMl0gT3RoZXIgKGZyZWUgdGV4dCk=\x1b\\");
 
     app.agent().worker.pending_question = false;
     try tickNoop(&app);
@@ -2498,9 +2809,60 @@ test "core.app_worker_runtime program status follows decision prompts to the tur
     try tickNoop(&app);
     try expectProgramStatusReports(
         &app,
-        "\x1b]7501;state=blocked:kind=permission:app=fx:msg=UmVtZW1iZXIgYWxsb3cgZm9yIHRoaXMgc2F2ZWQgc2Vzc2lvbg==\x1b\\" ++
+        "\x1b]7501;state=blocked:kind=permission:app=fx:msg=UmVtZW1iZXIgYWxsb3cgZm9yIHRoaXMgc2F2ZWQgc2Vzc2lvbiBbMV0gWWVzIFsyXSBZZXMsIGFuZCBkb24ndCBhc2sgYWdhaW4gZm9yIHRoaXMgcmVxdWVzdCBbM10gTm8=\x1b\\" ++
             "\x1b]7501;state=idle:app=fx\x1b\\",
     );
+}
+
+test "core.app_worker_runtime drives OSC 9;4 progress across the turn lifecycle and leaves the title the session title" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    app.terminal_progress.enabled = true;
+    try app_session_runtime.Runtime(FakeApp).setCachedSessionTitle(&app, app.agent(), "fix auth bug");
+
+    try tickNoop(&app);
+    try expectTerminalProgressReports(&app, "");
+    try std.testing.expectEqualStrings("fix auth bug", app.terminalTitleText());
+
+    app.agent().worker.processing = true;
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = .{ .text = @constCast("fix it") } });
+    try tickNoop(&app);
+    try expectTerminalProgressReports(&app, "\x1b]9;4;3;0\x1b\\");
+    try std.testing.expectEqualStrings("fix auth bug", app.terminalTitleText());
+
+    app.agent().worker.pending_permission_request = .{ .label = "shell.run git push" };
+    try tickNoop(&app);
+    try expectTerminalProgressReports(&app, "\x1b]9;4;4;100\x1b\\");
+    try std.testing.expectEqualStrings("fix auth bug", app.terminalTitleText());
+
+    app.agent().worker.pending_permission_request = null;
+    try tickNoop(&app);
+    try expectTerminalProgressReports(&app, "\x1b]9;4;3;0\x1b\\");
+    try std.testing.expectEqualStrings("fix auth bug", app.terminalTitleText());
+
+    try queueTurnFinished(&app, 1, .completed);
+    app.agent().worker.processing = false;
+    try tickNoop(&app);
+    try expectTerminalProgressReports(&app, "\x1b]9;4;0;0\x1b\\");
+    try std.testing.expectEqualStrings("fix auth bug", app.terminalTitleText());
+
+    app.agent().worker.processing = true;
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = .{ .text = @constCast("try again") } });
+    try tickNoop(&app);
+    try expectTerminalProgressReports(&app, "\x1b]9;4;3;0\x1b\\");
+
+    try queueTurnFinished(&app, 2, .failed);
+    app.agent().worker.processing = false;
+    try tickNoop(&app);
+    try expectTerminalProgressReports(&app, "\x1b]9;4;2;100\x1b\\");
+    try std.testing.expectEqualStrings("fix auth bug", app.terminalTitleText());
+
+    // Starting the next turn clears the error indicator and returns to working.
+    app.agent().worker.processing = true;
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .begin_prompt = .{ .text = @constCast("retry") } });
+    try tickNoop(&app);
+    try expectTerminalProgressReports(&app, "\x1b]9;4;3;0\x1b\\");
+    try std.testing.expectEqualStrings("fix auth bug", app.terminalTitleText());
 }
 
 const NoopBridge = struct {
@@ -2646,6 +3008,16 @@ const PacedTranscriptBridge = struct {
         try self.pacer.tick(self.app.alloc, now_ns, self.callbacks());
     }
 
+    fn drainPacer(self: *PacedTranscriptBridge) !void {
+        var now_ns: i128 = 0;
+        var ticks: usize = 0;
+        while (self.pacer.hasPending()) : (ticks += 1) {
+            try std.testing.expect(ticks < 1_000);
+            try self.tickPacer(now_ns);
+            now_ns += assistant_pacer.reveal_frame_ns;
+        }
+    }
+
     fn record(self: *PacedTranscriptBridge, value: u8) void {
         if (self.order_len < self.order.len) {
             self.order[self.order_len] = value;
@@ -2691,7 +3063,9 @@ const PacedTranscriptBridge = struct {
     fn appendHistoryTurn(raw: *anyopaque, finished: types.FinishedPrompt) !HistoryDelivery {
         const self: *PacedTranscriptBridge = @ptrCast(@alignCast(raw));
         self.history_count += 1;
-        if (try self.pacer.deferFinish(self.app.alloc, finished)) return .retained;
+        try self.app.appendFinishedPrompt(finished);
+        const presentation = assistant_pacer.DeferredPresentation.fromFinishedPrompt(finished);
+        if (self.pacer.deferFinish(presentation)) return .retained;
         self.finish_count += 1;
         return .{ .settled = .committed };
     }
@@ -2718,7 +3092,7 @@ const PacedTranscriptBridge = struct {
         );
     }
 
-    fn finish(raw: *anyopaque, _: types.FinishedPrompt) !assistant_pacer.FinishResult {
+    fn finish(raw: *anyopaque, _: assistant_pacer.DeferredPresentation) !assistant_pacer.FinishResult {
         const self: *PacedTranscriptBridge = @ptrCast(@alignCast(raw));
         self.finish_count += 1;
         self.record('F');
@@ -2735,7 +3109,7 @@ const testRecoveryText = types.testRecoveryText;
 fn testWaitingStatus(attempt: usize) types.RouteRecoveryStatus {
     return .{
         .kind = .waiting,
-        .text = testRecoveryText("Connection lost · next try in 4s · attempt 1 · 3s"),
+        .text = testRecoveryText("Connection lost · retrying in 4s (try 2) · 3s"),
         .attempt = attempt,
     };
 }
@@ -2931,6 +3305,69 @@ test "core.app_worker_runtime assistant chunk trace is metadata only" {
     try std.testing.expect(std.mem.find(u8, trace, secret) == null);
 }
 
+test "core.app_worker_runtime a failed prompt that closes the /effort menu over a draft redraws the footer and keeps the draft" {
+    const alloc = std.testing.allocator;
+    var app = FakeApp.init(alloc);
+    defer app.deinit();
+    try app.input_runtime.textReplacementState().replace(alloc, "my draft");
+    const levels = [_]types.ReasoningEffort{types.ReasoningEffort.literal("low")};
+    try app.input_runtime.openEffortMenu(alloc, "test/model", .{ .reasoning_efforts = .fromSlice(&levels) }, .auto);
+    try app.input_runtime.textReplacementState().replace(alloc, "l");
+    app.shell.render_requests = .{};
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("failed prompt") });
+
+    try tickNoop(&app);
+
+    try std.testing.expect(!app.input_runtime.effort_menu.active);
+    try std.testing.expectEqualStrings("my draft", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+}
+
+test "core.app_worker_runtime a failed prompt over a card's model picker gives the set-aside draft back instead of being dropped" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "", "my draft" }) |draft| {
+        var app = FakeApp.init(alloc);
+        defer app.deinit();
+        try app.input_runtime.textReplacementState().replace(alloc, draft);
+        app.input_runtime.setDraftAsideForModelPicker(.agent_choice);
+        try app.input_runtime.textReplacementState().replace(alloc, "/model ");
+        app.shell.render_requests = .{};
+        try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("failed prompt") });
+
+        try tickNoop(&app);
+
+        try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() != .agent_choice);
+        const expected = if (draft.len == 0) "failed prompt" else draft;
+        try std.testing.expectEqualStrings(expected, app.input_runtime.edit_state.input.items);
+        try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+    }
+}
+
+test "core.app_worker_runtime a failed prompt closes the help and settings menus instead of filling their query" {
+    const alloc = std.testing.allocator;
+    const Menu = enum { help, settings };
+    for ([_]Menu{ .help, .settings }) |menu| {
+        for ([_][]const u8{ "", "mod" }) |query| {
+            var app = FakeApp.init(alloc);
+            defer app.deinit();
+            switch (menu) {
+                .help => app.input_runtime.help_menu.open(),
+                .settings => app.input_runtime.settings_menu.open(),
+            }
+            try app.input_runtime.textReplacementState().replace(alloc, query);
+            app.shell.render_requests = .{};
+            try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("failed prompt") });
+
+            try tickNoop(&app);
+
+            try std.testing.expect(!app.input_runtime.help_menu.active);
+            try std.testing.expect(!app.input_runtime.settings_menu.active);
+            try std.testing.expectEqualStrings("failed prompt", app.input_runtime.edit_state.input.items);
+            try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+        }
+    }
+}
+
 test "core.app_worker_runtime applies turn token input as absolute set" {
     var app = FakeApp.init(std.testing.allocator);
     defer app.deinit();
@@ -3111,6 +3548,53 @@ test "core.app_worker_runtime ticks animation for completed assistant presentati
     try std.testing.expect(!app.shell.render_requests.hasReason(.animation));
 }
 
+test "core.app_worker_runtime keeps frames coming for a footer loading marker while idle, and stops when it goes" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+
+    // A server loads in `/mcp`: no turn, no activity row, only the marker.
+    app.shell.loading_marker_active = true;
+    app.shell.render_requests.animation_visible = true;
+    app.shell.render_requests.animation_next_deadline_ms = 1;
+    try tickNoop(&app);
+    try std.testing.expect(app.shell.render_requests.hasReason(.animation));
+
+    // Everything loaded: the next frame showed no marker, so no more frames.
+    app.shell.loading_marker_active = false;
+    app.shell.render_requests = .{ .animation_visible = true, .animation_next_deadline_ms = 1 };
+    try tickNoop(&app);
+    try std.testing.expect(!app.shell.render_requests.hasReason(.animation));
+}
+
+test "core.app_worker_runtime keeps frames coming while a resend's status shows, so its bullet blinks" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+
+    app.agent().stream = .{ .active = true, .turn_started_ms = 1 };
+    app.shell.shimmer_active = true;
+    // A resend stuck before it reaches the network sends no event, and its
+    // label holds still: only frames move its bullet.
+    app.shell.worker_status_state().set_route_recovery(.{
+        .kind = .retrying,
+        .text = types.testRecoveryText("Offline · retrying (try 4)"),
+        .attempt = 4,
+    });
+    app.shell.render_requests = .{ .animation_visible = true, .animation_next_deadline_ms = 1 };
+    try std.testing.expect(Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app), 1));
+    try std.testing.expect(app.shell.render_requests.hasReason(.animation));
+
+    // A wait has no bullet, and the recovery module refreshes its countdown
+    // itself, so it takes no frames.
+    app.shell.worker_status_state().set_route_recovery(.{
+        .kind = .waiting,
+        .text = types.testRecoveryText("Offline · next try in 4s"),
+        .attempt = 4,
+    });
+    app.shell.render_requests = .{ .animation_visible = true, .animation_next_deadline_ms = 1 };
+    try std.testing.expect(!Runtime(FakeApp).advanceVisibleAnimation(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app), 1));
+    try std.testing.expect(!app.shell.render_requests.hasReason(.animation));
+}
+
 test "core.app_worker_runtime ignores turn token updates when stream inactive" {
     var app = FakeApp.init(std.testing.allocator);
     defer app.deinit();
@@ -3159,7 +3643,7 @@ test "core.app_worker_runtime projects route recovery status activity and clears
     switch (app.shell.activityProjection()) {
         .turn_thinking => |thinking| {
             try std.testing.expectEqual(activity_runtime.ActivityProjection.Tone.warning, thinking.tone);
-            try std.testing.expectEqualStrings("⚠ Connection lost · next try in 4s · attempt 1 · 3s", thinking.label);
+            try std.testing.expectEqualStrings("⚠ Connection lost · retrying in 4s (try 2) · 3s", thinking.label);
         },
         .none, .tool_slot => return error.TestUnexpectedResult,
     }
@@ -3238,7 +3722,7 @@ test "core.app_worker_runtime a recovery leaves no status and no recovered summa
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = testWaitingStatus(2) });
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = .{
         .kind = .recovered,
-        .text = testRecoveryText("Connection lost · retrying · attempt 2 · 5s"),
+        .text = testRecoveryText("Connection lost · retrying (try 2) · 5s"),
         .attempt = 2,
     } });
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{ .turn = .{ .compacted_summary = .{
@@ -3337,6 +3821,61 @@ test "core.app_worker_runtime writes a model call as a full-only notice without 
     );
 }
 
+test "a failed call fx sends again shows as a warning in Ctrl+O, and only a final failure as an error" {
+    const Capture = struct {
+        var tones: [2]types.NoticeTone = undefined;
+        var count: usize = 0;
+        fn write(_: *anyopaque, notice: types.SemanticNotice) !void {
+            tones[count] = notice.tone;
+            count += 1;
+        }
+    };
+    Capture.count = 0;
+    var ctx: u8 = 0;
+    const failed: types.ModelCallRecord = .{ .at_ms = 1, .outcome = .failed, .provider = "gateway", .model = "m", .failure = "ReadFailed" };
+    var retried = failed;
+    retried.next_try = 2;
+    try writeModelCallNotice(&ctx, Capture.write, retried, false);
+    try writeModelCallNotice(&ctx, Capture.write, failed, false);
+    try std.testing.expectEqual(types.NoticeTone.warning, Capture.tones[0]);
+    try std.testing.expectEqual(types.NoticeTone.@"error", Capture.tones[1]);
+}
+
+test "a call line of the turn the person stopped is marked for its place above that turn's end, and a later turn's is not" {
+    const Capture = struct {
+        var marks: [2]bool = undefined;
+        var count: usize = 0;
+        fn write(_: *anyopaque, notice: types.SemanticNotice) !void {
+            marks[count] = notice.of_stopped_turn;
+            count += 1;
+        }
+    };
+    Capture.count = 0;
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    var handlers = NoopBridge.handlers(&app);
+    handlers.semantic_notice = Capture.write;
+    const call: types.ModelCallRecord = .{ .at_ms = 1, .outcome = .failed, .provider = "gateway", .model = "m", .failure = "unavailable" };
+
+    // Esc stopped turn 1; its failed call settles as the turn ends.
+    app.agent().worker.processing = true;
+    app.agent().worker.active_turn_id = 1;
+    app.agent().worker.worker_cancel_requested.store(true, .seq_cst);
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .model_call = call });
+    try queueTurnFinished(&app, 1, .interrupted);
+    try Runtime(FakeApp).tick(&app, app.agent(), handlers);
+
+    // The next turn's call, with nothing stopped.
+    app.agent().worker.worker_cancel_requested.store(false, .seq_cst);
+    app.agent().worker.active_turn_id = 2;
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .model_call = call });
+    try Runtime(FakeApp).tick(&app, app.agent(), handlers);
+
+    try std.testing.expectEqual(@as(usize, 2), Capture.count);
+    try std.testing.expect(Capture.marks[0]);
+    try std.testing.expect(!Capture.marks[1]);
+}
+
 const test_held_call: types.ModelCallRecord = .{
     .at_ms = 1_000,
     .elapsed_ms = 900,
@@ -3366,7 +3905,7 @@ test "app worker holds a model call's line behind paced text instead of showing 
     try std.testing.expectEqual(@as(usize, 0), app.shell.lifecycle.notebook.entries.items.len);
     try std.testing.expect(bridge.pacer.hasPending());
 
-    try bridge.tickPacer(0);
+    try bridge.drainPacer();
     try std.testing.expectEqual(@as(usize, 1), bridge.held_call_lines);
     try std.testing.expectEqual(text.len, bridge.emitted_when_call_written);
     try std.testing.expectEqual(@as(usize, 0), bridge.notice_count);
@@ -3405,7 +3944,7 @@ test "core.app_worker_runtime keeps recovery module statuses out of the transcri
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = testWaitingStatus(1) });
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = .{
         .kind = .recovered,
-        .text = testRecoveryText("Connection lost · retrying · attempt 2 · 5s"),
+        .text = testRecoveryText("Connection lost · retrying (try 2) · 5s"),
         .attempt = 2,
     } });
     try tickNoop(&app);
@@ -3767,7 +4306,8 @@ test "core.app_worker_runtime syncState mirrors approvals without opening a pend
         @as(?u32, 2),
         app.agent().approval_prompt.request.?.file.?.preview.lines[0].old_line,
     );
-    try std.testing.expect(app.agent().approval_prompt.review == &review);
+    try std.testing.expect(app.agent().approval_prompt.review != null);
+    try std.testing.expect(app.agent().approval_prompt.review_source == &review);
     try std.testing.expectEqual(
         app.agent().approval_prompt.request.?.id,
         app.agent().approval_prompt.review_request_id,
@@ -3787,7 +4327,15 @@ test "core.app_worker_runtime syncState mirrors approvals without opening a pend
     app.agent().worker.pending_permission_review = &replacement_review;
     Runtime(FakeApp).syncState(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app));
 
-    try std.testing.expect(app.agent().approval_prompt.review == &replacement_review);
+    try std.testing.expect(app.agent().approval_prompt.review_source == &replacement_review);
+    const kept = &(app.agent().approval_prompt.review orelse return error.MissingReview);
+    const viewport = try kept.view().viewport(std.testing.allocator, 0, kept.view().rowCount());
+    defer std.testing.allocator.free(viewport.lines);
+    var shows_replacement = false;
+    for (viewport.lines) |line| {
+        shows_replacement = shows_replacement or std.mem.eql(u8, line.text, "after again");
+    }
+    try std.testing.expect(shows_replacement);
     try std.testing.expectEqual(@as(usize, 0), app.approval_screen.document_scroll_rows);
     try std.testing.expect(app.approval_screen.screen_commit == null);
 
@@ -3848,6 +4396,25 @@ test "core.app_worker_runtime syncState freezes the turn clock while an approval
     app.agent().worker.pending_permission_request = null;
     Runtime(FakeApp).syncState(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app));
     try std.testing.expect(!app.agent().approval_prompt.isActive());
+    try std.testing.expect(app.agent().stream.active);
+    try std.testing.expectEqual(@as(i64, 0), app.agent().stream.waiting_since_ms);
+}
+
+test "core.app_worker_runtime syncState holds the turn clock while a compaction runs" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+
+    app.agent().worker.processing = true;
+    app.agent().stream.active = true;
+    app.agent().stream.turn_started_ms = io_mod.milliTimestamp() - 615_000;
+    const id = app.agent().worker.compaction.begin(.automatic, 1, io_mod.milliTimestamp());
+    app.agent().worker.compaction.running(id, .summary);
+    Runtime(FakeApp).syncState(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app));
+    try std.testing.expect(app.agent().stream.waiting_since_ms > 0);
+
+    // A failed compaction's feedback stays on screen but holds nothing.
+    app.agent().worker.compaction.settle(id, compaction_activity.failure(error.ConnectionTimedOut, .summary, false), io_mod.milliTimestamp());
+    Runtime(FakeApp).syncState(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app));
     try std.testing.expect(app.agent().stream.active);
     try std.testing.expectEqual(@as(i64, 0), app.agent().stream.waiting_since_ms);
 }
@@ -4233,7 +4800,7 @@ test "app worker drains prior paced batch without splitting assistant turn" {
         .assistant_presentation = .{ .text = @constCast("paced before start") },
     });
     try Runtime(FakeApp).tick(&app, (&app).agent(), bridge.handlers());
-    try bridge.tickPacer(0);
+    try bridge.drainPacer();
 
     try std.testing.expect(!bridge.pacer.hasPending());
     try std.testing.expectEqual(@as(usize, 1), app.shell.lifecycle.notebook.entries.items.len);
@@ -4270,7 +4837,7 @@ test "core.app_worker_runtime question boundary drains paced text before opening
         .assistant_presentation = .{ .text = @constCast("paced before question") },
     });
     try Runtime(FakeApp).tick(&app, (&app).agent(), bridge.handlers());
-    try bridge.tickPacer(0);
+    try bridge.drainPacer();
     try std.testing.expect(!bridge.pacer.hasPending());
 
     app.agent().worker.pending_question = true;
@@ -4300,7 +4867,7 @@ test "core.app_worker_runtime prompt boundary drains paced text before writing t
         .assistant_presentation = .{ .text = @constCast("paced before prompt") },
     });
     try Runtime(FakeApp).tick(&app, (&app).agent(), bridge.handlers());
-    try bridge.tickPacer(0);
+    try bridge.drainPacer();
     try std.testing.expect(!bridge.pacer.hasPending());
 
     app.agent().stream = .{
@@ -4679,10 +5246,11 @@ test "core.app_worker_runtime text turn finishes after its rendered block" {
 
     try std.testing.expectEqual(@as(usize, 0), bridge.drain_count);
     try std.testing.expectEqual(@as(usize, 1), bridge.history_count);
+    try std.testing.expectEqual(@as(usize, 1), app.persisted_finishes.items.len);
     try std.testing.expectEqual(@as(usize, 0), bridge.finish_count);
     try std.testing.expectEqual(@as(usize, 0), app.shell.lifecycle.notebook.entries.items.len);
     try std.testing.expect(bridge.pacer.hasPending());
-    try std.testing.expect(bridge.pacer.deferred_turn != null);
+    try std.testing.expect(bridge.pacer.deferred_presentation != null);
 
     try bridge.tickPacer(0);
     try std.testing.expectEqualStrings(
@@ -4690,7 +5258,7 @@ test "core.app_worker_runtime text turn finishes after its rendered block" {
         app.shell.lifecycle.notebook.entries.items[0].assistant_turn.segments.text.items,
     );
     try std.testing.expectEqual(@as(usize, 1), bridge.finish_count);
-    try std.testing.expect(bridge.pacer.deferred_turn == null);
+    try std.testing.expect(bridge.pacer.deferred_presentation == null);
     try std.testing.expect(!bridge.pacer.hasPending());
 }
 
@@ -5630,11 +6198,12 @@ test "worker finish delivery separates unaccepted work from committed presentati
     }
 }
 
-test "unaccepted worker finish records save failure and stops the detached suffix" {
+test "unaccepted worker finish records save failure, keeps deferred presentation intact, and stops the detached suffix" {
     var app = FakeApp.init(std.testing.allocator);
     defer app.deinit();
     app.agent().worker.processing = true;
     app.finish_persistence_error = error.InputOutput;
+    app.pacer.deferred_presentation = .{ .is_assistant = true, .terminal_outcome = .completed };
     const Capture = struct {
         fn history(_: *anyopaque, _: types.FinishedPrompt) !HistoryDelivery {
             return error.InjectedDeliveryFailure;
@@ -5642,47 +6211,19 @@ test "unaccepted worker finish records save failure and stops the detached suffi
     };
     var handlers = NoopBridge.handlers(&app);
     handlers.append_history_turn = Capture.history;
-    for (0..2) |_| {
+    for ([_][]const u8{ "earlier answer", "answer" }) |answer| {
         try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{ .turn = .{ .assistant = .{
             .user = .{ .text = @constCast("request") },
-            .assistant = @constCast("answer"),
+            .assistant = @constCast(answer),
         } } } });
     }
     try std.testing.expectError(error.InjectedDeliveryFailure, Runtime(FakeApp).tick(&app, (&app).agent(), handlers));
     try std.testing.expectEqual(@as(?anyerror, error.InputOutput), app.agent().session_persistence.shutdown_failure);
     try std.testing.expectEqual(@as(usize, 0), app.persisted_finishes.items.len);
-    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.events.items.len);
-}
-
-test "a finish the drain's handler cannot save after the pacer's turn failed to save is acknowledged as dropped" {
-    const alloc = std.testing.allocator;
-    var app = FakeApp.init(alloc);
-    defer app.deinit();
-    app.agent().worker.processing = true;
-    app.finish_persistence_error = error.InputOutput;
-    // The pacer still holds an earlier finished turn. When the handler fails,
-    // the drain saves that turn first, and the save fails, so it may not save
-    // the finish the handler was applying.
-    app.pacer.deferred_turn = try types.dupeFinishedPrompt(alloc, .{ .turn = .{ .assistant = .{
-        .user = .{ .text = @constCast("earlier request") },
-        .assistant = @constCast("earlier answer"),
-    } } });
-    const Capture = struct {
-        fn history(_: *anyopaque, _: types.FinishedPrompt) !HistoryDelivery {
-            return error.InjectedDeliveryFailure;
-        }
-    };
-    var handlers = NoopBridge.handlers(&app);
-    handlers.append_history_turn = Capture.history;
-    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{ .turn = .{ .assistant = .{
-        .user = .{ .text = @constCast("request") },
-        .assistant = @constCast("answer"),
-    } } } });
-    try std.testing.expectError(error.InjectedDeliveryFailure, Runtime(FakeApp).tick(&app, (&app).agent(), handlers));
-    try std.testing.expectEqual(@as(usize, 0), app.persisted_finishes.items.len);
-    try std.testing.expect(app.pacer.deferred_turn == null);
-    // The finish that was not saved is acknowledged as dropped, once.
+    try std.testing.expect(app.pacer.deferred_presentation != null);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.committed_finishes);
     try std.testing.expectEqual(@as(usize, 1), app.agent().worker.dropped_finishes);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.events.items.len);
 }
 
 test "a segment scan resumed at any split point decides like one full scan" {
@@ -5699,7 +6240,7 @@ test "a segment scan resumed at any split point decides like one full scan" {
         .clear_route_recovery_status,
         .{ .begin_prompt = .{ .text = &prompt_text } },
         .{ .begin_presented_prompt = 5 },
-        .{ .begin_resumed_prompt = 6 },
+        .{ .begin_resumed_prompt = .{ .turn_id = 6, .author = .user } },
         finished.phase(5),
         finished.phase(6),
         finished.event(5, .interrupted),
@@ -5986,7 +6527,7 @@ const GateApp = struct {
     }
 };
 
-test "a finished turn the pacer replaces or clears is acknowledged as dropped, and the one it holds is not" {
+test "clearing or replacing a deferred presentation in the pacer does not drop or touch the worker commit gate" {
     const alloc = std.testing.allocator;
     var app: GateApp = .{ .alloc = alloc };
     defer app.agent().session_persistence.deinit(alloc);
@@ -6001,24 +6542,17 @@ test "a finished turn the pacer replaces or clears is acknowledged as dropped, a
     app.takeAndDrop();
     try std.testing.expectEqual(@as(u32, 2), agent.worker.unacknowledged_finishes);
 
+    // Replacing or clearing deferred presentations in the pacer touches
+    // presentation only and never calls acknowledgeFinishDropped.
     try app.pacer.enqueue(alloc, "text still showing");
-    const first: types.FinishedPrompt = .{ .turn = .{ .assistant = .{ .user = .{ .text = @constCast("prompt") }, .assistant = @constCast("first") } } };
-    const second: types.FinishedPrompt = .{ .turn = .{ .assistant = .{ .user = .{ .text = @constCast("prompt") }, .assistant = @constCast("second") } } };
-    try std.testing.expect(try Runtime(GateApp).deferFinish(&app, agent, first));
-    // The pacer holds the first turn, which a commit will still acknowledge.
+    try std.testing.expect(app.pacer.deferFinish(.{ .is_assistant = true, .terminal_outcome = .completed }));
+    try std.testing.expect(app.pacer.deferFinish(.{ .is_assistant = true, .terminal_outcome = .interrupted }));
     try std.testing.expectEqual(@as(u32, 2), agent.worker.unacknowledged_finishes);
-    // A second turn replaces it unsaved: that one is acknowledged as dropped.
-    try std.testing.expect(try Runtime(GateApp).deferFinish(&app, agent, second));
-    try std.testing.expectEqual(@as(u32, 1), agent.worker.unacknowledged_finishes);
-    // Clearing the pacer drops the second.
+
     Runtime(GateApp).clearPacer(&app, agent, "cancel");
-    try std.testing.expect(app.pacer.deferred_turn == null);
-    try std.testing.expectEqual(@as(u32, 0), agent.worker.unacknowledged_finishes);
-    // Clearing a pacer that holds no turn acknowledges nothing.
-    try app.pushFinish("third");
-    app.takeAndDrop();
-    Runtime(GateApp).clearPacer(&app, agent, "cancel");
-    try std.testing.expectEqual(@as(u32, 1), agent.worker.unacknowledged_finishes);
+    try std.testing.expect(app.pacer.deferred_presentation == null);
+    try std.testing.expect(!app.pacer.hasPending());
+    try std.testing.expectEqual(@as(u32, 2), agent.worker.unacknowledged_finishes);
 }
 
 test "a finished turn the loop does not save after an earlier save failure is acknowledged as dropped" {
@@ -6040,4 +6574,411 @@ test "a finished turn the loop does not save after an earlier save failure is ac
     // The drain failed after a save failure, so it may not save what is left.
     Runtime(GateApp).preserveFinishedAfterDrainFailure(&app, agent, &batch, false);
     try std.testing.expectEqual(@as(u32, 0), agent.worker.unacknowledged_finishes);
+}
+
+/// An app whose drain commits history and acknowledges the commit gate
+/// immediately, while its pacer shows text into `emitted` and defers only
+/// presentation.
+const FlushApp = struct {
+    alloc: std.mem.Allocator,
+    workspace_root: []const u8 = "",
+    input_runtime: InputRuntime = .{},
+    pacer: assistant_pacer.AssistantPacer = .{},
+    main_agent: struct {
+        total_input_tokens: u64 = 0,
+        total_output_tokens: u64 = 0,
+        total_web_search_requests: u64 = 0,
+        session: @import("../session/session.zig").SessionRuntime = .{ .max_history_turns = 8 },
+        session_persistence: app_session_runtime.Persistence = .{},
+        worker: worker_runtime.WorkerRuntime = .{},
+        stream: types.StreamState = .{},
+        approval_prompt: FakeApprovalPrompt = .{},
+        question_prompt: FakeQuestionPrompt = .{},
+    } = .{},
+    shell: struct {
+        shimmer_active: bool = false,
+        render_requests: render_request.RenderRequestState = .{},
+        status_state: worker_status.State = .none,
+        pub fn activityProjection(_: *const @This()) activity_runtime.ActivityProjection {
+            return .none;
+        }
+        pub fn worker_status_state(self: *@This()) *worker_status.State {
+            return &self.status_state;
+        }
+        fn appendTurnSummaryEntry(_: *@This(), _: std.mem.Allocator, _: types.TurnSummary) !u32 {
+            return 0;
+        }
+        fn finishLifecycleBatch(_: *@This(), _: std.mem.Allocator) !void {}
+        fn resetCommandOutputDisplay(_: *@This(), _: std.mem.Allocator, _: []const u8) void {}
+    } = .{},
+    emitted: std.ArrayList(u8) = .empty,
+    emit_attempts: usize = 0,
+    present_attempts: usize = 0,
+    fail_emit: bool = false,
+    fail_commit: bool = false,
+    fail_presentation: bool = false,
+    commits: usize = 0,
+    permission_state: struct {
+        authority_mutex: std.Io.Mutex = .init,
+    } = .{},
+
+    const finished_turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("prompt") }, .assistant = @constCast("answer") } };
+
+    pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+        return &self.main_agent;
+    }
+
+    pub fn toolAdvertisementSet(_: *const @This(), _: anytype) @import("../tooling/tool_set.zig").ToolSet {
+        return @import("../../builtins/tools.zig").advertisement_set;
+    }
+
+    pub fn writeDomainNotice(_: *@This(), _: types.SemanticNotice, _: bool) !void {}
+
+    fn deinit(self: *FlushApp) void {
+        self.agent().session_persistence.deinit(self.alloc);
+        self.agent().session.deinit(self.alloc);
+        self.agent().worker.deinit(std.heap.c_allocator);
+        self.input_runtime.deinit(self.alloc);
+        self.pacer.deinit(self.alloc);
+        self.emitted.deinit(self.alloc);
+    }
+
+    fn pacerCallbacks(self: *FlushApp) assistant_pacer.TickCallbacks {
+        return .{ .emit_ctx = self, .emit_fn = FlushApp.emit, .finish_ctx = self, .finish_fn = FlushApp.presentFinish };
+    }
+
+    fn noopLifecycleSnapshot(_: *anyopaque) activity_runtime.LifecycleSnapshot {
+        return .{
+            .finalized_turn_watermark = 0,
+            .active_tool_count = 0,
+            .focused_entry_id = null,
+            .focused_activity_kind = null,
+            .activity = .none,
+        };
+    }
+
+    fn noopLifecycleRecord(_: *anyopaque, _: types.ToolLifecycleId) ?activity_runtime.ToolPresentationRecord {
+        return null;
+    }
+
+    fn noopApplyLifecycle(raw: *anyopaque, _: std.mem.Allocator, _: types.ToolLifecycleEvent) !activity_runtime.LifecycleTransition {
+        return .{
+            .previous_focused_entry_id = null,
+            .snapshot = noopLifecycleSnapshot(raw),
+            .applied_activity_kind = null,
+            .terminal_record = null,
+        };
+    }
+
+    fn noopFinishLifecycleBatch(_: *anyopaque, _: std.mem.Allocator) !void {}
+
+    fn handlers(self: *FlushApp) WorkerEventHandlers {
+        return .{
+            .ctx = self,
+            .tool_lifecycle = .{
+                .ctx = self,
+                .snapshot_fn = noopLifecycleSnapshot,
+                .record_fn = noopLifecycleRecord,
+                .apply_fn = noopApplyLifecycle,
+                .finish_batch_fn = noopFinishLifecycleBatch,
+            },
+            .write_user_prompt = NoopBridge.user,
+            .append_text = appendText,
+            .drain_assistant_text = NoopBridge.drain,
+            .open_model_picker = NoopBridge.openModelPicker,
+            .semantic_notice = NoopBridge.notice,
+            .command_output = NoopBridge.output,
+            .command_output_complete = NoopBridge.outputComplete,
+            .diff_block = NoopBridge.diff,
+            .append_history_turn = appendHistoryTurn,
+            .session_grant = NoopBridge.grant,
+            .error_text = NoopBridge.err,
+        };
+    }
+
+    fn appendText(raw: *anyopaque, text: []const u8) anyerror!void {
+        const self: *FlushApp = @ptrCast(@alignCast(raw));
+        try self.pacer.enqueue(self.alloc, text);
+    }
+
+    fn appendHistoryTurn(raw: *anyopaque, finished: types.FinishedPrompt) anyerror!HistoryDelivery {
+        const self: *FlushApp = @ptrCast(@alignCast(raw));
+        self.commits += 1;
+        self.agent().worker.acknowledgeFinishCommitted();
+        if (self.fail_commit) return error.OutOfMemory;
+        const presentation = assistant_pacer.DeferredPresentation.fromFinishedPrompt(finished);
+        if (self.pacer.deferFinish(presentation)) return .retained;
+        return .{ .settled = try FlushApp.presentFinish(self, presentation) };
+    }
+
+    fn emit(ctx: *anyopaque, text: []const u8) anyerror!void {
+        const self: *FlushApp = @ptrCast(@alignCast(ctx));
+        self.emit_attempts += 1;
+        if (self.fail_emit) return error.BrokenPipe;
+        try self.emitted.appendSlice(self.alloc, text);
+    }
+
+    fn presentFinish(ctx: *anyopaque, _: assistant_pacer.DeferredPresentation) anyerror!assistant_pacer.FinishResult {
+        const self: *FlushApp = @ptrCast(@alignCast(ctx));
+        self.present_attempts += 1;
+        if (self.fail_presentation) return .{ .presentation_failed = error.BrokenPipe };
+        return .committed;
+    }
+
+    fn queuedRequest(gpa: std.mem.Allocator, prompt: []const u8) !worker_runtime.QueuedPrompt {
+        return .{
+            .author = .user,
+            .prompt = try gpa.dupe(u8, prompt),
+            .images = &.{},
+            .model = try gpa.dupe(u8, "test-model"),
+            .api_key = try gpa.dupe(u8, "test-key"),
+            .permission_mode = .auto,
+            .history = try gpa.alloc(types.HistoryTurn, 0),
+            .grants = try gpa.alloc(types.PermissionGrant, 0),
+        };
+    }
+
+    fn drainTurnWithMailBehindPacer(self: *FlushApp, shown: []const u8) !void {
+        const gpa = std.heap.c_allocator;
+        const worker = &self.agent().worker;
+        worker.enableCommitGate();
+        worker.worker_processing = true;
+        worker.active_turn_id = 9;
+        worker.direct_steering_closed = true;
+        try worker.pushEvent(gpa, .{ .assistant_presentation = .{ .text = @constCast(shown) } });
+        try worker.pushEvent(gpa, .{ .finish_prompt = .{ .turn = finished_turn } });
+        try worker.postMail(gpa, try queuedRequest(gpa, "a report"));
+        try std.testing.expect(worker.queued_prompts.items[0].delivery.isContinuation());
+        worker.finishProcessing();
+        try Runtime(FlushApp).tick(self, self.agent(), self.handlers());
+    }
+};
+
+test "a finished turn with held mail behind paced text commits at drain and releases the gate immediately" {
+    var app: FlushApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    const agent = app.agent();
+    try app.drainTurnWithMailBehindPacer("still showing");
+
+    // Committed and acknowledged at drain while presentation remains deferred in pacer.
+    try std.testing.expectEqual(@as(usize, 1), app.commits);
+    try std.testing.expectEqual(@as(u32, 0), agent.worker.unacknowledged_finishes);
+    try std.testing.expect(!agent.worker.commitGateWaitsForCommit());
+    try std.testing.expect(app.pacer.hasPending());
+    try std.testing.expect(app.pacer.deferred_presentation != null);
+    try std.testing.expectEqual(@as(usize, 0), app.present_attempts);
+
+    const work = (try agent.worker.tryTakeNextWork(std.heap.c_allocator)) orelse return error.TestExpectedReportToStart;
+    defer worker_runtime.freeWorkItem(std.heap.c_allocator, work);
+    try std.testing.expectEqualStrings("a report", work.prompt.prompt);
+
+    try app.pacer.flushPresentationAtBoundary(app.alloc, 0, app.pacerCallbacks());
+    try std.testing.expectEqualStrings("still showing", app.emitted.items);
+    try std.testing.expectEqual(@as(usize, 1), app.present_attempts);
+    try std.testing.expect(!app.pacer.hasPending());
+}
+
+test "a typed prompt behind a deferred presentation starts immediately once drained" {
+    const gpa = std.heap.c_allocator;
+    var app: FlushApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    const agent = app.agent();
+    agent.worker.enableCommitGate();
+    try agent.worker.pushEvent(gpa, .{ .assistant_presentation = .{ .text = @constCast("still showing") } });
+    try agent.worker.pushEvent(gpa, .{ .finish_prompt = .{ .turn = FlushApp.finished_turn } });
+    try agent.worker.enqueuePrompt(gpa, try FlushApp.queuedRequest(gpa, "typed"));
+    try std.testing.expect(agent.worker.commitGateWaitsForCommit());
+
+    try Runtime(FlushApp).tick(&app, agent, app.handlers());
+    try std.testing.expectEqual(@as(usize, 1), app.commits);
+    try std.testing.expect(app.pacer.deferred_presentation != null);
+    try std.testing.expect(!agent.worker.commitGateWaitsForCommit());
+
+    const work = (try agent.worker.tryTakeNextWork(gpa)) orelse return error.TestExpectedTypedPromptToStart;
+    defer worker_runtime.freeWorkItem(gpa, work);
+    try std.testing.expectEqualStrings("typed", work.prompt.prompt);
+}
+
+test "a drain commit failure is acknowledged without blocking the next hold" {
+    var app: FlushApp = .{ .alloc = std.testing.allocator, .fail_commit = true };
+    defer app.deinit();
+    const agent = app.agent();
+    try std.testing.expectError(error.OutOfMemory, app.drainTurnWithMailBehindPacer("still showing"));
+
+    try std.testing.expectEqual(@as(usize, 1), app.commits);
+    try std.testing.expectEqual(@as(u32, 0), agent.worker.unacknowledged_finishes);
+    try std.testing.expect(!agent.worker.commitGateWaitsForCommit());
+
+    app.fail_commit = false;
+    app.pacer.clear(app.alloc);
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .assistant_presentation = .{ .text = @constCast("second") } });
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{ .turn = FlushApp.finished_turn } });
+    try Runtime(FlushApp).tick(&app, agent, app.handlers());
+    try std.testing.expectEqual(@as(usize, 2), app.commits);
+    try std.testing.expectEqual(@as(u32, 0), agent.worker.unacknowledged_finishes);
+}
+
+test "typed text that missed a finished turn starts immediately after drain commit while presentation stays deferred" {
+    var app: FlushApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    const agent = app.agent();
+    const gpa = std.heap.c_allocator;
+    const worker = &agent.worker;
+    worker.enableCommitGate();
+    worker.worker_processing = true;
+    worker.active_turn_id = 9;
+    try worker.admitInteractivePrompt(gpa, try FlushApp.queuedRequest(gpa, "typed while the turn ran"));
+    try worker.pushEvent(gpa, .{ .assistant_presentation = .{ .text = @constCast("still showing") } });
+    try worker.pushEvent(gpa, .{ .finish_prompt = .{ .turn = FlushApp.finished_turn } });
+    worker.finishProcessing();
+    try std.testing.expect(worker.queued_prompts.items[0].delivery.isContinuation());
+
+    try Runtime(FlushApp).tick(&app, agent, app.handlers());
+
+    try std.testing.expectEqual(@as(usize, 1), app.commits);
+    try std.testing.expectEqual(@as(u32, 0), worker.unacknowledged_finishes);
+    try std.testing.expect(app.pacer.deferred_presentation != null);
+    const work = (try worker.tryTakeNextWork(gpa)) orelse return error.TestExpectedTextToStart;
+    defer worker_runtime.freeWorkItem(gpa, work);
+    try std.testing.expectEqualStrings("typed while the turn ran", work.prompt.prompt);
+}
+
+test "deferred presentation failure traces once, clears deferred_presentation, and does not block the commit gate" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "presentation-fail-trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "pacer");
+
+    var app: FlushApp = .{ .alloc = alloc, .fail_presentation = true };
+    defer app.deinit();
+    const agent = app.agent();
+    try app.drainTurnWithMailBehindPacer("still showing");
+    try std.testing.expectEqual(@as(usize, 1), app.commits);
+    try std.testing.expectEqual(@as(u32, 0), agent.worker.unacknowledged_finishes);
+    try std.testing.expect(app.pacer.deferred_presentation != null);
+
+    // Draining the pacer hits presentation_failed: traced, cleared, and does not error.
+    try app.pacer.flushPresentationAtBoundary(alloc, 0, app.pacerCallbacks());
+    try std.testing.expectEqual(@as(usize, 1), app.present_attempts);
+    try std.testing.expect(app.pacer.deferred_presentation == null);
+    try std.testing.expect(!app.pacer.hasPending());
+    try std.testing.expect(!agent.worker.commitGateWaitsForCommit());
+
+    debug_trace.shutdown();
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &file, 1024 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "deferred finish presentation failed"));
+}
+
+test "B1828 U3: restore_failed_prompt closes /usage with empty search and restores prompt" {
+    const alloc = std.testing.allocator;
+    var app = FakeApp.init(alloc);
+    defer app.deinit();
+
+    app.input_runtime.usage_menu.active = true;
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("fix the bug") });
+    try tickNoop(&app);
+
+    try std.testing.expect(!app.input_runtime.usage_menu.active);
+    try std.testing.expectEqualStrings("fix the bug", app.input_runtime.edit_state.input.items);
+}
+
+test "B1828 U4: restore_failed_prompt closes /usage with typed search and restores prompt" {
+    const alloc = std.testing.allocator;
+    var app = FakeApp.init(alloc);
+    defer app.deinit();
+
+    app.input_runtime.usage_menu.active = true;
+    try app.input_runtime.textReplacementState().replace(alloc, "op");
+
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("fix the bug") });
+    try tickNoop(&app);
+
+    try std.testing.expect(!app.input_runtime.usage_menu.active);
+    try std.testing.expectEqualStrings("fix the bug", app.input_runtime.edit_state.input.items);
+}
+
+test "B1828 U5: restore_failed_prompt restores stashed draft over /usage and traces composer_occupied" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "restore-trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "worker,input");
+
+    var app = FakeApp.init(alloc);
+    defer app.deinit();
+
+    try app.input_runtime.textReplacementState().replace(alloc, "keep draft");
+    app.input_runtime.stashUsageDraft();
+    app.input_runtime.usage_menu.active = true;
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("fix the bug") });
+    try tickNoop(&app);
+
+    try std.testing.expect(!app.input_runtime.usage_menu.active);
+    try std.testing.expectEqualStrings("keep draft", app.input_runtime.edit_state.input.items);
+
+    debug_trace.shutdown();
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &file, 1024 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "event=restore_failed_prompt_skipped reason=composer_occupied") != null);
+}
+
+test "restore_failed_prompt over /usage keeps a draft history browsing set aside behind the empty composer" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "restore-trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "worker");
+
+    var app = FakeApp.init(alloc);
+    defer app.deinit();
+
+    // Up recalled an entry over a typed draft, and the entry was cleared.
+    try app.input_runtime.composer_history.installTextEntries(alloc, &.{"history entry"});
+    app.input_runtime.composer_history.index = 0;
+    app.input_runtime.composer_history.draft = .{};
+    try app.input_runtime.composer_history.draft.?.text.appendSlice(alloc, "kept draft");
+    app.input_runtime.stashUsageDraft();
+    app.input_runtime.usage_menu.active = true;
+
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("fix the bug") });
+    try tickNoop(&app);
+
+    try std.testing.expect(!app.input_runtime.usage_menu.active);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    const browsed = app.input_runtime.composer_history.draftView();
+    try std.testing.expect(browsed != null);
+    try std.testing.expectEqualStrings("kept draft", browsed.?.text);
+
+    debug_trace.shutdown();
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &file, 1024 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "event=restore_failed_prompt_skipped reason=composer_occupied prompt_bytes=11") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "fix the bug") == null);
 }

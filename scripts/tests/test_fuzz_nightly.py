@@ -1,24 +1,34 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import pathlib
+import posixpath
 import tempfile
 import unittest
+from unittest import mock
 
 from scripts import fuzz_nightly
 from scripts.fuzz_nightly import (
+    DEFAULT_CHECK_ITERATIONS,
+    FuzzNightlyError,
     INPUT_HEADER,
     Outcome,
     Target,
+    check_debug_fuzz,
     classify,
     confirm_reproducer,
     fuzz_target,
+    has_nonzero_coverage,
     issue_body,
     load_targets,
+    main,
     matrix_names,
     recover_inputs,
     report,
 )
+from scripts import unit_test_shards, zig_facts, zig_text
 
 TARGET = Target(
     name="sse_framing",
@@ -45,6 +55,26 @@ FAILED_ROUND = (
 def write_input_file(path: pathlib.Path, payload: bytes, padding: int = 64) -> None:
     header = INPUT_HEADER.pack(0x153F9EE4D2A0F02A, 0, 0, len(payload))
     path.write_bytes(header + payload + b"\x00" * padding)
+
+
+def root_imports(text: str) -> list[str]:
+    """Each file a Zig source imports, in order, as one normalized path, so
+    `./a.zig` and `a.zig` name the same file."""
+    facts = zig_facts.read_text(text)
+    if facts.error is not None:
+        raise ValueError(facts.error)
+    return [posixpath.normpath(path) for _, path in facts.imports]
+
+
+def in_test(body: str) -> str:
+    """`body` as the statements of a test block, as src/fuzz_targets.zig holds its imports."""
+    return "test {\n" + body + "}\n"
+
+
+def duplicate_imports(text: str) -> list[str]:
+    """Each file that Zig source `text` imports more than once."""
+    imports = root_imports(text)
+    return sorted({path for path in imports if imports.count(path) > 1})
 
 
 class FakeRunner:
@@ -85,9 +115,9 @@ class RegistryTests(unittest.TestCase):
 
     def test_every_target_names_one_fuzz_test_its_binary_reaches(self) -> None:
         src = fuzz_nightly.REPO_ROOT / "src"
-        fuzz_root = (src / "fuzz_targets.zig").read_text()
+        imported = set(root_imports(zig_text.read(src / "fuzz_targets.zig")))
         session_manager = src / "core" / "session_manager"
-        sources = {path: path.read_text() for path in src.rglob("*.zig")}
+        sources = {path: zig_text.read(path) for path in src.rglob("*.zig")}
         for target in load_targets():
             with self.subTest(target=target.name):
                 declaration = f'test "{target.test}" {{'
@@ -98,7 +128,36 @@ class RegistryTests(unittest.TestCase):
                 in_session_manager = files[0].is_relative_to(session_manager)
                 self.assertEqual(target.module == "session_manager", in_session_manager)
                 if target.module == "fx":
-                    self.assertIn(f'@import("{files[0].relative_to(src).as_posix()}")', fuzz_root)
+                    path = files[0].relative_to(src).as_posix()
+                    self.assertTrue(path in imported, f"{target.name}: src/fuzz_targets.zig must import {path}")
+
+    def test_fuzz_root_imports_each_file_once(self) -> None:
+        # The membership check above passes when a file is imported twice, so
+        # a copied import line would go unseen.
+        fuzz_root = zig_text.read(fuzz_nightly.REPO_ROOT / "src" / "fuzz_targets.zig")
+        self.assertEqual([], duplicate_imports(fuzz_root))
+
+    def test_a_commented_out_import_is_not_an_import(self) -> None:
+        self.assertEqual(["b.zig"], root_imports(in_test('// _ = @import("a.zig");\n_ = @import("b.zig");\n')))
+
+    def test_an_import_named_again_in_a_trailing_comment_is_imported_once(self) -> None:
+        self.assertEqual([], duplicate_imports(in_test('_ = @import("a.zig"); // replaces @import("a.zig")\n')))
+
+    def test_a_dot_slash_path_names_the_same_file(self) -> None:
+        self.assertEqual(["a.zig"], duplicate_imports(in_test('_ = @import("a.zig");\n_ = @import("./a.zig");\n')))
+
+    def test_a_multiline_import_counts(self) -> None:
+        self.assertEqual(["a.zig"], duplicate_imports(in_test('_ = @import("a.zig");\n_ = @import(\n    "a.zig",\n);\n')))
+
+    def test_every_target_filter_selects_only_its_fuzz_test(self) -> None:
+        # `zig build fuzz` keeps each test whose name contains a registered
+        # name, and confirm_reproducer replays raw candidates that way, so any
+        # other test it keeps can fail on a harmless candidate and be blamed.
+        # The test names the unit test shards read, from every file in src/.
+        names = [name for path in (fuzz_nightly.REPO_ROOT / "src").rglob("*.zig") for name in unit_test_shards._named_tests(path)]
+        for target in load_targets():
+            with self.subTest(target=target.name):
+                self.assertEqual([target.test], [name for name in names if target.test in name])
 
 
 class ClassifyTests(unittest.TestCase):
@@ -294,6 +353,143 @@ class ReportTests(unittest.TestCase):
 
         self.assertEqual("opened an issue", action)
         self.assertIn("Nightly fuzz failure: sse_framing", calls[-1])
+
+
+class DebugFuzzCheckTests(unittest.TestCase):
+    GOOD_DEBUG_ROUND = (
+        CLEAN_ROUND
+        + "Coverage: 0/25057 -> 904/25057 (3.61%)\n"
+    )
+    ZERO_COVERAGE_ROUND = (
+        CLEAN_ROUND
+        + "Coverage: 0/25057 -> 0/25057 (0.00%)\n"
+    )
+    MISSING_TEST_ROUND = "Build Summary: 1/1\n"
+
+    def test_accepts_good_output_with_nonzero_coverage(self) -> None:
+        calls: list[list[str]] = []
+
+        def runner(command, cwd, timeout):
+            calls.append(list(command))
+            return Outcome(self.GOOD_DEBUG_ROUND, 0)
+
+        status, outcome = check_debug_fuzz(TARGET, fuzz_nightly.REPO_ROOT, iterations=1000, runner=runner)
+
+        self.assertEqual("ok", status)
+        self.assertEqual(0, outcome.returncode)
+        self.assertEqual(
+            [["zig", "build", "fuzz", f"-Dfuzz-target={TARGET.name}", "--fuzz=1000"]],
+            calls,
+        )
+
+    def test_rejects_failing_input_even_when_zig_exits_zero(self) -> None:
+        outcome = Outcome(FAILED_ROUND + "Coverage: 0/25057 -> 904/25057 (3.61%)\n", 0)
+        # Old workflow step only checked returncode == 0 and would pass here.
+        self.assertEqual(0, outcome.returncode)
+
+        status, _ = check_debug_fuzz(
+            TARGET, fuzz_nightly.REPO_ROOT, iterations=1000, runner=lambda *_: outcome
+        )
+
+        self.assertEqual("failure", status)
+
+    def test_rejects_missing_fuzz_test_line_even_when_zig_exits_zero(self) -> None:
+        outcome = Outcome(self.MISSING_TEST_ROUND, 0)
+        # Old workflow step only checked returncode == 0 and would pass here.
+        self.assertEqual(0, outcome.returncode)
+
+        status, _ = check_debug_fuzz(
+            TARGET, fuzz_nightly.REPO_ROOT, iterations=1000, runner=lambda *_: outcome
+        )
+
+        self.assertEqual("missing-test", status)
+
+    def test_rejects_zero_or_missing_coverage_even_when_zig_exits_zero(self) -> None:
+        for output in (self.ZERO_COVERAGE_ROUND, CLEAN_ROUND):
+            outcome = Outcome(output, 0)
+            # Old workflow step only checked returncode == 0 and would pass here.
+            self.assertEqual(0, outcome.returncode)
+
+            status, _ = check_debug_fuzz(
+                TARGET, fuzz_nightly.REPO_ROOT, iterations=1000, runner=lambda *_: outcome
+            )
+
+            self.assertEqual("zero-coverage", status)
+
+    def test_rejects_non_positive_iterations(self) -> None:
+        for bad in (0, -1, -5):
+            with self.assertRaisesRegex(FuzzNightlyError, "iterations must be positive"):
+                check_debug_fuzz(TARGET, fuzz_nightly.REPO_ROOT, iterations=bad)
+
+    def test_has_nonzero_coverage_handles_single_zero_drop_and_suffixed_lines(self) -> None:
+        self.assertTrue(has_nonzero_coverage("Coverage: 904/25057 (3.61%)\n"))
+        self.assertFalse(has_nonzero_coverage("Coverage: 0/0 (0.00%)\n"))
+        self.assertFalse(has_nonzero_coverage("Coverage: 1/0 (0.00%)\n"))
+        self.assertFalse(has_nonzero_coverage("Coverage: 904/25057 -> 0/25057 (0.00%)\n"))
+        self.assertFalse(has_nonzero_coverage("Coverage: 944/25158foo\n"))
+
+    def test_main_check_returns_cli_exit_codes_and_forwards_output(self) -> None:
+        url_target = fuzz_nightly.find_target(load_targets(), "url_policy")
+        seen_commands: list[list[str]] = []
+
+        def ok_runner(command, cwd, timeout):
+            seen_commands.append(list(command))
+            return Outcome(
+                f'Fuzz test: "{url_target.test}"\nCoverage: 0/25158 -> 944/25158 (3.75%)',
+                0,
+            )
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(fuzz_nightly, "run_process", side_effect=ok_runner),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            rc_ok = main(["check", "--target", "url_policy"])
+
+        self.assertEqual(0, rc_ok)
+        self.assertEqual(
+            [[
+                "zig",
+                "build",
+                "fuzz",
+                "-Dfuzz-target=url_policy",
+                f"--fuzz={DEFAULT_CHECK_ITERATIONS}",
+            ]],
+            seen_commands,
+        )
+        self.assertTrue(stdout.getvalue().endswith("Coverage: 0/25158 -> 944/25158 (3.75%)\n"))
+        self.assertEqual("", stderr.getvalue())
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(
+                fuzz_nightly,
+                "run_process",
+                return_value=Outcome("Build Summary: 1/1\n", 0),
+            ),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            rc_fail = main(["check", "--target", "url_policy", "--iterations", "10"])
+
+        self.assertEqual(1, rc_fail)
+        self.assertEqual("Build Summary: 1/1\n", stdout.getvalue())
+        self.assertIn("error: Debug fuzz check failed (missing-test) for url_policy", stderr.getvalue())
+
+        for bad_argv in (
+            ["check", "--target", "url_policy", "--iterations", "0"],
+            ["check", "--target", "no_such_target"],
+        ):
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                rc_usage = main(bad_argv)
+            self.assertEqual(2, rc_usage)
+            self.assertEqual("", stdout.getvalue())
+            self.assertIn("error:", stderr.getvalue())
 
 
 if __name__ == "__main__":

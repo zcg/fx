@@ -7,6 +7,7 @@ const profile_paths = @import("../../core/shared/profile_paths.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const menu = @import("../../core/mcp_host/menu.zig");
 const verbs = @import("../../core/mcp_host/verbs.zig");
+const menu_frame = @import("menu_frame.zig");
 const row_text = @import("row_text.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const ui_render = @import("../render.zig");
@@ -14,7 +15,26 @@ const ui_render = @import("../render.zig");
 const Allocator = std.mem.Allocator;
 const Row = std.ArrayList(u8);
 
-pub const max_inline_rows: u16 = menu.server_window + 1;
+/// The title and the blank row under it.
+const title_rows: u16 = 2;
+
+/// The title rows and the server window.
+pub const max_inline_rows: u16 = menu.server_window + title_rows;
+
+/// The most rows the menu takes, before the terminal's own limit. A separate
+/// confirmation, such as an approval, takes what the terminal has, so a long
+/// target shows whole wherever it fits.
+pub fn maxInlineRows(p: Projection) u16 {
+    if (p.active() and p.state.screen == .confirm and !asksInPlace(p)) return std.math.maxInt(u16);
+    return max_inline_rows;
+}
+
+/// The lines a server's screen shows below its title in a panel of at most
+/// `row_budget` rows, the menu's `State.window`.
+pub fn serverWindow(row_budget: u16) usize {
+    return std.math.clamp(@as(usize, row_budget) -| title_rows, 1, menu.server_window);
+}
+
 /// Where a server's facts start: after `http`, `runs`, `file`, `status`,
 /// `protocol`, `error`.
 const fact_col: usize = 12;
@@ -34,9 +54,33 @@ pub const Projection = struct {
     /// The project config file, as shown. The profile file is named by
     /// `profile_paths.displayText`.
     project_file: []const u8 = ".mcp.json",
+    /// The phase of fx's animation, which blinks the working marker of a
+    /// server that loads.
+    marker_phase: i16 = 0,
 
     pub fn active(p: Projection) bool {
         return p.state.active;
+    }
+
+    /// Whether the menu shows a server that loads, so its marker needs
+    /// frames: on the list, any server the filter keeps, even one scrolled
+    /// out of the window; on a server's screen, that server until its tools
+    /// are in.
+    pub fn showsLoading(p: Projection) bool {
+        if (!p.active()) return false;
+        switch (p.state.screen) {
+            .list => {
+                var buf: [256]menu.Row = undefined;
+                for (menu.viewOf(&p.state, p.rows, p.filter, p.tools, &buf).rows) |r| {
+                    if (loads(r)) return true;
+                }
+                return false;
+            },
+            .server => {},
+            .confirm => if (!asksInPlace(p)) return false,
+        }
+        const r = p.openRow() orelse return false;
+        return loads(r) or menu.toolsFor(r, p.tools) == .loading;
     }
 
     /// The open server, found by name among all servers.
@@ -72,34 +116,50 @@ pub const Projection = struct {
         return (url.len + w - 1) / w;
     }
 
-    fn fileOf(p: Projection, r: menu.Row) []const u8 {
-        return if (r.status.source == .workspace) p.project_file else profile_paths.displayText("~/.fx/mcp.json");
+    fn fileOf(p: Projection, r: menu.Row, buf: *[128]u8) []const u8 {
+        return switch (r.status.source) {
+            .workspace => p.project_file,
+            .profile, .acp => profile_paths.displayText("~/.fx/mcp.json"),
+            .mod => std.mem.print(buf, "mod {s}", .{r.status.mod_name orelse "unknown"}) catch "mod",
+        };
     }
 };
 
 /// The rows the panel needs, at most `budget`.
 pub fn menuRowCount(p: Projection, width: u16, budget: u16) u16 {
     if (!p.active() or budget == 0) return 0;
-    var confirm: Confirm = undefined;
     const wanted: usize = switch (p.state.screen) {
         .list => blk: {
+            // Every server's lines, filtered or not, so typing never shrinks the list.
             var buf: [256]menu.Row = undefined;
-            const shown = @max(listLines(menu.viewOf(&p.state, p.rows, p.filter, p.tools, &buf)), 1);
+            const shown = @max(listLines(menu.viewOf(&p.state, p.rows, "", p.tools, &buf)), 1);
             break :blk 1 + (if (p.rows.len == 0) 2 else shown) + @as(usize, @intFromBool(p.notes > 0));
         },
         .server => if (p.openRow()) |r| serverRows(p, r, width) else 1,
         .confirm => if (p.openRow()) |r| (if (asksInPlace(p))
             serverRows(p, r, width)
         else
-            1 + confirmLines(p, r, width, &confirm).len) else 1,
+            1 + confirmLineCount(p, r, width)) else 1,
     };
-    return @intCast(@min(wanted, budget));
+    return @intCast(@min(wanted + @intFromBool(hasTitleGap(p)), budget));
+}
+
+/// Whether a blank row follows the title. The separate confirmation opens
+/// with its own blank line.
+fn hasTitleGap(p: Projection) bool {
+    return switch (p.state.screen) {
+        .list, .server => true,
+        .confirm => asksInPlace(p),
+    };
 }
 
 /// A server's screen: its title and lines, the panel's height, made taller
-/// so a waiting sign-in's address is never cut off.
+/// so a waiting sign-in's address is never cut off. It counts every tool, so
+/// typing a tool filter never shrinks the panel.
 fn serverRows(p: Projection, r: menu.Row, width: u16) usize {
-    const l = p.screenLayout(r, width);
+    var unfiltered = p;
+    unfiltered.filter = "";
+    const l = unfiltered.screenLayout(r, width);
     return 1 + @min(l.lines(), menu.server_window + l.waiting);
 }
 
@@ -163,23 +223,29 @@ pub fn composeRow(alloc: Allocator, p: Projection, index: u16, width: u16, row_c
     var arena_state: std.heap.ArenaAllocator = .init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    return switch (p.state.screen) {
-        .list => listRow(alloc, arena, p, index, width, row_count),
-        .server => serverRow(alloc, arena, p, index, width, row_count),
-        .confirm => if (asksInPlace(p)) serverRow(alloc, arena, p, index, width, row_count) else confirmRow(alloc, arena, p, index, width),
-    };
+    if (hasTitleGap(p)) {
+        if (index == 1) return .empty;
+        const shifted = if (index > 1) index - 1 else index;
+        const rows = row_count - 1;
+        return switch (p.state.screen) {
+            .list => listRow(alloc, arena, p, shifted, width, rows),
+            .server, .confirm => serverRow(alloc, arena, p, shifted, width, rows),
+        };
+    }
+    return confirmRow(alloc, arena, p, index, width, row_count);
 }
 
-fn title(alloc: Allocator, name: []const u8, meta: []const u8, width: u16) !Row {
+fn title(alloc: Allocator, text: []const u8, width: u16) !Row {
+    return menu_frame.composeTitleRow(alloc, text, null, width);
+}
+
+/// A heading inside the list: bold and bright at the rows' indent.
+fn listHeading(alloc: Allocator, name: []const u8, width: u16) !Row {
     var row: Row = .empty;
     errdefer row.deinit(alloc);
-    try row.appendSlice(alloc, "  ");
-    try row.appendSlice(alloc, ui_render.subtitle_style);
-    try row_text.appendTerminalSafeSingleLine(alloc, &row, name, @as(usize, width) / 2);
-    try row.appendSlice(alloc, ui_render.reset_style);
-    try row.appendSlice(alloc, "  ");
-    try row.appendSlice(alloc, ui_render.dim_style);
-    try row_text.appendTerminalSafeSingleLine(alloc, &row, meta, @as(usize, width) -| display_width.visibleWidthIgnoringAnsi(row.items));
+    if (width > 2) try row.appendSlice(alloc, "  ");
+    try row.appendSlice(alloc, ui_render.selected_completion_style);
+    try row_text.appendTerminalSafeSingleLine(alloc, &row, name, @as(usize, width) -| 3);
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
 }
@@ -188,29 +254,19 @@ fn listRow(alloc: Allocator, arena: Allocator, p: Projection, index: u16, width:
     var buf: [256]menu.Row = undefined;
     const view = menu.viewOf(&p.state, p.rows, p.filter, p.tools, &buf);
     const rows = view.rows;
-    if (index == 0) {
-        const meta = if (p.rows.len == 0)
-            "none yet"
-        else if (p.filter.len > 0)
-            try arena.print("{d} of {d}", .{ rows.len, p.rows.len })
-        else
-            try arena.print("{d}", .{p.rows.len});
-        return title(alloc, "MCP servers", meta, width);
-    }
+    if (index == 0) return title(alloc, "MCP servers", width);
     const has_note = p.notes > 0;
     if (has_note and index == row_count - 1) {
         const note = try arena.print("{d} config note{s}: /mcp list shows {s}", .{ p.notes, if (p.notes == 1) "" else "s", if (p.notes == 1) "it" else "them" });
         return row_text.composeTextRow(alloc, note, width, ui_render.dim_style, 2);
     }
-    if (p.rows.len == 0) return if (index == 1)
-        row_text.composeTextRow(alloc, "Add one with /mcp add NAME URL", width, "", 2)
-    else
-        row_text.composeTextRow(alloc, "or /mcp add NAME -- COMMAND", width, "", 11);
+    if (p.rows.len == 0) return menu_frame.composeMessageRow(
+        alloc,
+        if (index == 1) "no MCP servers." else "add one with /mcp add NAME URL or /mcp add NAME -- COMMAND.",
+        width,
+    );
     const body = row_count - 1 - @as(u16, @intFromBool(has_note));
-    if (rows.len == 0) {
-        const none = try arena.print("No server matches \"{s}\"", .{p.filter});
-        return row_text.composeTextRow(alloc, none, width, ui_render.dim_style, 2);
-    }
+    if (rows.len == 0) return if (index == 1) menu_frame.composeMessageRow(alloc, "no matching servers.", width) else .empty;
     const selected = p.state.selectedIndex(rows) orelse 0;
     // The window keeps the selection in view.
     const selected_line = lineOfRow(view, selected);
@@ -221,58 +277,115 @@ fn listRow(alloc: Allocator, arena: Allocator, p: Projection, index: u16, width:
         const heading = headingLines(view);
         if (line >= first and line < first + heading) {
             if (line + 1 < first + heading) return .empty;
-            return title(alloc, "Needs attention", try arena.print("{d}", .{rows.len - first}), width);
+            return listHeading(alloc, "Needs attention", width);
         }
         const i = if (line > first) line - heading else line;
-        return serverListRow(alloc, arena, rows[i], i == selected, width);
+        return serverListRow(alloc, arena, rows[i], i == selected, width, try statusWidth(arena, rows, width), p.marker_phase);
     }
-    return serverListRow(alloc, arena, rows[line], line == selected, width);
+    return serverListRow(alloc, arena, rows[line], line == selected, width, try statusWidth(arena, rows, width), p.marker_phase);
 }
 
-fn serverListRow(alloc: Allocator, arena: Allocator, r: menu.Row, selected: bool, width: u16) !Row {
+/// The width of a row's name column.
+fn nameWidth(width: u16) usize {
+    return std.math.clamp(@as(usize, width) / 4, 12, 22);
+}
+
+/// Where a row's status starts.
+fn statusStart(width: u16) usize {
+    return 2 + nameWidth(width) + 2;
+}
+
+/// The width of the status column. It is 22, wide enough for every status but a refused tool list, whose words
+/// are longer: a view with such a row widens the column, for every row, to the longest of those, with the loading
+/// marker before them, as far as the source column after it still fits. Under 64 columns there is no source column,
+/// and the status takes the rest.
+fn statusWidth(arena: Allocator, rows: []const menu.Row, width: u16) !usize {
+    const start = statusStart(width);
+    if (width < 64) return @as(usize, width) -| start;
+    var want: usize = 22;
+    for (rows) |r| {
+        if (r.status.tools_error == null) continue;
+        const marker_width = if (loads(r)) row_text.loading_marker_width else 0;
+        want = @max(want, marker_width + (try verbs.runStatusText(arena, r.status)).len);
+    }
+    // The source column keeps its 7 columns and the 2 before them.
+    const room = @as(usize, width) -| start -| (2 + 7);
+    return @min(want, @max(room, 22));
+}
+
+/// A server on its way to ready, to its first tools, or to a login: its status
+/// shows fx's working marker.
+fn loads(r: menu.Row) bool {
+    return r.status.signing_in or r.status.tools_pending or r.status.state == .connecting or r.status.state == .retrying;
+}
+
+fn serverListRow(alloc: Allocator, arena: Allocator, r: menu.Row, selected: bool, width: u16, status_width: usize, marker_phase: i16) !Row {
     const show_source = width >= 64;
-    const name_width: usize = std.math.clamp(@as(usize, width) / 4, 12, 22);
-    const status_col = 2 + name_width + 2;
-    const source_col = status_col + 22 + 2;
+    const name_width = nameWidth(width);
+    const status_col = statusStart(width);
+    const source_col = status_col + status_width + 2;
     var row: Row = .empty;
     errdefer row.deinit(alloc);
-    // Like fx's other pickers: dim rows, the selected one bright.
+    // Like fx's other menus: gray rows, the selected one bright, no marker.
     try row.appendSlice(alloc, if (selected) ui_render.selected_completion_style else ui_render.dim_style);
-    try row.appendSlice(alloc, if (selected) "› " else "  ");
+    try row.appendSlice(alloc, "  ");
     try row_text.appendTerminalSafeSingleLine(alloc, &row, r.status.name, name_width);
-    try row.appendSlice(alloc, ui_render.reset_style);
     try row_text.appendSpacesToColumn(alloc, &row, status_col);
-    const needs_you = r.status.needs_login or switch (r.status.state) {
-        .failed, .retrying, .waiting_for_approval, .missing_env, .invalid_env => true,
-        else => false,
-    };
-    // What needs the user stays bright so it stands out among dim rows.
-    try row.appendSlice(alloc, if (needs_you) ui_render.hint_style else ui_render.dim_style);
-    const status_width = if (show_source) 22 else @as(usize, width) -| status_col;
-    try row_text.appendTerminalSafeSingleLine(alloc, &row, try verbs.statusText(arena, runState(r.status)), status_width);
-    try row.appendSlice(alloc, ui_render.reset_style);
+    const marker_width = if (loads(r)) try row_text.appendLoadingMarker(alloc, &row, marker_phase, status_width) else 0;
+    // The marker closes its own color, so the rest of the row takes the row's again.
+    if (marker_width > 0) try row.appendSlice(alloc, if (selected) ui_render.selected_completion_style else ui_render.dim_style);
+    const text_width = status_width - marker_width;
+    // A refused tool list says so whole where the row has room, and in fewer words where it has not. From 27 columns
+    // the shortest still fits whole. Under that the row is cut like any other, and may lose the word that says it.
+    const shown = try verbs.statusThatFits(arena, r.status, text_width);
+    try row_text.appendTerminalSafeSingleLine(alloc, &row, shown, text_width);
     if (show_source) {
         try row_text.appendSpacesToColumn(alloc, &row, source_col);
-        try row.appendSlice(alloc, ui_render.dim_style);
-        try row.appendSlice(alloc, if (r.status.source == .workspace) "project" else "profile");
-        try row.appendSlice(alloc, ui_render.reset_style);
+        switch (r.status.source) {
+            .workspace => try row.appendSlice(alloc, "project"),
+            .profile, .acp => try row.appendSlice(alloc, "profile"),
+            .mod => {
+                const label = try arena.print("mod {s}", .{r.status.mod_name orelse "unknown"});
+                const room = @as(usize, width) -| display_width.visibleWidthIgnoringAnsi(row.items);
+                try row_text.appendTerminalSafeSingleLine(alloc, &row, label, @min(room, 28));
+            },
+        }
     }
+    try row.appendSlice(alloc, ui_render.reset_style);
     return row;
-}
-
-/// The status without its saved login: the menu says how a server runs, and
-/// its screen puts the login beside that.
-fn runState(s: anytype) @TypeOf(s) {
-    var out = s;
-    out.signed_in = false;
-    return out;
 }
 
 /// The status fact on a server's screen. Its tool count is beside its
 /// tools' heading and its login is in its choices, so neither repeats here.
 fn statusFact(arena: Allocator, s: menu.Row) ![]const u8 {
-    if (s.status.state == .ready and !s.status.needs_login) return "ready";
-    return verbs.statusText(arena, runState(s.status));
+    if (s.status.state == .ready and !s.status.needs_login and s.status.tools_error == null) return "ready";
+    return verbs.runStatusText(arena, s.status);
+}
+
+/// The status fact, behind fx's working marker while the server loads.
+fn statusFactRow(alloc: Allocator, status: []const u8, server_loads: bool, marker_phase: i16, width: u16) !Row {
+    if (!server_loads) return row_text.composeFactRow(alloc, "status", status, width, fact_col, "");
+    var row = try row_text.composeFactRow(alloc, "status", "", width, fact_col, "");
+    errdefer row.deinit(alloc);
+    const room = @as(usize, width) -| fact_col;
+    const marker_width = try row_text.appendLoadingMarker(alloc, &row, marker_phase, room);
+    try row_text.appendTerminalSafeSingleLine(alloc, &row, status, room - marker_width);
+    return row;
+}
+
+/// A dim line of the screen that waits, such as `Loading tools…`, behind fx's
+/// working marker.
+fn loadingTextRow(alloc: Allocator, text: []const u8, marker_phase: i16, width: u16) !Row {
+    var row: Row = .empty;
+    errdefer row.deinit(alloc);
+    const indent = @min(2, @as(usize, width));
+    try row.appendNTimes(alloc, ' ', indent);
+    const room = @as(usize, width) - indent;
+    const marker_width = try row_text.appendLoadingMarker(alloc, &row, marker_phase, room);
+    try row.appendSlice(alloc, ui_render.dim_style);
+    try row_text.appendTerminalSafeSingleLine(alloc, &row, text, room - marker_width);
+    try row.appendSlice(alloc, ui_render.reset_style);
+    return row;
 }
 
 /// Line `line` of a server's screen below its title.
@@ -280,11 +393,22 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, r: menu.Row, l:
     if (line < l.lead) {
         const facts = l.lead - 1;
         if (line >= facts) return .empty;
-        const protocol_lines: usize = @intFromBool(r.status.version != null);
         if (line == 0) return row_text.composeFactRow(alloc, if (r.status.transport == .stdio) "runs" else @tagName(r.status.transport), r.target orelse "", width, fact_col, "");
-        if (line == 1) return row_text.composeFactRow(alloc, "file", p.fileOf(r), width, fact_col, "");
-        if (line == 2) return row_text.composeFactRow(alloc, "status", try statusFact(arena, r), width, fact_col, "");
-        if (line == 3 and protocol_lines == 1) return row_text.composeFactRow(alloc, "protocol", r.status.version.?, width, fact_col, "");
+        if (line == 1) {
+            var file_buf: [128]u8 = undefined;
+            return row_text.composeFactRow(alloc, "file", p.fileOf(r, &file_buf), width, fact_col, "");
+        }
+        if (line == 2) return statusFactRow(alloc, try statusFact(arena, r), loads(r), p.marker_phase, width);
+        // Then the facts a server has only sometimes, in the order `fx mcp show` prints them: the tools fx left out, its
+        // protocol, its error.
+        var later = line - 3;
+        if (try verbs.droppedText(arena, r.status)) |left_out| {
+            if (later == 0) return row_text.composeFactRow(alloc, "left out", left_out, width, fact_col, "");
+            later -= 1;
+        }
+        if (r.status.version) |version| {
+            if (later == 0) return row_text.composeFactRow(alloc, "protocol", version, width, fact_col, "");
+        }
         return row_text.composeFactRow(alloc, "error", r.status.last_error orelse "", width, fact_col, ui_render.hint_style);
     }
     var buf: [menu.max_choices]menu.Choice = undefined;
@@ -292,10 +416,11 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, r: menu.Row, l:
     const at = line - l.lead;
     if (at < cs.len) {
         const selected = p.state.cursor == at;
+        const style = if (selected) ui_render.selected_completion_style else ui_render.dim_style;
         var row: Row = .empty;
         errdefer row.deinit(alloc);
-        try row.appendSlice(alloc, if (selected) ui_render.selected_completion_style else "");
-        try row.appendSlice(alloc, if (selected) "› " else "  ");
+        try row.appendSlice(alloc, style);
+        try row.appendSlice(alloc, "  ");
         // Remove and Reject ask on their own row, answers included: the
         // chosen one is bright, and ← → move between them.
         if (asksInPlace(p) and p.state.confirm.? == cs[at]) {
@@ -314,14 +439,12 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, r: menu.Row, l:
             return row;
         }
         try row.appendSlice(alloc, cs[at].label());
-        try row.appendSlice(alloc, ui_render.reset_style);
         if (width >= 56) {
             try row_text.appendSpacesToColumn(alloc, &row, 16);
-            try row.appendSlice(alloc, ui_render.dim_style);
             const command = try arena.print("/mcp {s} {s}", .{ cs[at].verb(), r.status.name });
             try row_text.appendTerminalSafeSingleLine(alloc, &row, command, @as(usize, width) -| 16);
-            try row.appendSlice(alloc, ui_render.reset_style);
         }
+        try row.appendSlice(alloc, ui_render.reset_style);
         return row;
     }
     const after = at - cs.len;
@@ -329,7 +452,7 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, r: menu.Row, l:
     if (after == 1) {
         if (p.waitingAddress(r)) |url| {
             if (headingLinks(url, width)) return signInLinkRow(alloc, url, width);
-            return row_text.composeTextRow(alloc, "Waiting for the browser. Didn't open? Go to:", width, ui_render.dim_style, 2);
+            return menu_frame.composeMessageRow(alloc, "Waiting for the browser. Didn't open? Go to:", width);
         }
     }
     if (after >= 2 and after < 2 + l.waiting) {
@@ -354,23 +477,21 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, r: menu.Row, l:
     }
     // From Log in until the address comes, the requests before it can take seconds.
     if (after == 1 and r.status.signing_in and menu.toolsFor(r, p.tools) != .ready)
-        return row_text.composeTextRow(alloc, "Signing in…", width, ui_render.dim_style, 2);
+        return loadingTextRow(alloc, "Signing in…", p.marker_phase, width);
     if (after == 1) {
-        const heading: []const u8 = switch (menu.toolsFor(r, p.tools)) {
-            .loading => "Loading tools…",
-            .needs_login => "Its tools show here once you log in.",
-            .needs_approval => "Its tools show here once you approve it.",
-            .failed => |reason| try arena.print("Its tools couldn't load: {s}", .{reason}),
+        const message: []const u8 = switch (menu.toolsFor(r, p.tools)) {
+            .loading => return loadingTextRow(alloc, "loading tools…", p.marker_phase, width),
+            .needs_login => "its tools show here once you log in.",
+            .needs_approval => "its tools show here once you approve it.",
+            .failed => |reason| try arena.print("its tools couldn't load: {s}", .{reason}),
             .ready => |t| if (t.len == 0)
-                "It has no tools."
-            else if (p.filter.len == 0)
-                try arena.print("Tools {d}", .{t.len})
+                "it has no tools."
             else if (l.tools == 0)
-                "No tools match."
+                "no matching tools."
             else
-                try arena.print("Tools {d} of {d}", .{ l.tools, t.len }),
+                return listHeading(alloc, "Tools", width),
         };
-        return row_text.composeTextRow(alloc, heading, width, ui_render.dim_style, 2);
+        return menu_frame.composeMessageRow(alloc, message, width);
     }
     const tools = switch (p.tools) {
         .ready => |t| t,
@@ -381,12 +502,10 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, r: menu.Row, l:
     const selected = p.state.cursor == cs.len + ti;
     var row: Row = .empty;
     errdefer row.deinit(alloc);
-    try row.appendSlice(alloc, if (selected) ui_render.selected_completion_style else "");
-    try row.appendSlice(alloc, if (selected) "› " else "  ");
+    try row.appendSlice(alloc, if (selected) ui_render.selected_completion_style else ui_render.dim_style);
+    try row.appendSlice(alloc, "  ");
     try row_text.appendTerminalSafeSingleLine(alloc, &row, tool.name, 20);
-    try row.appendSlice(alloc, ui_render.reset_style);
     try row_text.appendSpacesToColumn(alloc, &row, 24);
-    try row.appendSlice(alloc, ui_render.dim_style);
     try row_text.appendTerminalSafeSingleLine(alloc, &row, tool.description, @as(usize, width) -| 24);
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
@@ -394,7 +513,7 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, r: menu.Row, l:
 
 fn serverRow(alloc: Allocator, arena: Allocator, shown: Projection, index: u16, width: u16, row_count: u16) !Row {
     const r = shown.openRow() orelse return .empty;
-    if (index == 0) return title(alloc, r.status.name, "", width);
+    if (index == 0) return title(alloc, r.status.name, width);
     const l = shown.screenLayout(r, width);
     // A filter typed since the last key can leave fewer items than the
     // selection's place; draw it on the last one left.
@@ -405,15 +524,15 @@ fn serverRow(alloc: Allocator, arena: Allocator, shown: Projection, index: u16, 
     const v = scrolled(p.state, l, window);
     const slot: usize = index - 1;
     if (slot < v.lines) return serverLine(alloc, arena, p, r, l, v.top + slot, width);
-    if (slot == v.lines and v.below > 0) return countRow(alloc, arena, v.below, "more below", width);
+    if (slot == v.lines and v.below > 0) return menu_frame.composeMessageRow(alloc, try arena.print("↓ {d} more", .{v.below}), width);
     return .empty;
 }
 
 const Scrolled = struct { top: usize, lines: usize, below: usize };
 
 /// What a scrolled server screen shows in `window` rows: the menu's logic
-/// keeps the selection in view for the full panel, and a shorter panel
-/// moves the view itself.
+/// keeps the selection in view for its `State.window`, and a panel that
+/// shrank since the last move moves the view itself until the next one.
 fn scrolled(state: menu.State, l: menu.Layout, window: usize) Scrolled {
     const shown = @max(window -| 1, 1);
     var top = @min(state.top, l.lines() - shown);
@@ -427,68 +546,107 @@ fn scrolled(state: menu.State, l: menu.Layout, window: usize) Scrolled {
     return .{ .top = top, .lines = lines, .below = l.lines() - top - lines };
 }
 
-fn countRow(alloc: Allocator, arena: Allocator, n: usize, where: []const u8, width: u16) !Row {
-    return row_text.composeTextRow(alloc, try arena.print("{d} {s}", .{ n, where }), width, ui_render.dim_style, 2);
-}
-
 const ConfirmLine = struct { text: []const u8, style: enum { question, detail, target } };
 
+/// The confirmation's lines below the title: a blank, the question, and what
+/// it means. The question and an approval's target wrap at spaces to the
+/// panel's width, so neither is cut; only below 20 columns does a line end in
+/// `…`. A panel too short for every line ends in a row that says how many it
+/// hides (`confirmRow`). Walk it in place: the question is in its buffer.
 const Confirm = struct {
-    lines: [24]ConfirmLine,
-    question: [512]u8,
+    question_buf: [512]u8 = undefined,
+    question: []const u8 = "",
+    detail: []const u8 = "",
+    target: []const u8 = "",
+    question_limit: usize = 16,
+    target_limit: usize = 16,
+    blank: bool = false,
+
+    fn init(out: *Confirm, p: Projection, r: menu.Row, width: u16) void {
+        out.* = .{};
+        const c = p.state.confirm orelse return;
+        out.blank = true;
+        out.question_limit = @max(@as(usize, width) -| 2, 16);
+        out.target_limit = @max(@as(usize, width) -| 4, 16);
+        const name = r.status.name;
+        var file_buf: [128]u8 = undefined;
+        out.question = switch (c) {
+            .remove => std.mem.print(&out.question_buf, "Remove {s} from {s}?", .{ name, p.fileOf(r, &file_buf) }),
+            .approve => std.mem.print(&out.question_buf, "Approve {s} for this project? It {s}:", .{ name, if (r.status.transport == .stdio) "runs" else "connects to" }),
+            .reject => std.mem.print(&out.question_buf, "Reject {s}? fx won't start it in this project.", .{name}),
+            .login, .logout => std.mem.print(&out.question_buf, "{s} {s}?", .{ c.label(), name }),
+        } catch "Are you sure?";
+        switch (c) {
+            .remove => if (r.status.signed_in) {
+                out.detail = "Its saved login is deleted too.";
+            },
+            .approve => out.target = r.target orelse "",
+            else => {},
+        }
+    }
+
+    fn next(c: *Confirm) ?ConfirmLine {
+        if (c.blank) {
+            c.blank = false;
+            return .{ .text = "", .style = .detail };
+        }
+        if (c.question.len > 0) return .{ .text = nextWrapped(&c.question, c.question_limit), .style = .question };
+        if (c.detail.len > 0) {
+            defer c.detail = "";
+            return .{ .text = c.detail, .style = .detail };
+        }
+        if (c.target.len > 0) return .{ .text = nextWrapped(&c.target, c.target_limit), .style = .target };
+        return null;
+    }
 };
 
-/// The confirmation's lines below the title: a blank, the question, and
-/// what it means. An approval's target wraps, and is never cut.
-fn confirmLines(p: Projection, r: menu.Row, width: u16, out: *Confirm) []const ConfirmLine {
-    var n: usize = 0;
-    const c = p.state.confirm orelse return out.lines[0..0];
-    out.lines[n] = .{ .text = "", .style = .detail };
-    n += 1;
-    const name = r.status.name;
-    const q = switch (c) {
-        .remove => std.mem.print(&out.question, "Remove {s} from {s}?", .{ name, p.fileOf(r) }),
-        .approve => std.mem.print(&out.question, "Approve {s} for this project? It {s}:", .{ name, if (r.status.transport == .stdio) "runs" else "connects to" }),
-        .reject => std.mem.print(&out.question, "Reject {s}? fx won't start it in this project.", .{name}),
-        .login, .logout => std.mem.print(&out.question, "{s} {s}?", .{ c.label(), name }),
-    } catch "Are you sure?";
-    out.lines[n] = .{ .text = q, .style = .question };
-    n += 1;
-    switch (c) {
-        .remove => if (r.status.signed_in) {
-            out.lines[n] = .{ .text = "Its saved login is deleted too.", .style = .detail };
-            n += 1;
-        },
-        .approve => {
-            var rest = r.target orelse "";
-            const limit = @max(@as(usize, width) -| 4, 16);
-            while (rest.len > 0 and n < out.lines.len) {
-                var end = @min(rest.len, limit);
-                if (end < rest.len) {
-                    if (std.mem.findScalarLast(u8, rest[0..end], ' ')) |space| {
-                        if (space > 0) end = space;
-                    }
-                    // Never inside a character.
-                    while (end > 1 and end < rest.len and rest[end] & 0xC0 == 0x80) end -= 1;
-                }
-                out.lines[n] = .{ .text = rest[0..end], .style = .target };
-                n += 1;
-                rest = std.mem.trimStart(u8, rest[end..], " ");
+/// Takes the next line of at most `limit` bytes off `rest`: up to its last
+/// space that fits, never inside a character. A wrap right before a space
+/// keeps the whole word before it, and a line never ends in the spaces of its
+/// wrap point; a line of only spaces keeps them, so it still takes its row.
+fn nextWrapped(rest: *[]const u8, limit: usize) []const u8 {
+    const text = rest.*;
+    var end = @min(text.len, limit);
+    if (end < text.len) {
+        if (text[end] != ' ') {
+            if (std.mem.findScalarLast(u8, text[0..end], ' ')) |space| {
+                if (space > 0) end = space;
             }
-        },
-        else => {},
+        }
+        while (end > 1 and end < text.len and text[end] & 0xC0 == 0x80) end -= 1;
     }
-    return out.lines[0..n];
+    const line = std.mem.trimEnd(u8, text[0..end], " ");
+    rest.* = std.mem.trimStart(u8, text[end..], " ");
+    return if (line.len > 0) line else text[0..end];
 }
 
-fn confirmRow(alloc: Allocator, arena: Allocator, p: Projection, index: u16, width: u16) !Row {
-    const r = p.openRow() orelse return .empty;
-    // The confirmation hides the server's facts, so its title keeps the status.
-    if (index == 0) return title(alloc, r.status.name, try statusFact(arena, r), width);
+/// How many lines the confirmation has below the title.
+fn confirmLineCount(p: Projection, r: menu.Row, width: u16) usize {
     var confirm: Confirm = undefined;
-    const lines = confirmLines(p, r, width, &confirm);
-    if (index - 1 >= lines.len) return .empty;
-    const line = lines[index - 1];
+    confirm.init(p, r, width);
+    var n: usize = 0;
+    while (confirm.next()) |_| n += 1;
+    return n;
+}
+
+fn confirmRow(alloc: Allocator, arena: Allocator, p: Projection, index: u16, width: u16, row_count: u16) !Row {
+    const r = p.openRow() orelse return .empty;
+    const total = confirmLineCount(p, r, width);
+    // A panel too short for every line gives its last row, the title's when
+    // that is the only one, to how many lines it hides, never the blank.
+    if (1 + total > row_count and index + 1 == row_count) {
+        const shown = row_count -| 2;
+        const hidden = total - 1 - (shown -| 1);
+        return menu_frame.composeMessageRow(alloc, try arena.print("⋯ {d} {s} hidden · resize to review", .{ hidden, if (hidden == 1) "line" else "lines" }), width);
+    }
+    // The confirmation hides the server's facts, so its title keeps the status.
+    if (index == 0) return title(alloc, try arena.print("{s} · {s}", .{ r.status.name, try statusFact(arena, r) }), width);
+    var confirm: Confirm = undefined;
+    confirm.init(p, r, width);
+    var at: u16 = 1;
+    const line = while (confirm.next()) |line| : (at += 1) {
+        if (at == index) break line;
+    } else return .empty;
     return switch (line.style) {
         .question => row_text.composeTextRow(alloc, line.text, width, ui_render.subtitle_style, 2),
         .detail => row_text.composeTextRow(alloc, line.text, width, ui_render.dim_style, 2),
@@ -497,8 +655,8 @@ fn confirmRow(alloc: Allocator, arena: Allocator, p: Projection, index: u16, wid
 }
 
 /// Remove and Reject ask on the server's own screen, on the choice's row, so
-/// the panel keeps its size. An approval keeps its screen: it shows
-/// everything it trusts, uncut.
+/// the panel keeps its size. An approval keeps its screen, which may take the
+/// terminal's height to show everything it trusts (`maxInlineRows`).
 fn asksInPlace(p: Projection) bool {
     const c = p.state.confirm orelse return false;
     return c.asksOnRow();
@@ -507,12 +665,18 @@ fn asksInPlace(p: Projection) bool {
 /// fx's hint line for where the menu is, widest first.
 pub fn hintVariants(p: Projection) []const []const u8 {
     return switch (p.state.screen) {
-        .list => if (p.rows.len == 0) &.{"esc close"} else &.{ "↑↓ navigate     enter open     esc close", "↑↓ move  enter open  esc", "enter open  esc close", "enter esc" },
+        .list => if (shownServerCount(p) == 0) &.{"esc close"} else &.{ "↑↓ navigate     enter open     esc close", "↑↓ move  enter open  esc", "enter open  esc close", "enter esc" },
         // A question asked in place leaves the server's hint line as it was;
         // the row shows its answers.
         .confirm => if (asksInPlace(p)) serverHints(p) else &.{ "enter confirm     esc cancel", "enter confirm  esc cancel", "enter esc" },
         .server => serverHints(p),
     };
+}
+
+/// The servers the list shows after the composer's filter.
+fn shownServerCount(p: Projection) usize {
+    var buf: [256]menu.Row = undefined;
+    return menu.viewOf(&p.state, p.rows, p.filter, p.tools, &buf).rows.len;
 }
 
 fn serverHints(p: Projection) []const []const u8 {
@@ -526,11 +690,12 @@ fn serverHints(p: Projection) []const []const u8 {
 /// safe, so a name of any bytes stays inert.
 fn question(arena: Allocator, p: Projection, r: menu.Row, c: menu.Choice) ![]const u8 {
     const name = r.status.name;
+    var file_buf: [128]u8 = undefined;
     return switch (c) {
         .remove => if (r.status.signed_in)
-            arena.print("Remove {s} and its login from {s}?", .{ name, p.fileOf(r) })
+            arena.print("Remove {s} and its login from {s}?", .{ name, p.fileOf(r, &file_buf) })
         else
-            arena.print("Remove {s} from {s}?", .{ name, p.fileOf(r) }),
+            arena.print("Remove {s} from {s}?", .{ name, p.fileOf(r, &file_buf) }),
         else => arena.print("Reject {s}? fx won't start it in this project.", .{name}),
     };
 }
@@ -544,9 +709,13 @@ fn testStatus(name: []const u8, state: host_runtime.State) host_runtime.Status {
 }
 
 fn render(p: Projection, width: u16) ![]u8 {
+    return renderIn(p, width, max_inline_rows);
+}
+
+fn renderIn(p: Projection, width: u16, budget: u16) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     errdefer out.deinit();
-    const rows = menuRowCount(p, width, max_inline_rows);
+    const rows = menuRowCount(p, width, budget);
     var i: u16 = 0;
     while (i < rows) : (i += 1) {
         var row = try composeRow(testing.allocator, p, i, width, rows);
@@ -594,12 +763,13 @@ test "the list is fx's picker: a title, rows with status and source, and a filte
     const text = try render(p, 88);
     defer testing.allocator.free(text);
     // The servers that work come first; the ones that need the user follow
-    // under their own heading.
+    // under their own heading. A filter keeps the list's height.
     try testing.expectEqualStrings(
-        \\  MCP servers  3
-        \\› context7                ready, 2 tools          profile
+        \\MCP servers
         \\
-        \\  Needs attention  2
+        \\  context7                ready, 2 tools          profile
+        \\
+        \\  Needs attention
         \\  docs                    waiting for approval    project
         \\  linear                  needs login             profile
         \\
@@ -609,9 +779,13 @@ test "the list is fx's picker: a title, rows with status and source, and a filte
     const filtered = try render(p, 88);
     defer testing.allocator.free(filtered);
     try testing.expectEqualStrings(
-        \\  MCP servers  1 of 3
-        \\  Needs attention  1
-        \\› linear                  needs login             profile
+        \\MCP servers
+        \\
+        \\  Needs attention
+        \\  linear                  needs login             profile
+        \\
+        \\
+        \\
         \\
     , filtered);
 
@@ -620,10 +794,11 @@ test "the list is fx's picker: a title, rows with status and source, and a filte
     const narrow = try render(p, 48);
     defer testing.allocator.free(narrow);
     try testing.expectEqualStrings(
-        \\  MCP servers  3
-        \\› context7      ready, 2 tools
+        \\MCP servers
         \\
-        \\  Needs attention  2
+        \\  context7      ready, 2 tools
+        \\
+        \\  Needs attention
         \\  docs          waiting for approval
         \\  linear        needs login
         \\  1 config note: /mcp list shows it
@@ -648,8 +823,8 @@ test "a long list scrolls to a selection below the attention heading" {
     try testing.expectEqual(max_inline_rows, menuRowCount(p, 88, max_inline_rows));
     const text = try render(p, 88);
     defer testing.allocator.free(text);
-    try testing.expect(std.mem.find(u8, text, "  Needs attention  6\n") != null);
-    try testing.expect(std.mem.endsWith(u8, text, "› srv13                   needs login             profile\n"));
+    try testing.expect(std.mem.find(u8, text, "  Needs attention\n") != null);
+    try testing.expect(std.mem.endsWith(u8, text, "  srv13                   needs login             profile\n"));
 }
 
 test "the list says how a server runs; its login shows on its screen" {
@@ -661,8 +836,9 @@ test "the list says how a server runs; its login shows on its screen" {
     const text = try render(p, 88);
     defer testing.allocator.free(text);
     try testing.expectEqualStrings(
-        \\  MCP servers  1
-        \\› plain                   not started             profile
+        \\MCP servers
+        \\
+        \\  plain                   not started             profile
         \\
     , text);
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -672,6 +848,150 @@ test "the list says how a server runs; its login shows on its screen" {
     var ready = testStatus("ready", .ready);
     ready.tools = 3;
     try testing.expectEqualStrings("ready", try statusFact(arena.allocator(), .{ .status = ready }));
+    // A ready server whose newest tool list fx refused says so on its screen, and in its row.
+    ready.tools_error = "a field is written twice";
+    try testing.expectEqualStrings("ready, 3 tools, newer list refused", try statusFact(arena.allocator(), .{ .status = ready }));
+    ready.tools = 0;
+    try testing.expectEqualStrings("ready, tool list refused", try statusFact(arena.allocator(), .{ .status = ready }));
+}
+
+test "the list and the screen of a server say its status in the words of verbs.runStatusText, for every state" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for ([_]host_runtime.State{ .idle, .connecting, .ready, .retrying, .failed }) |state| {
+        for ([_]bool{ false, true }) |held| {
+            var s = testStatus("any", state);
+            s.signed_in = held;
+            const row: menu.Row = .{ .status = s };
+            const want = try verbs.runStatusText(arena.allocator(), s);
+            const rows = [_]menu.Row{row};
+            var p: Projection = .{ .rows = &rows };
+            menu.open(&p.state);
+            const shown = try render(p, 88);
+            defer testing.allocator.free(shown);
+            try testing.expect(std.mem.find(u8, shown, want) != null);
+            if (state != .ready) try testing.expectEqualStrings(want, try statusFact(arena.allocator(), row));
+        }
+    }
+}
+
+test "a refused tool list shows whole in the list where the row has room, and in short words where it has not" {
+    var none = testStatus("none", .ready);
+    none.tools_error = "a field is written twice";
+    var older = testStatus("older", .ready);
+    older.tools = 3;
+    older.tools_error = "a field is written twice";
+    const plain = testStatus("plain", .idle);
+    const rows = [_]menu.Row{ .{ .status = none }, .{ .status = older }, .{ .status = plain } };
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+
+    // From 64 columns the status column widens to the longest of them, for every row, and the source column follows.
+    for ([_]u16{ 64, 80, 88 }) |width| {
+        const text = try render(p, width);
+        defer testing.allocator.free(text);
+        try testing.expect(std.mem.find(u8, text, "ready, tool list refused") != null);
+        try testing.expect(std.mem.find(u8, text, "ready, 3 tools, newer list refused") != null);
+        try testing.expect(std.mem.find(u8, text, "\u{2026}") == null);
+        var source_at: ?usize = null;
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            const at = std.mem.find(u8, line, "profile") orelse continue;
+            const column = try std.unicode.utf8CountCodepoints(line[0..at]);
+            try testing.expectEqual(source_at orelse column, column);
+            source_at = column;
+        }
+        try testing.expect(source_at != null);
+    }
+
+    // Where the row has no room for the whole status, the short words stay, and the cut never takes them.
+    const narrow = try render(p, 40);
+    defer testing.allocator.free(narrow);
+    try testing.expect(std.mem.find(u8, narrow, "ready, tool list refused") != null);
+    try testing.expect(std.mem.find(u8, narrow, "ready, 3 tools") == null);
+    try testing.expect(std.mem.find(u8, narrow, "newer list refused") != null);
+    try testing.expect(std.mem.find(u8, narrow, "\u{2026}") == null);
+
+    // A view with no refused row keeps its 22 columns.
+    const quiet = [_]menu.Row{.{ .status = plain }};
+    var q: Projection = .{ .rows = &quiet };
+    menu.open(&q.state);
+    const unchanged = try render(q, 88);
+    defer testing.allocator.free(unchanged);
+    try testing.expectEqualStrings(
+        \\MCP servers
+        \\
+        \\  plain                   not started             profile
+        \\
+    , unchanged);
+}
+
+/// The line of the list that is the row of server `name`.
+fn rowOfServer(text: []const u8, name: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const bare = std.mem.trimStart(u8, std.mem.trimStart(u8, line, "\u{203a} "), " ");
+        if (std.mem.startsWith(u8, bare, name)) return line;
+    }
+    return null;
+}
+
+test "a refused or unavailable tool list fits its row at 30, 33, 60 and 200 columns, with the word that says it whole" {
+    var none = testStatus("none", .ready);
+    none.tools_error = "the server answered the list with HTTP 403";
+    var older = testStatus("older", .ready);
+    older.tools = 3;
+    older.tools_error = "the server answered the list with HTTP 403";
+    var wait = testStatus("wait", .ready);
+    wait.tools_error = "the server answered the list with HTTP 503, which is temporary";
+    wait.tools_unavailable = 503;
+    var later = wait;
+    later.tools = 3;
+    later.name = "later";
+    const rows = [_]menu.Row{ .{ .status = none }, .{ .status = older }, .{ .status = wait }, .{ .status = later } };
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+
+    const Say = struct { name: []const u8, says: []const u8 };
+    const cases = [_]struct { width: u16, say: [4]Say }{
+        // The status column is 14 wide at 30 and 17 at 33: a row says its kind in fewer words, and never in a cut one.
+        .{ .width = 30, .say = .{ .{ .name = "none", .says = "list refused" }, .{ .name = "older", .says = "list refused" }, .{ .name = "wait", .says = "unavailable" }, .{ .name = "later", .says = "unavailable" } } },
+        .{ .width = 33, .say = .{ .{ .name = "none", .says = "tool list refused" }, .{ .name = "older", .says = "list refused" }, .{ .name = "wait", .says = "unavailable (503)" }, .{ .name = "later", .says = "unavailable (503)" } } },
+        .{ .width = 60, .say = .{ .{ .name = "none", .says = "ready, tool list refused" }, .{ .name = "older", .says = "newer list refused" }, .{ .name = "wait", .says = "ready, tool list unavailable (HTTP 503)" }, .{ .name = "later", .says = "newer list unavailable (HTTP 503)" } } },
+        .{ .width = 200, .say = .{ .{ .name = "none", .says = "ready, tool list refused" }, .{ .name = "older", .says = "ready, 3 tools, newer list refused" }, .{ .name = "wait", .says = "ready, tool list unavailable (HTTP 503)" }, .{ .name = "later", .says = "ready, 3 tools, newer list unavailable (HTTP 503)" } } },
+    };
+    for (cases) |case| {
+        const text = try render(p, case.width);
+        defer testing.allocator.free(text);
+        for (case.say) |one| {
+            const line = rowOfServer(text, one.name) orelse return error.TestExpectedRow;
+            // A row that does not say it fails by showing the words it should have had next to the row it had.
+            if (std.mem.find(u8, line, one.says) == null) return testing.expectEqualStrings(one.says, line);
+            try testing.expect(std.mem.find(u8, line, "\u{2026}") == null);
+            try testing.expect(try std.unicode.utf8CountCodepoints(line) <= case.width);
+        }
+    }
+}
+
+test "a refused or unavailable tool list is cut inside the row at 20 and 25 columns, where its words do not fit" {
+    var none = testStatus("none", .ready);
+    none.tools_error = "the server answered the list with HTTP 403";
+    var wait = testStatus("wait", .ready);
+    wait.tools_error = "the server answered the list with HTTP 503, which is temporary";
+    wait.tools_unavailable = 503;
+    const rows = [_]menu.Row{ .{ .status = none }, .{ .status = wait } };
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+
+    for ([_]u16{ 20, 25 }) |width| {
+        const text = try render(p, width);
+        defer testing.allocator.free(text);
+        // Both rows are there, and no line of the picker is wider than the terminal.
+        try testing.expect(rowOfServer(text, "none") != null);
+        try testing.expect(rowOfServer(text, "wait") != null);
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| try testing.expect(try std.unicode.utf8CountCodepoints(line) <= width);
+    }
 }
 
 test "a server's screen: facts, choices with their commands, then tools" {
@@ -687,16 +1007,17 @@ test "a server's screen: facts, choices with their commands, then tools" {
     const text = try render(p, 88);
     defer testing.allocator.free(text);
     try testing.expectEqualStrings(
-        \\  github
+        \\github
+        \\
         \\  http      https://api.githubcopilot.com/mcp/
         \\  file      ~/.fx/mcp.json
         \\  status    ready
         \\  protocol  2025-11-25
         \\
-        \\› Log out       /mcp logout github
+        \\  Log out       /mcp logout github
         \\  Remove        /mcp remove github
         \\
-        \\  Tools 2
+        \\  Tools
         \\  create_issue          Create a new issue.
         \\  search_code           Search for code.
         \\
@@ -704,6 +1025,78 @@ test "a server's screen: facts, choices with their commands, then tools" {
     // On a tool, Enter does nothing, so the hint doesn't offer it.
     p.state.cursor = 2;
     try testing.expectEqualStrings("↑↓ navigate     esc back", hintVariants(p)[0]);
+}
+
+test "a tool filter on a server's screen keeps the panel's height" {
+    var gh = testStatus("github", .ready);
+    gh.tools = 4;
+    const rows = [_]menu.Row{.{ .status = gh, .target = "https://h/mcp" }};
+    const tools = [_]menu.Tool{
+        .{ .name = "create_issue", .description = "" },
+        .{ .name = "search_code", .description = "" },
+        .{ .name = "list_issues", .description = "" },
+        .{ .name = "get_file", .description = "" },
+    };
+    var p: Projection = .{ .rows = &rows, .tools = .{ .ready = &tools } };
+    menu.open(&p.state);
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    const full = menuRowCount(p, 88, max_inline_rows);
+    for ([_][]const u8{ "issue", "get", "nothing-matches" }) |filter| {
+        p.filter = filter;
+        try testing.expectEqual(full, menuRowCount(p, 88, max_inline_rows));
+        const text = try render(p, 88);
+        defer testing.allocator.free(text);
+        try testing.expect(std.mem.find(u8, text, "create_issue") == null or std.mem.eql(u8, filter, "issue"));
+    }
+}
+
+test "a server's screen says what fx left out of its tool list, between its status and its protocol" {
+    var gh = testStatus("github", .ready);
+    gh.tools = 2;
+    gh.version = "2025-11-25";
+    gh.dropped.add(.repeated_field, 1);
+    const rows = [_]menu.Row{.{ .status = gh, .target = "https://h/mcp" }};
+    const tools = [_]menu.Tool{ .{ .name = "create_issue", .description = "Create a new issue." }, .{ .name = "search_code", .description = "Search for code." } };
+    var p: Projection = .{ .rows = &rows, .tools = .{ .ready = &tools } };
+    menu.open(&p.state);
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    // The fact is one more line before the blank that ends the facts.
+    try testing.expectEqual(@as(usize, 6), p.layout(rows[0]).lead);
+    const text = try render(p, 88);
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.startsWith(u8, text,
+        \\github
+        \\
+        \\  http      https://h/mcp
+        \\  file      ~/.fx/mcp.json
+        \\  status    ready
+        \\  left out  1 tool: a field is written twice
+        \\  protocol  2025-11-25
+        \\
+        \\
+    ));
+    // A name written with an escape has its own words on the same line.
+    var escaped = gh;
+    escaped.dropped = .{};
+    escaped.dropped.add(.escaped_name, 2);
+    const escaped_rows = [_]menu.Row{.{ .status = escaped, .target = "https://h/mcp" }};
+    var e: Projection = .{ .rows = &escaped_rows, .tools = .{ .ready = &tools } };
+    menu.open(&e.state);
+    _ = menu.press(&e.state, .{ .rows = &escaped_rows }, .enter);
+    const escaped_text = try render(e, 88);
+    defer testing.allocator.free(escaped_text);
+    try testing.expect(std.mem.find(u8, escaped_text, "  left out  2 tools: a name is written with an escape\n") != null);
+    // A server that left nothing out has no such line, and its facts are where they were.
+    var quiet = gh;
+    quiet.dropped = .{};
+    const quiet_rows = [_]menu.Row{.{ .status = quiet, .target = "https://h/mcp" }};
+    var q: Projection = .{ .rows = &quiet_rows, .tools = .{ .ready = &tools } };
+    menu.open(&q.state);
+    _ = menu.press(&q.state, .{ .rows = &quiet_rows }, .enter);
+    try testing.expectEqual(@as(usize, 5), q.layout(quiet_rows[0]).lead);
+    const quiet_text = try render(q, 88);
+    defer testing.allocator.free(quiet_text);
+    try testing.expect(std.mem.find(u8, quiet_text, "left out") == null);
 }
 
 test "a long tool list scrolls with the selection and counts what's below" {
@@ -721,9 +1114,41 @@ test "a long tool list scrolls with the selection and counts what's below" {
     defer testing.allocator.free(text);
     // What scrolled off the top isn't counted; what's below is.
     try testing.expect(std.mem.find(u8, text, "above\n") == null);
-    try testing.expect(std.mem.find(u8, text, "more below\n") != null);
-    try testing.expect(std.mem.find(u8, text, "› tool11") != null);
+    try testing.expect(std.mem.find(u8, text, "  ↓ ") != null);
+    try testing.expect(std.mem.find(u8, text, " more\n") != null);
+    try testing.expect(std.mem.find(u8, text, "  tool11") != null);
     try testing.expectEqual(@as(u16, max_inline_rows), menuRowCount(p, 60, max_inline_rows));
+}
+
+test "after the terminal shrinks, a move on a server's screen keeps the lines it draws" {
+    const gh = testStatus("github", .ready);
+    const rows = [_]menu.Row{.{ .status = gh, .target = "https://h/mcp" }};
+    var tools: [30]menu.Tool = undefined;
+    var names: [30][8]u8 = undefined;
+    for (&tools, &names, 0..) |*t, *n, i| t.* = .{ .name = try std.mem.print(n, "tool{d:0>2}", .{i}), .description = "" };
+    var p: Projection = .{ .rows = &rows, .tools = .{ .ready = &tools } };
+    menu.open(&p.state);
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    // From Remove down to tool02, with the full panel's first line on top.
+    for (0..3) |_| _ = menu.press(&p.state, menu.viewOf(&p.state, &rows, "", p.tools, &.{}), .down);
+    try testing.expectEqual(@as(usize, 0), p.state.top);
+    // An 8-row panel draws the selection on its last line, below Tools.
+    const short = try renderIn(p, 60, 8);
+    defer testing.allocator.free(short);
+    try testing.expect(std.mem.find(u8, short, "  Tools") != null);
+    try testing.expect(std.mem.find(u8, short, "  tool02") != null);
+    try testing.expect(std.mem.find(u8, short, "Remove") == null);
+    try testing.expect(std.mem.find(u8, short, "↓ 27 more") != null);
+    // ↑ selects tool01 among the same lines; the window comes from the panel.
+    p.state.window = serverWindow(8);
+    _ = menu.press(&p.state, menu.viewOf(&p.state, &rows, "", p.tools, &.{}), .up);
+    _ = menu.settle(&p.state, menu.viewOf(&p.state, &rows, "", p.tools, &.{}));
+    const moved = try renderIn(p, 60, 8);
+    defer testing.allocator.free(moved);
+    try testing.expectEqualStrings(short, moved);
+    try testing.expectEqual(@as(usize, 6), serverWindow(8));
+    try testing.expectEqual(menu.server_window, serverWindow(max_inline_rows + 5));
+    try testing.expectEqual(@as(usize, 1), serverWindow(0));
 }
 
 test "a confirmation names its target, and an approval shows everything it trusts" {
@@ -739,7 +1164,7 @@ test "a confirmation names its target, and an approval shows everything it trust
     const text = try render(p, 48);
     defer testing.allocator.free(text);
     try testing.expectEqualStrings(
-        \\  docs  waiting for approval
+        \\docs · waiting for approval
         \\
         \\  Approve docs for this project? It runs:
         \\    node ./scripts/docs-server.js --root .
@@ -747,6 +1172,174 @@ test "a confirmation names its target, and an approval shows everything it trust
         \\
     , text);
     try testing.expectEqualStrings("enter confirm     esc cancel", hintVariants(p)[0]);
+}
+
+test "an approval target that wraps right on a space keeps the whole word on its line" {
+    var docs = testStatus("docs", .waiting_for_approval);
+    docs.source = .workspace;
+    docs.transport = .stdio;
+    // The wrap at 44 bytes falls on the space after "./docs1".
+    const rows = [_]menu.Row{.{ .status = docs, .target = "node ./scripts/docs-server.js --root ./docs1 --watch" }};
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    _ = menu.press(&p.state, .{ .rows = &rows, .open = rows[0], .layout = p.layout(rows[0]) }, .enter);
+    try testing.expectEqual(menu.Screen.confirm, p.state.screen);
+    const text = try render(p, 48);
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings(
+        \\docs · waiting for approval
+        \\
+        \\  Approve docs for this project? It runs:
+        \\    node ./scripts/docs-server.js --root ./docs1
+        \\    --watch
+        \\
+    , text);
+}
+
+test "an approval target line never ends in the spaces of its wrap point" {
+    var docs = testStatus("docs", .waiting_for_approval);
+    docs.source = .workspace;
+    docs.transport = .stdio;
+    // At width 48 a target line holds 44 bytes. The first target's run of 2
+    // spaces crosses that cut; the second's run comes before its last space
+    // that fits.
+    const Case = struct { target: []const u8, first: []const u8, second: []const u8 };
+    const cases = [_]Case{
+        .{ .target = text_utils.repeat("a", 43) ++ "  bbbbb", .first = text_utils.repeat("a", 43), .second = "bbbbb" },
+        .{ .target = "aaaaaaaaaa  " ++ text_utils.repeat("b", 40), .first = "aaaaaaaaaa", .second = text_utils.repeat("b", 40) },
+        // A first line of only spaces keeps them, so it still takes its row.
+        .{ .target = text_utils.repeat(" ", 50) ++ "bbbbb", .first = text_utils.repeat(" ", 44), .second = "bbbbb" },
+    };
+    for (cases) |case| {
+        const rows = [_]menu.Row{.{ .status = docs, .target = case.target }};
+        var p: Projection = .{ .rows = &rows };
+        menu.open(&p.state);
+        _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+        _ = menu.press(&p.state, .{ .rows = &rows, .open = rows[0], .layout = p.layout(rows[0]) }, .enter);
+        try testing.expectEqual(menu.Screen.confirm, p.state.screen);
+        var confirm: Confirm = undefined;
+        var buf: [8]ConfirmLine = undefined;
+        const lines = testConfirmLines(&confirm, p, rows[0], 48, &buf);
+        try testing.expectEqual(@as(usize, 4), lines.len);
+        try testing.expectEqualStrings(case.first, lines[2].text);
+        try testing.expectEqualStrings(case.second, lines[3].text);
+    }
+}
+
+fn testConfirmLines(confirm: *Confirm, p: Projection, r: menu.Row, width: u16, out: []ConfirmLine) []const ConfirmLine {
+    confirm.init(p, r, width);
+    var n: usize = 0;
+    while (confirm.next()) |line| : (n += 1) out[n] = line;
+    return out[0..n];
+}
+
+/// The approval screen of the one server in `rows`.
+fn testApproval(rows: *const [1]menu.Row) Projection {
+    var p: Projection = .{ .rows = rows };
+    menu.open(&p.state);
+    _ = menu.press(&p.state, .{ .rows = rows }, .enter);
+    _ = menu.press(&p.state, .{ .rows = rows, .open = rows[0], .layout = p.layout(rows[0]) }, .enter);
+    return p;
+}
+
+/// "a01 a02 ... a{count}", one word for each 4 bytes.
+fn testWords(comptime count: usize) []const u8 {
+    comptime {
+        @setEvalBranchQuota(100_000);
+        var text: []const u8 = "";
+        for (1..count + 1) |i| text = text ++ (if (i > 1) " " else "") ++ std.fmt.comptimePrint("a{d:0>2}", .{i});
+        return text;
+    }
+}
+
+test "an approval target too long for the panel ends in a row that says how many lines it hides" {
+    var proj = testStatus("proj", .waiting_for_approval);
+    proj.source = .workspace;
+    proj.transport = .stdio;
+    // 60 words, 36 bytes a line at width 40: 7 lines of 9 words.
+    const rows = [_]menu.Row{.{ .status = proj, .target = "node proj.js " ++ comptime testWords(60) }};
+    const p = testApproval(&rows);
+    try testing.expectEqual(menu.Screen.confirm, p.state.screen);
+    // The blank, the question on 2 lines, and 7 target lines.
+    try testing.expectEqual(@as(u16, 11), menuRowCount(p, 40, maxInlineRows(p)));
+    const whole = try renderIn(p, 40, maxInlineRows(p));
+    defer testing.allocator.free(whole);
+    try testing.expectEqualStrings(
+        \\proj · waiting for approval
+        \\
+        \\  Approve proj for this project? It
+        \\  runs:
+        \\    node proj.js a01 a02 a03 a04 a05 a06
+        \\    a07 a08 a09 a10 a11 a12 a13 a14 a15
+        \\    a16 a17 a18 a19 a20 a21 a22 a23 a24
+        \\    a25 a26 a27 a28 a29 a30 a31 a32 a33
+        \\    a34 a35 a36 a37 a38 a39 a40 a41 a42
+        \\    a43 a44 a45 a46 a47 a48 a49 a50 a51
+        \\    a52 a53 a54 a55 a56 a57 a58 a59 a60
+        \\
+    , whole);
+    // 8 rows: the title, the blank, the question, 3 target lines, and the
+    // row that names the 4 lines left out.
+    const cut = try renderIn(p, 40, 8);
+    defer testing.allocator.free(cut);
+    try testing.expectEqualStrings(
+        \\proj · waiting for approval
+        \\
+        \\  Approve proj for this project? It
+        \\  runs:
+        \\    node proj.js a01 a02 a03 a04 a05 a06
+        \\    a07 a08 a09 a10 a11 a12 a13 a14 a15
+        \\    a16 a17 a18 a19 a20 a21 a22 a23 a24
+        \\  ⋯ 4 lines hidden · resize to review
+        \\
+    , cut);
+    // A short terminal: the title and the row, then that row alone.
+    const two = try renderIn(p, 40, 2);
+    defer testing.allocator.free(two);
+    try testing.expectEqualStrings("proj · waiting for approval\n  ⋯ 9 lines hidden · resize to review\n", two);
+    const one = try renderIn(p, 40, 1);
+    defer testing.allocator.free(one);
+    try testing.expectEqualStrings("  ⋯ 9 lines hidden · resize to review\n", one);
+    // A panel one row short hides 2 lines: the row takes the place of one.
+    const short = try renderIn(p, 40, 10);
+    defer testing.allocator.free(short);
+    try testing.expect(std.mem.endsWith(u8, short, "a34 a35 a36 a37 a38 a39 a40 a41 a42\n  ⋯ 2 lines hidden · resize to review\n"));
+}
+
+test "an approval target longer than any fixed list shows every line where the panel has room" {
+    var proj = testStatus("proj", .waiting_for_approval);
+    proj.source = .workspace;
+    proj.transport = .stdio;
+    // 300 words: 34 target lines of 9 words at width 40 (the first holds
+    // "node proj.js" and 6).
+    const rows = [_]menu.Row{.{ .status = proj, .target = "node proj.js " ++ comptime testWords(99) ++ " " ++ testWords(99) ++ " " ++ testWords(99) ++ " " ++ testWords(3) }};
+    const p = testApproval(&rows);
+    const count = menuRowCount(p, 40, 200);
+    try testing.expectEqual(@as(u16, 1 + 3 + 34), count);
+    const text = try renderIn(p, 40, 200);
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.endsWith(u8, text, "    a97 a98 a99 a01 a02 a03\n"));
+    try testing.expect(std.mem.find(u8, text, "hidden") == null);
+}
+
+test "only a separate confirmation takes more than the menu's own rows" {
+    var proj = testStatus("proj", .waiting_for_approval);
+    proj.source = .workspace;
+    proj.transport = .stdio;
+    const rows = [_]menu.Row{.{ .status = proj, .target = "node proj.js" }};
+    var p: Projection = .{ .rows = &rows };
+    try testing.expectEqual(max_inline_rows, maxInlineRows(p));
+    menu.open(&p.state);
+    try testing.expectEqual(max_inline_rows, maxInlineRows(p));
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    try testing.expectEqual(menu.Screen.server, p.state.screen);
+    try testing.expectEqual(max_inline_rows, maxInlineRows(p));
+    _ = menu.press(&p.state, .{ .rows = &rows, .open = rows[0], .layout = p.layout(rows[0]) }, .enter);
+    try testing.expectEqual(menu.Screen.confirm, p.state.screen);
+    try testing.expectEqual(std.math.maxInt(u16), maxInlineRows(p));
+    // A short approval takes only its lines.
+    try testing.expectEqual(@as(u16, 4), menuRowCount(p, 80, maxInlineRows(p)));
 }
 
 test "Remove asks on its own row, at the same size" {
@@ -766,10 +1359,10 @@ test "Remove asks on its own row, at the same size" {
     // the server screen's.
     const text = try render(p, 88);
     defer testing.allocator.free(text);
-    try testing.expect(std.mem.find(u8, text, "› Remove github and its login from ~/.fx/mcp.json?   yes  no\n") != null);
+    try testing.expect(std.mem.find(u8, text, "  Remove github and its login from ~/.fx/mcp.json?   yes  no\n") != null);
     try testing.expect(std.mem.find(u8, text, "  Log out       /mcp logout github\n") != null);
     try testing.expectEqualStrings("↑↓ navigate     enter run     esc back", hintVariants(p)[0]);
-    var asked = try composeRow(testing.allocator, p, 6, 88, menuRowCount(p, 88, 40));
+    var asked = try composeRow(testing.allocator, p, 7, 88, menuRowCount(p, 88, 40));
     defer asked.deinit(testing.allocator);
     const answers = try testing.allocator.print("{s}yes{s}  {s}no{s}", .{ ui_render.selected_completion_style, ui_render.reset_style, ui_render.dim_style, ui_render.reset_style });
     defer testing.allocator.free(answers);
@@ -781,7 +1374,7 @@ test "Remove asks on its own row, at the same size" {
     menu.open(&odd.state);
     _ = menu.press(&odd.state, .{ .rows = &odd_rows }, .enter);
     _ = menu.press(&odd.state, .{ .rows = &odd_rows, .open = odd_rows[0], .layout = odd.layout(odd_rows[0]) }, .enter);
-    var row = try composeRow(testing.allocator, odd, 5, 88, menuRowCount(odd, 88, 40));
+    var row = try composeRow(testing.allocator, odd, 6, 88, menuRowCount(odd, 88, 40));
     defer row.deinit(testing.allocator);
     try testing.expect(std.mem.find(u8, row.items, "Remove x") != null);
     try testing.expect(std.mem.find(u8, row.items, "\x1b[2J") == null);
@@ -798,13 +1391,13 @@ test "a sign-in that waits links its address in one line, like the transcript" {
     const text = try render(p, 80);
     defer testing.allocator.free(text);
     try testing.expect(std.mem.find(u8, text, "  Waiting for the browser. Didn't open? Open the sign-in page.\n") != null);
-    try testing.expect(std.mem.find(u8, text, "Its tools show here once you log in.") == null);
+    try testing.expect(std.mem.find(u8, text, "its tools show here once you log in.") == null);
     try testing.expect(std.mem.find(u8, text, "https://linear.app/oauth") == null);
-    // Title, three facts and a blank, two choices, a blank and the heading:
-    // the address takes no lines of its own.
-    try testing.expectEqual(@as(u16, 9), menuRowCount(p, 80, 40));
+    // Title and its blank, three facts and a blank, two choices, a blank and
+    // the heading: the address takes no lines of its own.
+    try testing.expectEqual(@as(u16, 10), menuRowCount(p, 80, 40));
     p.sign_in_url = null;
-    try testing.expectEqual(@as(u16, 9), menuRowCount(p, 80, 40));
+    try testing.expectEqual(@as(u16, 10), menuRowCount(p, 80, 40));
     p.sign_in_url = url;
 
     // The label links the whole address; narrower screens drop the lead.
@@ -851,10 +1444,16 @@ test "too narrow for the label, the waiting address is one link on every row it 
     }
 }
 
+/// The most bytes of an address `fuzzWaitingAddress` reads. A longer one reads as empty.
+const waiting_address_buffer_bytes = 512;
+/// The widths `fuzzWaitingAddress` draws the menu at.
+const waiting_address_min_width: u16 = 20;
+const waiting_address_max_width: u16 = 140;
+
 // The address is the server's: no byte of it may end the link, start another
 // sequence, or push a row past the width.
 fn fuzzWaitingAddress(_: void, smith: *testing.Smith) !void {
-    var buffer: [512]u8 = undefined;
+    var buffer: [waiting_address_buffer_bytes]u8 = undefined;
     const len = smith.sliceWeightedBytes(&buffer, &.{
         .rangeAtMost(u8, 0x21, 0x7e, 8),
         .rangeAtMost(u8, 0x00, 0xff, 1),
@@ -870,7 +1469,7 @@ fn fuzzWaitingAddress(_: void, smith: *testing.Smith) !void {
     var p: Projection = .{ .rows = &rows, .tools = .needs_login, .sign_in_url = url };
     menu.open(&p.state);
     _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
-    const width = smith.valueRangeAtMost(u16, 20, 140);
+    const width = smith.valueRangeAtMost(u16, waiting_address_min_width, waiting_address_max_width);
     const count = menuRowCount(p, width, max_inline_rows);
     const open = "\x1b]8;id=fx-mcp-sign-in;";
     const close = "\x1b]8;;\x1b\\";
@@ -896,12 +1495,52 @@ fn fuzzWaitingAddress(_: void, smith: *testing.Smith) !void {
     }
 }
 
-test "a waiting address of any bytes stays in its rows and inside its link" {
-    try testing.fuzz({}, fuzzWaitingAddress, .{ .corpus = &.{
+/// A saved input as `fuzzWaitingAddress` reads it: the address as a `bytes`
+/// read, then the width as an `int` read (`fuzz_seed.encode`).
+fn waitingAddressSeed(comptime url: []const u8, comptime width: u64) []const u8 {
+    return comptime encoded: {
+        if (url.len > waiting_address_buffer_bytes) @compileError("a seed address is longer than waiting_address_buffer_bytes");
+        if (width < waiting_address_min_width or width > waiting_address_max_width) @compileError("a seed width is outside the widths fuzzWaitingAddress draws");
+        break :encoded @import("fuzz_seed").encode(&.{ .{ .bytes = url }, .{ .int = width } });
+    };
+}
+
+/// Each address at a width that wraps it below the heading, one where the
+/// heading links it after a short lead, and one with the whole lead.
+const waiting_address_seeds = seeds: {
+    const urls = [_][]const u8{
         "https://linear.app/oauth/authorize?client_id=abc&state=0123456789abcdef0123456789&x=1",
         "https://h/a\x1b\\\x1b]8;;evil\x07",
         "https://h/\xc3\xa9\xe2\x80\x8b",
-    } });
+    };
+    const widths = [_]u64{ 20, 40, 140 };
+    var out: [urls.len * widths.len][]const u8 = undefined;
+    for (urls, 0..) |url, i| {
+        for (widths, 0..) |width, j| out[i * widths.len + j] = waitingAddressSeed(url, width);
+    }
+    break :seeds out;
+};
+
+test "a waiting address of any bytes stays in its rows and inside its link" {
+    try testing.fuzz({}, fuzzWaitingAddress, .{
+        .corpus = &(waiting_address_seeds ++ @import("fuzz_corpus").mcp_waiting_address.*),
+    });
+}
+
+test "every saved input of the mcp_waiting_address fuzz target is an address that fits its buffer, then one width in range" {
+    // The address is a 4-byte little-endian length and then that many bytes (`sliceWeightedBytes`), and the
+    // width is 8 little-endian bytes after it, with nothing left over.
+    for (waiting_address_seeds ++ @import("fuzz_corpus").mcp_waiting_address.*) |input| {
+        const fits = input.len >= 12 and len: {
+            const len = std.mem.readInt(u32, input[0..4], .little);
+            break :len len <= waiting_address_buffer_bytes and input.len == 4 + len + 8;
+        };
+        const width = if (fits) std.mem.readInt(u64, input[input.len - 8 ..][0..8], .little) else 0;
+        testing.expect(fits and width >= waiting_address_min_width and width <= waiting_address_max_width) catch |err| {
+            std.debug.print("saved input \"{f}\"\n", .{@import("fuzz_seed").preview(input)});
+            return err;
+        };
+    }
 }
 
 test "a login under way says so until its address comes" {
@@ -915,15 +1554,16 @@ test "a login under way says so until its address comes" {
     const text = try render(p, 80);
     defer testing.allocator.free(text);
     try testing.expectEqualStrings(
-        \\  linear
+        \\linear
+        \\
         \\  http      https://mcp.linear.app/mcp
         \\  file      ~/.fx/mcp.json
-        \\  status    needs login
+        \\  status    • needs login
         \\
-        \\› Log in        /mcp login linear
+        \\  Log in        /mcp login linear
         \\  Remove        /mcp remove linear
         \\
-        \\  Signing in…
+        \\  • Signing in…
         \\
     , text);
     // Its address takes that line's place.
@@ -942,8 +1582,195 @@ test "a login under way says so until its address comes" {
     _ = menu.press(&gh.state, .{ .rows = &gh_rows }, .enter);
     const ready = try render(gh, 80);
     defer testing.allocator.free(ready);
-    try testing.expect(std.mem.find(u8, ready, "It has no tools.") != null);
+    try testing.expect(std.mem.find(u8, ready, "it has no tools.") != null);
     try testing.expect(std.mem.find(u8, ready, "Signing in…") == null);
+}
+
+/// A phase of the shared blink where fx's working marker is off.
+const marker_off_phase: i16 = 2;
+
+test "a server that connects, retries, or signs in blinks fx's working marker before its status in the list" {
+    var ready = testStatus("context7", .ready);
+    ready.tools = 2;
+    var linear = testStatus("linear", .idle);
+    linear.needs_login = true;
+    linear.signing_in = true;
+    const rows = [_]menu.Row{
+        .{ .status = ready },
+        .{ .status = testStatus("slow", .connecting) },
+        .{ .status = testStatus("flaky", .retrying) },
+        .{ .status = linear },
+    };
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+    const on = try render(p, 88);
+    defer testing.allocator.free(on);
+    try testing.expectEqualStrings(
+        \\MCP servers
+        \\
+        \\  context7                ready, 2 tools          profile
+        \\  flaky                   • retrying              profile
+        \\  slow                    • connecting            profile
+        \\
+        \\  Needs attention
+        \\  linear                  • needs login           profile
+        \\
+    , on);
+    // Off, the marker leaves its two columns blank, so the words never move.
+    p.marker_phase = marker_off_phase;
+    const off = try render(p, 88);
+    defer testing.allocator.free(off);
+    try testing.expectEqualStrings(
+        \\MCP servers
+        \\
+        \\  context7                ready, 2 tools          profile
+        \\  flaky                     retrying              profile
+        \\  slow                      connecting            profile
+        \\
+        \\  Needs attention
+        \\  linear                    needs login           profile
+        \\
+    , off);
+    // It is the `• Thinking` marker, in its color.
+    var row = try composeRow(testing.allocator, p, 3, 88, menuRowCount(p, 88, max_inline_rows));
+    defer row.deinit(testing.allocator);
+    p.marker_phase = 0;
+    var lit = try composeRow(testing.allocator, p, 3, 88, menuRowCount(p, 88, max_inline_rows));
+    defer lit.deinit(testing.allocator);
+    const marker = try std.mem.concat(testing.allocator, u8, &.{ ui_render.permission_auto_style, "•" });
+    defer testing.allocator.free(marker);
+    try testing.expect(std.mem.find(u8, lit.items, marker) != null);
+    try testing.expect(std.mem.find(u8, row.items, "•") == null);
+}
+
+test "a ready server whose first tools are on their way blinks the marker until they come" {
+    var listing = testStatus("listing", .ready);
+    listing.tools_pending = true;
+    var rows = [_]menu.Row{.{ .status = listing }};
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+    const pending = try render(p, 88);
+    defer testing.allocator.free(pending);
+    try testing.expect(std.mem.find(u8, pending, "  listing                 • ready, 0 tools        profile\n") != null);
+    try testing.expect(p.showsLoading());
+
+    rows[0].status.tools_pending = false;
+    rows[0].status.tools = 1;
+    const listed = try render(p, 88);
+    defer testing.allocator.free(listed);
+    try testing.expect(std.mem.find(u8, listed, "  listing                 ready, 1 tool           profile\n") != null);
+    try testing.expect(!p.showsLoading());
+}
+
+test "a loading row with a refused list keeps its whole words where the column has room for them and the marker" {
+    var retry = testStatus("refuse", .ready);
+    retry.tools_error = "the server answered the list with HTTP 503, which is temporary";
+    retry.tools_unavailable = 503;
+    retry.tools_pending = true;
+    var plain = testStatus("plain", .ready);
+    plain.tools = 1;
+    const rows = [_]menu.Row{ .{ .status = plain }, .{ .status = retry } };
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+
+    // Wide, the column grows by the marker too, and the source column stays in line.
+    const wide = try render(p, 120);
+    defer testing.allocator.free(wide);
+    const refuse = rowOfServer(wide, "refuse") orelse return error.TestExpectedRow;
+    if (std.mem.find(u8, refuse, "• ready, tool list unavailable (HTTP 503)") == null)
+        return testing.expectEqualStrings("• ready, tool list unavailable (HTTP 503)", refuse);
+    const plain_line = rowOfServer(wide, "plain") orelse return error.TestExpectedRow;
+    try testing.expectEqual(
+        try std.unicode.utf8CountCodepoints(plain_line[0..std.mem.find(u8, plain_line, "profile").?]),
+        try std.unicode.utf8CountCodepoints(refuse[0..(std.mem.find(u8, refuse, "profile") orelse return error.TestExpectedSource)]),
+    );
+
+    // Where the column has no room for all of it, the fewer words still say it whole, behind the marker.
+    for ([_]u16{ 64, 25, 20 }) |width| {
+        const text = try render(p, width);
+        defer testing.allocator.free(text);
+        const line = rowOfServer(text, "refuse") orelse return error.TestExpectedRow;
+        try testing.expect(std.mem.find(u8, line, "•") != null);
+        try testing.expect(try std.unicode.utf8CountCodepoints(line) <= width);
+        if (width == 64) try testing.expect(std.mem.find(u8, line, "• tool list unavailable (HTTP 503)") != null);
+    }
+}
+
+test "the working marker keeps a loading row inside 20 and 25 columns" {
+    const rows = [_]menu.Row{ .{ .status = testStatus("slow", .connecting) }, .{ .status = testStatus("flaky", .retrying) } };
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+    for ([_]u16{ 20, 25 }) |width| {
+        const text = try render(p, width);
+        defer testing.allocator.free(text);
+        const slow = rowOfServer(text, "slow") orelse return error.TestExpectedRow;
+        try testing.expect(std.mem.find(u8, slow, "•") != null);
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| try testing.expect(try std.unicode.utf8CountCodepoints(line) <= width);
+    }
+}
+
+test "a loading server's screen blinks the marker on its status and on Loading tools, and drops it once ready" {
+    var slow = testStatus("slow", .connecting);
+    var rows = [_]menu.Row{.{ .status = slow, .target = "https://h/mcp" }};
+    var p: Projection = .{ .rows = &rows, .tools = .loading };
+    menu.open(&p.state);
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    const loading = try render(p, 80);
+    defer testing.allocator.free(loading);
+    try testing.expectEqualStrings(
+        \\slow
+        \\
+        \\  http      https://h/mcp
+        \\  file      ~/.fx/mcp.json
+        \\  status    • connecting
+        \\
+        \\  Remove        /mcp remove slow
+        \\
+        \\  • loading tools…
+        \\
+    , loading);
+    p.marker_phase = marker_off_phase;
+    const off = try render(p, 80);
+    defer testing.allocator.free(off);
+    try testing.expect(std.mem.find(u8, off, "  status      connecting\n") != null);
+    try testing.expect(std.mem.find(u8, off, "\n    loading tools…\n") != null);
+    try testing.expect(std.mem.find(u8, off, "•") == null);
+
+    slow.state = .ready;
+    slow.tools = 1;
+    rows[0].status = slow;
+    const tools = [_]menu.Tool{.{ .name = "echo", .description = "Echo." }};
+    p.tools = .{ .ready = &tools };
+    p.marker_phase = 0;
+    const ready = try render(p, 80);
+    defer testing.allocator.free(ready);
+    try testing.expect(std.mem.find(u8, ready, "  status    ready\n") != null);
+    try testing.expect(std.mem.find(u8, ready, "\n  Tools\n") != null);
+    try testing.expect(std.mem.find(u8, ready, "•") == null);
+}
+
+test "the menu asks for frames only while it shows a server that loads" {
+    var ready = testStatus("ready", .ready);
+    ready.tools = 1;
+    var rows = [_]menu.Row{ .{ .status = ready }, .{ .status = testStatus("slow", .connecting) } };
+    var p: Projection = .{ .rows = &rows };
+    try testing.expect(!p.showsLoading());
+    menu.open(&p.state);
+    try testing.expect(p.showsLoading());
+    // A filter that hides the loading server hides its marker too.
+    p.filter = "rea";
+    try testing.expect(!p.showsLoading());
+    p.filter = "";
+    rows[1].status.state = .ready;
+    try testing.expect(!p.showsLoading());
+
+    // On a server's screen, until its tools are in.
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    p.tools = .loading;
+    try testing.expect(p.showsLoading());
+    p.tools = .{ .ready = &.{} };
+    try testing.expect(!p.showsLoading());
 }
 
 test "names and errors from config and servers stay inert" {
@@ -968,9 +1795,10 @@ test "no servers points to /mcp add" {
     const text = try render(p, 80);
     defer testing.allocator.free(text);
     try testing.expectEqualStrings(
-        \\  MCP servers  none yet
-        \\  Add one with /mcp add NAME URL
-        \\           or /mcp add NAME -- COMMAND
+        \\MCP servers
+        \\
+        \\  no MCP servers.
+        \\  add one with /mcp add NAME URL or /mcp add NAME -- COMMAND.
         \\
     , text);
     try testing.expectEqualStrings("esc close", hintVariants(p)[0]);
@@ -987,15 +1815,37 @@ test "a server that needs a login says so, once" {
     const text = try render(p, 80);
     defer testing.allocator.free(text);
     try testing.expectEqualStrings(
-        \\  linear
+        \\linear
+        \\
         \\  http      https://mcp.linear.app/mcp
         \\  file      ~/.fx/mcp.json
         \\  status    needs login
         \\
-        \\› Log in        /mcp login linear
+        \\  Log in        /mcp login linear
         \\  Remove        /mcp remove linear
         \\
-        \\  Its tools show here once you log in.
+        \\  its tools show here once you log in.
         \\
     , text);
+}
+
+test "a mod server shows mod <name> in list and detail, omits Remove, and keeps hostile mod names inert" {
+    const mod_srv: host_runtime.Status = .{ .name = "fs", .source = .mod, .mod_name = "alpha", .transport = .stdio, .state = .idle };
+    const evil_mod: host_runtime.Status = .{ .name = "evil", .source = .mod, .mod_name = "a\x1b[31mb", .transport = .http, .state = .idle, .needs_login = true };
+    const rows = [_]menu.Row{
+        .{ .status = mod_srv, .target = "/m/alpha/bin/fs" },
+        .{ .status = evil_mod, .target = "https://e.example/mcp" },
+    };
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+    const list = try render(p, 88);
+    defer testing.allocator.free(list);
+    try testing.expect(std.mem.find(u8, list, "mod alpha") != null);
+    try testing.expect(std.mem.findScalar(u8, list, 0x1b) == null);
+
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    const detail = try render(p, 88);
+    defer testing.allocator.free(detail);
+    try testing.expect(std.mem.find(u8, detail, "file      mod alpha") != null);
+    try testing.expect(std.mem.find(u8, detail, "Remove") == null);
 }

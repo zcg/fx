@@ -6,6 +6,8 @@ const std = @import("std");
 const mcp = @import("../../mcp/mcp.zig");
 
 const wire = mcp.wire;
+const core_mrtr = @import("../mcp/mrtr.zig");
+const url_authority = @import("../shared/url_authority.zig");
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
@@ -13,6 +15,256 @@ test "MCP wire decoding returns only whole JSON values from valid input" {
     try testing.fuzz({}, fuzzWire, .{
         .corpus = &(.{""} ++ @import("fuzz_corpus").mcp_wire.*),
     });
+}
+
+test "a URL the elicitation rule shows is one the old engine rule showed" {
+    try testing.fuzz({}, fuzzElicitationUrl, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "https://example.test/x",
+            "http://localhost:1/x",
+            "http://[::1]/x",
+            "http://%6cocalhost/x",
+            "https://[::1]\xc2\xa0",
+        }) ++ @import("fuzz_corpus").mcp_elicitation_url.*),
+    });
+}
+
+test "every saved input of the elicitation URL target starts with the length of the URL it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_elicitation_url, elicitation_url_buffer_bytes);
+}
+
+const url_schemes = [_][]const u8{ "https", "HTTPS", "http", "HTTP", "ftp" };
+const url_hosts = [_][]const u8{
+    "example.test", "localhost",    "LocalHost",           "127.0.0.1",     "127.0.0.2",     "[::1]",
+    "[::2]",        "a.localhost",  "%6cocalhost",         "%6C%6F%63%61",  "127.0.0.%31",   "%5b::1%5d",
+    "[::1%25x]",    "localhost%2e", "[::1]x",              "[::1]\xc2\xa0", "ex ample.test", "\xc3\xa9.test",
+    "[]",           "[]:]",         "[::1]:foo]",          "[::1]:80]",     "[::1]:",        "[::1]:65536",
+    "[::1]]",       "[::1]::1]",    "[::1]evil.test:8080",
+};
+/// What an IPv6 literal is built from: its inside, what follows the first `]`, and so the empty `[]`, a second `]`, a
+/// port that is empty, too big or not digits, and junk after a port.
+const url_bracket_insides = [_][]const u8{ "", "::1", "::2", "fe80::1", "a", "[::1]" };
+const url_bracket_afters = [_][]const u8{
+    "", "]", "x", ":", ":80", ":0", ":65536", ":foo", ":+80", ":8_0", ":\xd9\xa8", ":]", ":80]", ":foo]", "]:80", ":80:80", "\xc2\xa0",
+};
+const url_tails = [_][]const u8{ "", "/x", ":8080/x", " ", "\xc2\xa0", "\\x", "?q", "#f", "/\xc3\xa9", "@evil.test/x", "x" };
+
+/// The most bytes of an elicitation URL `fuzzElicitationUrl` reads. A longer one reads as empty.
+const elicitation_url_buffer_bytes = 512;
+
+/// The engine used to show a URL question only when `discovery.parseUrl` read the URL and `secureOrLoopback` held. The
+/// rule it shares with core now (`mcp.elicitation_url.classify`) may show fewer URLs and must never show another one.
+/// Bytes given are the URL as written. With none, it is built from a scheme, a host and a tail that fuzzed bytes
+/// almost never spell: percent-encoded hosts, an IPv6 literal with junk after it or none inside it, and bytes outside
+/// printable ASCII.
+fn fuzzElicitationUrl(_: void, smith: *testing.Smith) !void {
+    var buffer: [elicitation_url_buffer_bytes]u8 = undefined;
+    const given = buffer[0..smith.sliceWeightedBytes(&buffer, &.{
+        .rangeAtMost(u8, 0x21, 0x7e, 8),
+        .rangeAtMost(u8, 0x00, 0xff, 2),
+        .value(u8, '%', 6),
+        .value(u8, ':', 5),
+        .value(u8, '/', 5),
+        .value(u8, '[', 3),
+        .value(u8, ']', 3),
+        .value(u8, '@', 2),
+        .value(u8, '\\', 2),
+    })];
+    var built: [128]u8 = undefined;
+    const url = if (given.len > 0) given else if (smith.valueRangeAtMost(u8, 0, 1) == 0) try std.mem.print(&built, "{s}://{s}{s}", .{
+        url_schemes[smith.valueRangeAtMost(u8, 0, url_schemes.len - 1)],
+        url_hosts[smith.valueRangeAtMost(u8, 0, url_hosts.len - 1)],
+        url_tails[smith.valueRangeAtMost(u8, 0, url_tails.len - 1)],
+    }) else try std.mem.print(&built, "{s}://[{s}]{s}{s}", .{
+        url_schemes[smith.valueRangeAtMost(u8, 0, url_schemes.len - 1)],
+        url_bracket_insides[smith.valueRangeAtMost(u8, 0, url_bracket_insides.len - 1)],
+        url_bracket_afters[smith.valueRangeAtMost(u8, 0, url_bracket_afters.len - 1)],
+        url_tails[smith.valueRangeAtMost(u8, 0, url_tails.len - 1)],
+    });
+    // The engine's rules for a bracketed authority and for a space or control character are core's.
+    try testing.expectEqual(mcp.elicitation_url.bracketedAuthorityIsBad(url), url_authority.bracketedAuthorityIsBad(url));
+    try testing.expectEqual(mcp.elicitation_url.hasSpaceOrControl(url), url_authority.hasSpaceOrControl(url));
+    // And so is the rule for the port of a host that is not bracketed.
+    try testing.expectEqual(mcp.elicitation_url.authorityPortIsBad(url), url_authority.authorityPortIsBad(url));
+    if (mcp.elicitation_url.classify(url) != .ok) return;
+    try testing.expect(mcp.auth.discovery.parseUrl(url) != null);
+    try testing.expect(mcp.auth.discovery.secureOrLoopback(url));
+}
+
+test "the engine's bracketed-authority rule and the one core and the gateway share answer alike on every form" {
+    for (url_authority.bad_forms ++ url_authority.good_forms) |url| {
+        testing.expectEqual(mcp.elicitation_url.bracketedAuthorityIsBad(url), url_authority.bracketedAuthorityIsBad(url)) catch |err| {
+            std.debug.print("url {s}\n", .{url});
+            return err;
+        };
+    }
+    // Every scheme, bracket content and tail the fuzz target builds.
+    for (url_schemes) |scheme| for (url_hosts) |host| for (url_tails) |tail| {
+        var built: [128]u8 = undefined;
+        const url = try std.mem.print(&built, "{s}://{s}{s}", .{ scheme, host, tail });
+        try testing.expectEqual(mcp.elicitation_url.bracketedAuthorityIsBad(url), url_authority.bracketedAuthorityIsBad(url));
+    };
+    for (url_schemes) |scheme| for (url_bracket_insides) |inside| for (url_bracket_afters) |after| for (url_tails) |tail| {
+        var built: [128]u8 = undefined;
+        const url = try std.mem.print(&built, "{s}://[{s}]{s}{s}", .{ scheme, inside, after, tail });
+        try testing.expectEqual(mcp.elicitation_url.bracketedAuthorityIsBad(url), url_authority.bracketedAuthorityIsBad(url));
+    };
+}
+
+test "the engine's space and control rule and the one core shares answer alike on every byte and every built form" {
+    for (0..0x100) |b| {
+        const byte: u8 = @intCast(b);
+        var built: [64]u8 = undefined;
+        const url = try std.mem.print(&built, "http://[::1]:4321/mcp{c}X-Injected:1", .{byte});
+        testing.expectEqual(mcp.elicitation_url.hasSpaceOrControl(url), url_authority.hasSpaceOrControl(url)) catch |err| {
+            std.debug.print("byte 0x{x:0>2}\n", .{byte});
+            return err;
+        };
+    }
+    for (url_schemes) |scheme| for (url_hosts) |host| for (url_tails) |tail| {
+        var built: [128]u8 = undefined;
+        const url = try std.mem.print(&built, "{s}://{s}{s}", .{ scheme, host, tail });
+        try testing.expectEqual(mcp.elicitation_url.hasSpaceOrControl(url), url_authority.hasSpaceOrControl(url));
+    };
+}
+
+test "the engine reads an object's field names as std.json decodes them" {
+    try testing.fuzz({}, fuzzMemberNames, .{
+        .corpus = &(.{""} ++ @import("fuzz_corpus").mcp_object_fields.*),
+    });
+}
+
+test "every saved input of the mcp_object_fields fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_object_fields, member_names_buffer_bytes);
+}
+
+test "a round the engine read gets the answer the text form gets, with its keys and state as written" {
+    try testing.fuzz({}, fuzzInputRound, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "{\"inputRequests\":{\"a\":{\"method\":\"roots/list\"}}}",
+            "{\"inputRequests\":{\"a\":{\"method\":\"elicitation/create\",\"params\":{\"message\":\"m\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{}}}},\"b\\u0062\":{\"method\":\"sampling/createMessage\"}},\"requestState\":\"s\\n\\ud83d\\ude00\"}",
+            "{\"inputRequests\":{\"a\":{\"method\":\"elicitation/create\",\"params\":{\"x\":{\"a\":0,\"a\":1}}}}}",
+        }) ++ @import("fuzz_corpus").mcp_input_round.*),
+    });
+}
+
+test "every saved input of the mcp_input_round fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_input_round, max_fuzz_round_bytes);
+}
+
+/// More than the round's own limit (128 KiB) and a key, so a saved input at that edge fits.
+const max_fuzz_round_bytes = 144 * 1024;
+
+/// The engine reads a round into slices of its bytes. Core's reader of those slices must refuse or accept as the
+/// tree path does for the same round written as `{key:request,...}`, with the same reason, and an accepted round
+/// keeps each key as the engine's slice, and the state is the engine's slice too.
+fn fuzzInputRound(_: void, smith: *testing.Smith) !void {
+    var buffer: [max_fuzz_round_bytes]u8 = undefined;
+    var generated: std.ArrayList(u8) = .empty;
+    defer generated.deinit(testing.allocator);
+    const given = buffer[0..smith.slice(&buffer)];
+    // Bytes given are the round as written. With none, the round is built around one member at a bound, so a search
+    // reaches the limits that fuzzed bytes almost never spell.
+    const bytes = if (given.len > 0) given else try generateRound(smith, &generated);
+    var round: mcp.mrtr.Round = undefined;
+    mcp.mrtr.parse(bytes, &round) catch return;
+    if (round.state) |state| {
+        try expectWithin(bytes, state);
+        try testing.expect(state.len >= 2 and state[0] == '"' and state[state.len - 1] == '"');
+    }
+    // The question UI is never asked about a round with no request.
+    if (round.count == 0) return;
+
+    var raw: [mcp.mrtr.max_requests]core_mrtr.RawRequest = undefined;
+    var text: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer text.deinit();
+    try text.writer.writeByte('{');
+    for (round.slice(), raw[0..round.count], 0..) |request, *out, index| {
+        try expectWithin(bytes, request.key);
+        try expectWithin(bytes, request.raw);
+        out.* = .{
+            .key = request.key,
+            .kind = switch (request.kind) {
+                .elicitation => .elicitation,
+                .sampling => .sampling,
+                .roots => .roots,
+            },
+            .raw = request.raw,
+            .params = request.params,
+        };
+        if (index > 0) try text.writer.writeByte(',');
+        try text.writer.print("{s}:{s}", .{ request.key, request.raw });
+    }
+    try text.writer.writeByte('}');
+
+    const alloc = testing.allocator;
+    const via_text = core_mrtr.parseRequestJsonForWire(alloc, text.written(), .modern_mcp, .{});
+    const text_answer = if (via_text) |requests| blk: {
+        freeInputRequests(alloc, requests);
+        break :blk "ok";
+    } else |err| @errorName(err);
+    const via_slices = core_mrtr.readRequests(alloc, raw[0..round.count], "", .modern_mcp, .{});
+    if (via_slices) |requests| {
+        defer freeInputRequests(alloc, requests);
+        try testing.expectEqualStrings(text_answer, "ok");
+        try testing.expectEqual(@as(usize, round.count), requests.len);
+        for (requests, round.slice()) |kept, read| try testing.expectEqualStrings(read.key, kept.key);
+    } else |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => try testing.expectEqualStrings(text_answer, @errorName(err)),
+    }
+}
+
+const round_head = "{\"inputRequests\":{\"a\":{\"method\":\"elicitation/create\",\"params\":{\"message\":\"Continue?\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{}}";
+const fuzz_string_bound = 64 * 1024;
+
+/// One request whose params hold a member of a kind and a size that straddles the limit for it: nesting depth, the
+/// bytes of a string decoded from escapes, items, members, or the bytes of a name.
+fn generateRound(smith: *testing.Smith, out: *std.ArrayList(u8)) ![]const u8 {
+    const alloc = testing.allocator;
+    try out.appendSlice(alloc, round_head);
+    switch (smith.valueRangeAtMost(u8, 0, 4)) {
+        0 => {
+            const depth = smith.valueRangeAtMost(u8, 0, 40);
+            try out.appendSlice(alloc, ",\"x\":");
+            try out.appendNTimes(alloc, '[', depth);
+            try out.append(alloc, '0');
+            try out.appendNTimes(alloc, ']', depth);
+        },
+        1 => {
+            try out.appendSlice(alloc, ",\"x\":\"");
+            try out.appendNTimes(alloc, 's', fuzz_string_bound - 2000);
+            for (0..smith.valueRangeAtMost(u16, 995, 1005)) |_| try out.appendSlice(alloc, "\\u00e9");
+            try out.append(alloc, '"');
+        },
+        2 => {
+            try out.appendSlice(alloc, ",\"x\":[0");
+            for (1..smith.valueRangeAtMost(u16, 250, 262)) |_| try out.appendSlice(alloc, ",0");
+            try out.append(alloc, ']');
+        },
+        3 => {
+            try out.appendSlice(alloc, ",\"x\":{\"k0\":0");
+            for (1..smith.valueRangeAtMost(u16, 250, 262)) |index| try out.print(alloc, ",\"k{d}\":0", .{index});
+            try out.append(alloc, '}');
+        },
+        else => {
+            try out.appendSlice(alloc, ",\"x\":{\"");
+            try out.appendNTimes(alloc, 'k', smith.valueRangeAtMost(u16, 250, 262));
+            try out.appendSlice(alloc, "\":0}");
+        },
+    }
+    try out.appendSlice(alloc, "}}}}");
+    return out.items;
+}
+
+fn freeInputRequests(alloc: Allocator, requests: []core_mrtr.InputRequest) void {
+    for (requests) |*request| request.deinit(alloc);
+    alloc.free(requests);
+}
+
+fn expectWithin(outer: []const u8, inner: []const u8) !void {
+    const start = @intFromPtr(inner.ptr);
+    try testing.expect(start >= @intFromPtr(outer.ptr) and start + inner.len <= @intFromPtr(outer.ptr) + outer.len);
 }
 
 const fuzz_keys = [_][]const u8{
@@ -155,8 +407,221 @@ fn fuzzWellFormedWire(alloc: Allocator, smith: *testing.Smith) !void {
     }
 }
 
+// ---- objectFields: the same name, written with different escapes ----
+
+/// A fuzz input is one byte string that this reads as a script: how many members
+/// the object has, and for each its name (one the reader asks for, a name that
+/// only looks like one, or an unasked name), how each letter is written, and its
+/// value.
+const MemberScript = struct {
+    bytes: []const u8,
+    at: usize = 0,
+
+    fn next(s: *MemberScript) u8 {
+        if (s.at >= s.bytes.len) return 0;
+        defer s.at += 1;
+        return s.bytes[s.at];
+    }
+};
+
+/// The names the reader asks for, as the engine asks for them.
+const member_names = [_][]const u8{ "mode", "isError", "id", "requestState" };
+
+/// Values that stay one token however the object is scanned.
+const member_values = [_][]const u8{ "true", "false", "7", "\"s\"", "{\"a\":[1,{\"b\":null}]}", "[]", "\"\\u00e9\\\\\"" };
+
+/// Code points that make a name look like another one without being it: NUL,
+/// a letter that is none of the asked names', a dotless i, an accent, an
+/// astral code point, and the four that JSON can write as a short escape.
+const member_marks = [_]u21{ 0x00, 'x', 0x131, 0xe9, 0x1f600, '/', '"', '\\', '\n' };
+
+fn appendMemberHex(alloc: Allocator, out: *std.ArrayList(u8), unit: u16, upper: bool) !void {
+    const digits = if (upper) "0123456789ABCDEF" else "0123456789abcdef";
+    try out.appendSlice(alloc, "\\u");
+    var shift: u4 = 12;
+    while (true) : (shift -= 4) {
+        try out.append(alloc, digits[(unit >> shift) & 0xf]);
+        if (shift == 0) break;
+    }
+}
+
+/// The letter of the short escape JSON has for `point`, if it has one.
+fn shortEscape(point: u21) ?u8 {
+    return switch (point) {
+        '"' => '"',
+        '\\' => '\\',
+        '/' => '/',
+        0x08 => 'b',
+        0x0c => 'f',
+        '\n' => 'n',
+        '\r' => 'r',
+        '\t' => 't',
+        else => null,
+    };
+}
+
+/// `points` as a JSON string token. A code point is written plainly when JSON
+/// allows it and the style says so, as its short escape (`\/`, `\"`, `\\`, `\n`)
+/// when it has one and the style says so, otherwise as a `\uXXXX` escape in
+/// either case of hex digit, or as a surrogate pair above U+FFFF.
+fn appendMemberName(alloc: Allocator, out: *std.ArrayList(u8), points: []const u21, s: *MemberScript) !void {
+    try out.append(alloc, '"');
+    for (points) |point| {
+        const style = s.next() % 4;
+        const plain_ok = point >= 0x20 and point != '"' and point != '\\';
+        if (style == 3) if (shortEscape(point)) |letter| {
+            try out.appendSlice(alloc, &.{ '\\', letter });
+            continue;
+        };
+        if (style == 0 and plain_ok) {
+            var encoded: [4]u8 = undefined;
+            const n = std.unicode.utf8Encode(point, &encoded) catch unreachable;
+            try out.appendSlice(alloc, encoded[0..n]);
+        } else if (point >= 0x10000) {
+            const v = point - 0x10000;
+            try appendMemberHex(alloc, out, @intCast(0xd800 + (v >> 10)), style == 2);
+            try appendMemberHex(alloc, out, @intCast(0xdc00 + (v & 0x3ff)), style == 2);
+        } else try appendMemberHex(alloc, out, @intCast(point), style == 2);
+    }
+    try out.append(alloc, '"');
+}
+
+/// The fields `std.json` is asked for: it refuses a field written twice,
+/// however either one is spelled, and skips every other name.
+const MemberFields = struct {
+    mode: ?std.json.Value = null,
+    isError: ?std.json.Value = null,
+    id: ?std.json.Value = null,
+    requestState: ?std.json.Value = null,
+};
+
+/// The most bytes of a member script `fuzzMemberNames` reads. A longer one reads as empty.
+const member_names_buffer_bytes = 512;
+
+fn fuzzMemberNames(_: void, smith: *testing.Smith) !void {
+    var buffer: [member_names_buffer_bytes]u8 = undefined;
+    const len = smith.slice(&buffer);
+    var script: MemberScript = .{ .bytes = buffer[0..len] };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var object: std.ArrayList(u8) = .empty;
+    try object.append(arena, '{');
+    var counts: [member_names.len]u8 = @splat(0);
+    var wanted: [member_names.len]?[]const u8 = @splat(null);
+    const members = script.next() % 6 + 1;
+    var key_spans: [6][2]usize = undefined;
+    for (0..members) |position| {
+        var points: [16]u21 = undefined;
+        var n: usize = 0;
+        const kind = script.next() % 6;
+        var asked: ?usize = null;
+        switch (kind) {
+            0...3 => {
+                asked = script.next() % member_names.len;
+                for (member_names[asked.?]) |c| {
+                    points[n] = c;
+                    n += 1;
+                }
+            },
+            4 => {
+                // A name that only looks like an asked one.
+                const base = member_names[script.next() % member_names.len];
+                const op = script.next() % 4;
+                const mark = member_marks[script.next() % member_marks.len];
+                const at = script.next() % base.len;
+                if (op == 0) {
+                    points[n] = mark;
+                    n += 1;
+                }
+                for (base, 0..) |c, i| {
+                    if (op == 2 and i == base.len - 1) break;
+                    if (op == 3 and i == at) {
+                        points[n] = mark;
+                    } else points[n] = c;
+                    n += 1;
+                }
+                if (op == 1) {
+                    points[n] = mark;
+                    n += 1;
+                }
+            },
+            else => {
+                points[0] = if (script.next() % 2 == 0) 'x' else 'y';
+                n = 1;
+            },
+        }
+        const value = member_values[script.next() % member_values.len];
+        if (position > 0) try object.append(arena, ',');
+        try object.appendSlice(arena, fuzz_spaces[script.next() % fuzz_spaces.len]);
+        const key_start = object.items.len;
+        try appendMemberName(arena, &object, points[0..n], &script);
+        key_spans[position] = .{ key_start, object.items.len };
+        try object.append(arena, ':');
+        try object.appendSlice(arena, value);
+        if (asked) |i| {
+            counts[i] += 1;
+            wanted[i] = value;
+        }
+    }
+    try object.append(arena, '}');
+
+    var duplicated = false;
+    for (counts) |c| duplicated = duplicated or c > 1;
+
+    // The law for the two-token form that `mrtr.zig` uses: two keys are one name exactly when
+    // std.json decodes them to the same text, however each is spelled.
+    for (0..members) |i| for (i + 1..members) |j| {
+        const a = object.items[key_spans[i][0]..key_spans[i][1]];
+        const b = object.items[key_spans[j][0]..key_spans[j][1]];
+        const text_a = try std.json.parseFromSliceLeaky([]const u8, arena, a, .{});
+        const text_b = try std.json.parseFromSliceLeaky([]const u8, arena, b, .{});
+        const same = std.mem.eql(u8, text_a, text_b);
+        if (wire.sameString(a, b) != same) {
+            return memberDisagrees(object.items, "says sameString({s}, {s}) is {s}, and std.json decodes the keys {s}", .{ a, b, if (same) "false" else "true", if (same) "alike" else "apart" });
+        }
+    };
+
+    var found: [member_names.len]?[]const u8 = undefined;
+    const engine: wire.DecodeError!void = wire.objectFields(object.items, &member_names, &found);
+
+    // The law: the engine refuses the object exactly when std.json refuses it for
+    // a field written twice, and otherwise reads each field as std.json decodes it.
+    const typed = std.json.parseFromSliceLeaky(MemberFields, arena, object.items, .{ .ignore_unknown_fields = true });
+    if (typed) |fields| {
+        if (engine) |_| {} else |err| return memberDisagrees(object.items, "refused ({s}) an object std.json reads", .{@errorName(err)});
+        if (duplicated) return memberDisagrees(object.items, "std.json read an object with a repeated name", .{});
+        const std_values = [member_names.len]?std.json.Value{ fields.mode, fields.isError, fields.id, fields.requestState };
+        for (std_values, found, wanted, member_names) |from_std, from_engine, want, name| {
+            if ((from_std == null) != (from_engine == null)) {
+                return memberDisagrees(object.items, "disagrees on whether {s} is there: engine {s}", .{ name, if (from_engine == null) "no" else "yes" });
+            }
+            if (from_engine) |raw| {
+                if (!std.mem.eql(u8, raw, want.?)) return memberDisagrees(object.items, "read {s} as {s}", .{ name, raw });
+                const again = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{});
+                const a = try std.json.Stringify.valueAlloc(arena, again, .{});
+                const b = try std.json.Stringify.valueAlloc(arena, from_std.?, .{});
+                if (!std.mem.eql(u8, a, b)) return memberDisagrees(object.items, "read {s} as a different value than std.json", .{name});
+            }
+        }
+    } else |std_err| {
+        if (std_err != error.DuplicateField) return memberDisagrees(object.items, "std.json refused it for another reason: {s}", .{@errorName(std_err)});
+        if (!duplicated) return memberDisagrees(object.items, "std.json refused an object with no repeated name", .{});
+        if (engine) |_| return memberDisagrees(object.items, "accepted an object std.json refuses for a repeated name", .{}) else |err| {
+            if (err != error.DuplicateField) return memberDisagrees(object.items, "refused with {s}, not DuplicateField", .{@errorName(err)});
+        }
+    }
+}
+
+fn memberDisagrees(object: []const u8, comptime what: []const u8, args: anytype) error{TestUnexpectedResult} {
+    std.debug.print("the engine " ++ what ++ ": object " ++ "{s}\n", args ++ .{object});
+    return error.TestUnexpectedResult;
+}
+
 fn fuzzWire(_: void, smith: *testing.Smith) !void {
     const alloc = testing.allocator;
+    defer fuzzArrayElements(smith);
     if (smith.value(bool)) return fuzzWellFormedWire(alloc, smith);
     var input: std.ArrayList(u8) = .empty;
     defer input.deinit(alloc);
@@ -172,6 +637,7 @@ fn fuzzWire(_: void, smith: *testing.Smith) !void {
     }
     const line = input.items;
     const valid = try std.json.validate(alloc, line);
+    try testing.expectEqual(expectedResponseId(alloc, line), wire.responseId(line));
 
     if (wire.decode(line)) |message| {
         try testing.expect(valid);
@@ -205,6 +671,57 @@ fn fuzzWire(_: void, smith: *testing.Smith) !void {
         try expectFuzzValue(alloc, line, field.value);
     }
     try testing.expect(valid);
+}
+
+/// Reads one more byte string after the line and gives it to the array decoder: it returns, with a result or an error.
+fn fuzzArrayElements(smith: *testing.Smith) void {
+    var buffer: [256]u8 = undefined;
+    const bytes = buffer[0..smith.slice(&buffer)];
+    if (wire.arrayHasString(bytes, "S256")) |_| {} else |_| {}
+}
+
+const envelope_names = [_][]const u8{ "jsonrpc", "id", "method", "params", "result", "error" };
+
+/// What `wire.responseId` must read from `line`, found by walking it member by member with a plain `std.json.Scanner`,
+/// without the engine's reader: the top-level `id` read before the line went wrong, and none when the line writes `id` twice,
+/// has a `method`, or goes wrong inside its `params` (`tests/tla/mcp/Request.tla` `RefusedNaming`). An `id` nested in a value,
+/// or after the bad part, is never read. The fuzzed lines nest only a few levels, so the engine's own depth limit does not come in.
+fn expectedResponseId(alloc: Allocator, line: []const u8) ?wire.RequestId {
+    var arena_state: std.heap.ArenaAllocator = .init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var scanner: std.json.Scanner = .initCompleteInput(arena, line);
+    const opened = scanner.next() catch return null;
+    if (opened != .object_begin) return null;
+    var id: ?wire.RequestId = null;
+    var seen: [envelope_names.len]bool = @splat(false);
+    while (true) {
+        const token = scanner.nextAlloc(arena, .alloc_always) catch return id;
+        const key = switch (token) {
+            .allocated_string => |name| name,
+            else => return id,
+        };
+        const wanted = for (envelope_names, 0..) |name, index| {
+            if (std.mem.eql(u8, key, name)) break index;
+        } else null;
+        const is_id = if (wanted) |index| std.mem.eql(u8, envelope_names[index], "id") else false;
+        const is_method = if (wanted) |index| std.mem.eql(u8, envelope_names[index], "method") else false;
+        const is_params = if (wanted) |index| std.mem.eql(u8, envelope_names[index], "params") else false;
+        if (wanted) |index| {
+            if (seen[index]) return if (is_id or is_method or is_params) null else id;
+            seen[index] = true;
+        }
+        if (is_method) return null;
+        if (is_id) {
+            const value = scanner.next() catch return null;
+            id = switch (value) {
+                .number, .string => |digits| wire.decimal(digits),
+                else => return null,
+            };
+            continue;
+        }
+        scanner.skipValue() catch return if (is_params) null else id;
+    }
 }
 
 /// A returned slice is one whole JSON value inside the line, with nothing
@@ -259,6 +776,224 @@ fn expectFuzzMethod(line: []const u8, method: []const u8) !void {
     try testing.expectEqual(@as(u8, '"'), (method.ptr - 1)[0]);
 }
 
+// ---- Elicitation answers: the same string, written with different escapes ----
+
+/// A fuzz input is one byte string that this reads as a script: where the string
+/// sits in a form, whether the answer holds the same string, how many code
+/// points it has, and for each one a code point and how each side spells it.
+const EscapeScript = struct {
+    bytes: []const u8,
+    at: usize = 0,
+
+    fn next(s: *EscapeScript) u8 {
+        if (s.at >= s.bytes.len) return 0;
+        defer s.at += 1;
+        return s.bytes[s.at];
+    }
+};
+
+/// Code points that sit on the edges of the escape rules: a short escape, a
+/// control, ASCII, two- and three-byte UTF-8, and the first and last of the
+/// astral planes, which JSON writes as a surrogate pair.
+const escape_code_points = [_]u21{
+    'a', 'A', 0xe9, '/', '"', '\\', '\n', 0x00, 0x1f, 0x7f, 0x80, 0x7ff, 0x800, 0xd7ff, 0xe000, 0xffff, 0x10000, 0x1f600, 0x10ffff,
+};
+
+fn escapeCodePoint(s: *EscapeScript) u21 {
+    const selector = s.next();
+    if (selector & 0x80 == 0) return escape_code_points[selector % escape_code_points.len];
+    const code_point: u21 = (@as(u21, selector & 0x7f) << 8) | s.next();
+    return if (code_point >= 0xd800 and code_point <= 0xdfff) code_point + 0x800 else code_point;
+}
+
+fn appendHex4(alloc: Allocator, out: *std.ArrayList(u8), unit: u16, upper: bool) !void {
+    const digits = if (upper) "0123456789ABCDEF" else "0123456789abcdef";
+    try out.appendSlice(alloc, "\\u");
+    var shift: u4 = 12;
+    while (true) : (shift -= 4) {
+        try out.append(alloc, digits[(unit >> shift) & 0xf]);
+        if (shift == 0) break;
+    }
+}
+
+/// `code_points` as a JSON string token. Each is written the way `style` says:
+/// plainly when JSON allows it, as a `\uXXXX` escape in either case of hex
+/// digit (a surrogate pair above U+FFFF), or as a short escape when there is one.
+fn appendSpelled(alloc: Allocator, out: *std.ArrayList(u8), code_points: []const u21, s: *EscapeScript) !void {
+    try out.append(alloc, '"');
+    for (code_points) |code_point| {
+        const style = s.next() % 4;
+        const short: ?u8 = switch (code_point) {
+            '"' => '"',
+            '\\' => '\\',
+            '/' => '/',
+            0x08 => 'b',
+            0x0c => 'f',
+            0x0a => 'n',
+            0x0d => 'r',
+            0x09 => 't',
+            else => null,
+        };
+        const needs_escape = code_point < 0x20 or code_point == '"' or code_point == '\\';
+        const plain_ok = !needs_escape;
+        if ((style == 0 and plain_ok) or (style == 3 and short == null and plain_ok)) {
+            var encoded: [4]u8 = undefined;
+            const n = std.unicode.utf8Encode(code_point, &encoded) catch unreachable;
+            try out.appendSlice(alloc, encoded[0..n]);
+        } else if ((style == 0 or style == 3) and short != null) {
+            try out.appendSlice(alloc, &.{ '\\', short.? });
+        } else {
+            const upper = style == 2;
+            if (code_point >= 0x10000) {
+                const v = code_point - 0x10000;
+                try appendHex4(alloc, out, @intCast(0xd800 + (v >> 10)), upper);
+                try appendHex4(alloc, out, @intCast(0xdc00 + (v & 0x3ff)), upper);
+            } else try appendHex4(alloc, out, @intCast(code_point), upper);
+        }
+    }
+    try out.append(alloc, '"');
+}
+
+/// The string `token` holds, as `std.json` reads it: the host reads a form and
+/// an answer with it.
+fn decodedByStdJson(arena: Allocator, token: []const u8) ![]const u8 {
+    return std.json.parseFromSliceLeaky([]const u8, arena, token, .{});
+}
+
+/// The most bytes of an escape script `fuzzEscapedStrings` reads. A longer one reads as empty.
+const escaped_strings_buffer_bytes = 512;
+
+fn fuzzEscapedStrings(_: void, smith: *testing.Smith) !void {
+    var buffer: [escaped_strings_buffer_bytes]u8 = undefined;
+    const len = smith.slice(&buffer);
+    var script: EscapeScript = .{ .bytes = buffer[0..len] };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const place = script.next() % 3;
+    const same = script.next() % 2 == 0;
+    const count = script.next() % 12 + 1;
+    var server_points: [12]u21 = undefined;
+    for (server_points[0..count]) |*code_point| code_point.* = escapeCodePoint(&script);
+    var answer_points = server_points;
+    if (!same) {
+        // One code point differs, or the answer is a code point shorter.
+        const change = escapeCodePoint(&script);
+        if (change == answer_points[count - 1]) {
+            if (count == 1) return;
+        } else answer_points[count - 1] = change;
+    }
+    const answer_count = if (!same and answer_points[count - 1] == server_points[count - 1]) count - 1 else count;
+
+    var server: std.ArrayList(u8) = .empty;
+    try appendSpelled(arena, &server, server_points[0..count], &script);
+    var answer: std.ArrayList(u8) = .empty;
+    try appendSpelled(arena, &answer, answer_points[0..answer_count], &script);
+
+    // The same two strings as names in one form. Two names that decode alike are one name, so a form that holds both
+    // is unreadable; and a `required` name that decodes like a property's key finds that property.
+    const want = try decodedByStdJson(arena, server.items);
+    const got = try decodedByStdJson(arena, answer.items);
+    const alike = std.mem.eql(u8, want, got);
+    const twice = try arena.print("{{\"message\":\"m\",\"requestedSchema\":{{\"type\":\"object\",\"properties\":{{{s}:{{\"type\":\"boolean\"}},{s}:{{\"type\":\"boolean\"}}}}}}}}", .{ server.items, answer.items });
+    const named = try arena.print("{{\"message\":\"m\",\"requestedSchema\":{{\"type\":\"object\",\"properties\":{{{s}:{{\"type\":\"boolean\"}}}},\"required\":[{s}]}}}}", .{ server.items, answer.items });
+    for ([_]struct { params: []const u8, what: []const u8, readable_when_alike: bool }{
+        .{ .params = twice, .what = "two property names", .readable_when_alike = false },
+        .{ .params = named, .what = "a property name and a required name", .readable_when_alike = true },
+    }) |shape| {
+        var shape_form: mcp.elicitation.Form = .{};
+        const readable = if (mcp.elicitation.parse(shape.params, &shape_form)) |_| true else |_| false;
+        if (readable != (alike == shape.readable_when_alike)) {
+            std.debug.print("the engine read {s} as {s}, and std.json decodes them {s}: server wrote {s}, answer wrote {s}\n", .{
+                shape.what,
+                if (readable) "readable" else "unreadable",
+                if (alike) "alike" else "apart",
+                server.items,
+                answer.items,
+            });
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // The length of a string. A form that limits a string to as many code points as `std.json` decodes from the
+    // server's string takes that string, and refuses a string one code point longer or shorter. The answer the
+    // script made is taken exactly when it decodes to that many code points.
+    const limit = std.unicode.utf8CountCodepoints(want) catch unreachable;
+    var longer: std.ArrayList(u8) = .empty;
+    try longer.appendSlice(arena, server.items[0 .. server.items.len - 1]);
+    try longer.appendSlice(arena, "a\"");
+    var shorter: std.ArrayList(u8) = .empty;
+    try appendSpelled(arena, &shorter, server_points[0 .. count - 1], &script);
+    const lengths = try arena.print(
+        "{{\"message\":\"m\",\"requestedSchema\":{{\"type\":\"object\",\"properties\":{{\"c\":{{\"type\":\"string\",\"minLength\":{d},\"maxLength\":{d}}}}}}}}}",
+        .{ limit, limit },
+    );
+    var length_form: mcp.elicitation.Form = .{};
+    const length_request = mcp.elicitation.parse(lengths, &length_form) catch {
+        std.debug.print("the engine could not read a form whose string has a length of {d}\n", .{limit});
+        return error.TestUnexpectedResult;
+    };
+    for ([_]struct { token: []const u8, points: usize }{
+        .{ .token = server.items, .points = limit },
+        .{ .token = longer.items, .points = limit + 1 },
+        .{ .token = shorter.items, .points = limit - 1 },
+        .{ .token = answer.items, .points = try std.unicode.utf8CountCodepoints(got) },
+    }) |candidate| {
+        const text = try arena.print("{{\"c\":{s}}}", .{candidate.token});
+        const taken = if (mcp.elicitation.check(length_request.mode, &length_form, .{ .action = .accept, .content = text })) true else |_| false;
+        if (taken != (candidate.points == limit)) {
+            std.debug.print("the engine {s} a string of {d} code points where {d} are allowed: server wrote {s}, the string was {s}\n", .{
+                if (taken) "accepted" else "refused",
+                candidate.points,
+                limit,
+                server.items,
+                candidate.token,
+            });
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    const properties = switch (place) {
+        0 => try arena.print("{{{s}:{{\"type\":\"boolean\"}}}}", .{server.items}),
+        1 => try arena.print("{{\"c\":{{\"type\":\"string\",\"enum\":[{s},\"zz\"]}}}}", .{server.items}),
+        else => try arena.print("{{\"c\":{{\"type\":\"string\",\"oneOf\":[{{\"const\":{s}}},{{\"const\":\"zz\"}}]}}}}", .{server.items}),
+    };
+    const content = switch (place) {
+        0 => try arena.print("{{{s}:true}}", .{answer.items}),
+        else => try arena.print("{{\"c\":{s}}}", .{answer.items}),
+    };
+    const params = try arena.print("{{\"message\":\"m\",\"requestedSchema\":{{\"type\":\"object\",\"properties\":{s}}}}}", .{properties});
+
+    var form: mcp.elicitation.Form = .{};
+    const request = mcp.elicitation.parse(params, &form) catch return;
+    const accepted = if (mcp.elicitation.check(request.mode, &form, .{ .action = .accept, .content = content })) true else |_| false;
+
+    // The law: the engine accepts the answer exactly when the two strings are
+    // the same string once decoded, as `std.json` decodes them.
+    const matches = alike or (place != 0 and std.mem.eql(u8, got, "zz"));
+    if (accepted != matches) {
+        std.debug.print("the engine {s} {s}, std.json says {s}: server wrote {s}, answer wrote {s}\n", .{
+            if (accepted) "accepted" else "refused",
+            if (place == 0) "a key" else "a choice",
+            if (matches) "they match" else "they differ",
+            server.items,
+            answer.items,
+        });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "the engine's equality and length limits of a form's strings and an answer's match std.json's decoded strings" {
+    try testing.fuzz({}, fuzzEscapedStrings, .{
+        .corpus = &(.{""} ++ @import("fuzz_corpus").mcp_elicitation_escapes.*),
+    });
+}
+
+test "every saved input of the mcp_elicitation_escapes fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_elicitation_escapes, escaped_strings_buffer_bytes);
+}
+
 // ---- the grace for a refused line that names no request ----
 //
 // `src/mcp/core/request.zig` holds the rules, and `tests/tla/mcp/Request.tla` states them.
@@ -268,6 +1003,13 @@ test "a fuzzed run of requests, lines that name no request, replies, progress an
         .corpus = &(.{""} ++ @import("fuzz_corpus").mcp_request_grace.*),
     });
 }
+
+test "every saved input of the mcp_request_grace fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_request_grace, grace_script_buffer_bytes);
+}
+
+/// The most bytes of a script `fuzzGrace` reads. A longer one reads as empty.
+const grace_script_buffer_bytes = 160;
 
 /// Each byte is one step: its last decimal digit picks the step and the rest picks a request, so a
 /// saved input reads as a short script. 0 to 2 send a normal request, initialize or a listen; 3 is a
@@ -279,7 +1021,7 @@ fn fuzzGrace(_: void, smith: *testing.Smith) !void {
     var slots: [4]request.Slot = undefined;
     var table: request.Table = .init(&slots, .{ .refused_ms = 30_000 });
     var out: request.Output = .{};
-    var raw: [160]u8 = undefined;
+    var raw: [grace_script_buffer_bytes]u8 = undefined;
     const len = smith.slice(&raw);
     // What the rules say each request holds, by id: a grace, or an ending already delivered.
     var armed: [256]bool = @splat(false);
@@ -366,6 +1108,188 @@ fn fuzzGrace(_: void, smith: *testing.Smith) !void {
     }
 }
 
+/// The most bytes of a saved credential `fuzzAuthRestore` reads. A longer one reads as empty.
+const auth_restore_buffer_bytes = 1024;
+
+/// A saved credential of any shape: `restore` takes it or returns false, and
+/// a false keeps the credential in use.
+fn fuzzAuthRestore(_: void, smith: *testing.Smith) !void {
+    var client: mcp.http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = "http://127.0.0.1:9/mcp" });
+    defer client.deinit();
+    var a: mcp.auth.client.Auth = .init(testing.io, testing.allocator, &client, "http://127.0.0.1:9/mcp", .{ .refresh_via_host = true }, null);
+    defer a.deinit();
+    try testing.expect(try a.restore("{\"access\":\"at1\",\"refresh\":\"rt\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:9/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}"));
+    var buffer: [auth_restore_buffer_bytes]u8 = undefined;
+    const len = smith.sliceWeightedBytes(&buffer, &.{
+        .rangeAtMost(u8, 0x20, 0x7e, 8),
+        .rangeAtMost(u8, 0x00, 0xff, 1),
+        .value(u8, '{', 3),
+        .value(u8, '}', 3),
+        .value(u8, '"', 5),
+        .value(u8, '\\', 2),
+        .value(u8, ':', 3),
+        .value(u8, ',', 3),
+    });
+    const taken = a.restore(buffer[0..len]) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.TestUnexpectedResult,
+    };
+    if (taken) {
+        try testing.expect(mcp.auth.oauth.validToken(a.access.?));
+        try testing.expect(a.cred != null);
+        // Whatever expiry and skew it saved, the next request asks for a
+        // refresh or goes out: the check never aborts.
+        a.actions.clearRetainingCapacity();
+        a.beforeSend(1) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.TestUnexpectedResult,
+        };
+        try testing.expect(a.actions.items.len > 0);
+    } else {
+        try testing.expectEqualStrings("at1", a.access.?);
+        try testing.expectEqualStrings("http://127.0.0.1:9/token", a.cred.?.token_endpoint);
+    }
+}
+
+test "a saved credential of any shape is taken whole or not at all" {
+    try testing.fuzz({}, fuzzAuthRestore, .{
+        // Its first read is a slice, so each seed is saved with its length.
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "{}",
+            "not json",
+            "{\"access\":\"at2\"}",
+            "{\"access\":\"at\\r\\n2\",\"method\":\"none\",\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\"}",
+            "{\"access\":\"at2\",\"refresh\":null,\"expires_at_ms\":\"soon\",\"skew_ms\":-1,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"revocation_endpoint\":null,\"resource\":\"r\",\"client_id\":\"c\",\"client_secret\":null,\"method\":\"none\",\"scope\":[\"a\",7],\"step_up\":{}}",
+            "{\"access\":\"at2\",\"token_endpoint\":\"https://0.0.0.0:1/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}",
+            "{\"access\":\"at2\",\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"dpop\"}",
+            // The expiry and skew at the edges of i64, which the next request adds to the clock.
+            "{\"access\":\"at2\",\"refresh\":\"rt\",\"expires_at_ms\":4102444800000,\"skew_ms\":9223372036854775807,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}",
+            "{\"access\":\"at2\",\"refresh\":\"rt\",\"expires_at_ms\":9223372036854775807,\"skew_ms\":9223372036854775807,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}",
+            "{\"access\":\"at2\",\"refresh\":\"rt\",\"expires_at_ms\":-9223372036854775808,\"skew_ms\":-9223372036854775808,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}",
+            "{\"access\":\"at2\",\"refresh\":null,\"expires_at_ms\":4102444800000,\"skew_ms\":-9223372036854775808,\"token_endpoint\":\"http://127.0.0.1:9/token\",\"resource\":\"r\",\"client_id\":\"c\",\"method\":\"none\"}",
+        }) ++ @import("fuzz_corpus").mcp_auth_restore.*),
+    });
+}
+
+test "every saved input of the mcp_auth_restore fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_auth_restore, auth_restore_buffer_bytes);
+}
+
+/// The statuses `fuzzOauthAnswers` gives a token endpoint's answer, by the index it reads.
+const oauth_answer_statuses = [_]u16{ 200, 302, 400, 401, 429, 500, 503 };
+
+/// The longest body `fuzzOauthAnswers` reads. A saved body longer than this reads as empty.
+const oauth_answer_body_cap = 1024;
+
+/// An input as `fuzzOauthAnswers` reads it: the body as a `bytes` read, then the index of its status in
+/// `oauth_answer_statuses` as an `int` read (`fuzz_seed.encode`).
+fn oauthAnswerSeed(comptime body: []const u8, comptime status: u16) []const u8 {
+    return comptime encoded: {
+        if (body.len > oauth_answer_body_cap) @compileError("a seed body is longer than oauth_answer_body_cap");
+        const at = for (oauth_answer_statuses, 0..) |known, i| {
+            if (known == status) break i;
+        } else @compileError("not a fuzzed status");
+        break :encoded @import("fuzz_seed").encode(&.{ .{ .bytes = body }, .{ .int = at } });
+    };
+}
+
+/// A refusal at each status that can refuse a refresh and at two that can't, and other answers at other statuses.
+const oauth_answer_seeds = [_][]const u8{
+    oauthAnswerSeed("{\"error\":\"invalid_grant\"}", 200),
+    oauthAnswerSeed("{\"error\":\"invalid_grant\"}", 400),
+    oauthAnswerSeed("{\"error\":\"invalid_client\",\"error_description\":\"try again\"}", 401),
+    oauthAnswerSeed("{\"error\":\"invalid_grant\"}", 429),
+    oauthAnswerSeed("{\"error\":\"invalid_grant\"}", 503),
+    oauthAnswerSeed("{\"client_id\":\"c\",\"token_endpoint_auth_method\":\"none\"}", 200),
+    oauthAnswerSeed("not json", 302),
+    oauthAnswerSeed("not json", 500),
+};
+
+test "a token endpoint's answer is read within the OAuth rules on fuzzed bytes and statuses" {
+    try testing.fuzz({}, fuzzOauthAnswers, .{
+        .corpus = &(oauth_answer_seeds ++ @import("fuzz_corpus").mcp_oauth_answers.*),
+    });
+}
+
+test "every saved input of the OAuth answers target holds the length of a body that fits its buffer, and the status that follows" {
+    // The target's first read is a 4-byte little-endian length and then that many bytes (`sliceWeightedBytes`), and its
+    // second is the status, which the fuzzer reads as 8 bytes (little-endian) whose value is an index into the statuses.
+    for (oauth_answer_seeds ++ @import("fuzz_corpus").mcp_oauth_answers.*) |input| {
+        testing.expect(input.len >= 12 and std.mem.readInt(u32, input[0..4], .little) == input.len - 12 and input.len - 12 <= oauth_answer_body_cap and std.mem.readInt(u64, input[input.len - 8 ..][0..8], .little) < oauth_answer_statuses.len) catch |err| {
+            std.debug.print("saved input \"{f}\"\n", .{@import("fuzz_seed").preview(input)});
+            return err;
+        };
+    }
+}
+
+/// What a token endpoint's answer can make the engine say or do, whatever its bytes and status: every reader
+/// returns, `tokenFailure` gives exactly the words `expectedTokenFailure` gives (the answer's error code when it is
+/// non-empty and printable, with its description after ": " when it has text, and otherwise fx's own phrase for
+/// that answer), and `refreshRefusal` refuses a refresh only with one of fx's own codes, at the status it was given
+/// and a status that can refuse, and with a code that `tokenFailure` shows too. The description is shown as the
+/// server sent it, because every surface that shows it escapes it.
+fn fuzzOauthAnswers(_: void, smith: *testing.Smith) anyerror!void {
+    const oauth = mcp.auth.oauth;
+    var buffer: [oauth_answer_body_cap]u8 = undefined;
+    const body = buffer[0..smith.slice(&buffer)];
+    const status = oauth_answer_statuses[smith.valueRangeLessThan(u8, 0, oauth_answer_statuses.len)];
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    _ = oauth.parseRegistration(a, body) catch |err| switch (err) {
+        error.Malformed => {},
+        error.OutOfMemory => return err,
+    };
+    const words = try oauth.tokenFailure(a, status, body);
+    try testing.expectEqualStrings(try expectedTokenFailure(a, status, body), words);
+    const refusal = oauth.refreshRefusal(status, body) orelse return;
+    try testing.expectEqual(status, refusal.status);
+    try testing.expect(status == 200 or (status >= 400 and status < 500 and status != 429));
+    var own = false;
+    for (oauth.refresh_refusals) |name| own = own or (refusal.code.ptr == name.ptr and refusal.code.len == name.len);
+    try testing.expect(own);
+    try testing.expect(std.mem.startsWith(u8, words, refusal.code));
+}
+
+/// The words `tokenFailure` gives for `body` at `status`, written again from its rules. A code may hold ": " or
+/// start with "its ", so only the body can say what the words must be.
+fn expectedTokenFailure(a: std.mem.Allocator, status: u16, body: []const u8) ![]const u8 {
+    var fields: [4]?[]const u8 = .{ null, null, null, null };
+    const json = if (wire.objectFields(body, &.{ "error", "error_description", "token_type", "access_token" }, &fields)) true else |_| false;
+    if (!json) fields = .{ null, null, null, null };
+    const decoded: []const u8 = if (fields[0]) |raw| (try wire.decodeString(a, raw)) orelse "" else "";
+    const code = std.mem.trim(u8, decoded, &std.ascii.whitespace);
+    const shown = code.len != 0 and for (code) |byte| {
+        if (byte < 0x20 or byte == 0x7f) break false;
+    } else true;
+    if (shown) {
+        const description = if (fields[1]) |raw| try wire.decodeString(a, raw) else null;
+        if (description) |text| {
+            const trimmed = std.mem.trim(u8, text, &std.ascii.whitespace);
+            const has_words = for (trimmed) |byte| {
+                if (byte != '.' and !std.ascii.isWhitespace(byte)) break true;
+            } else false;
+            if (has_words) return try std.mem.concat(a, u8, &.{ code, ": ", trimmed });
+        }
+        return code;
+    }
+    if (status != 200) return a.print("its token endpoint answered HTTP {d}", .{status});
+    if (!json) return "its token endpoint's answer isn't a JSON object";
+    const kind = (try wire.decodeString(a, fields[2] orelse return "its token response has no token_type")) orelse
+        return "its token_type isn't a string";
+    for ([_][]const u8{ "dpop", "pop", "mac", "n_a" }) |bound| {
+        if (std.ascii.eqlIgnoreCase(kind, bound)) return a.print("its token is of type {s}, which can't be sent as a Bearer token", .{kind});
+    }
+    if (fields[3]) |raw| {
+        const access = (try wire.decodeString(a, raw)) orelse return "its access_token isn't a string";
+        if (access.len != 0 and !mcp.auth.oauth.validToken(access)) return "its token has characters OAuth doesn't allow";
+    }
+    return "its token response has no access_token";
+}
+
 test "a WWW-Authenticate challenge is read within its bounds on fuzzed bytes" {
     try testing.fuzz({}, fuzzChallenge, .{
         .corpus = &(@import("fuzz_seed").slices(.{
@@ -378,6 +1302,13 @@ test "a WWW-Authenticate challenge is read within its bounds on fuzzed bytes" {
     });
 }
 
+test "every saved input of the mcp_challenge fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_challenge, challenge_buffer_bytes);
+}
+
+/// The most bytes of a challenge header `fuzzChallenge` reads. A longer one reads as empty.
+const challenge_buffer_bytes = 2048;
+
 /// What a server's challenge can make the engine keep, whatever its bytes:
 /// every value lies inside the header, the error and its description stay
 /// under their bounds, a step-up is named only when the header says so, and
@@ -386,7 +1317,7 @@ test "a WWW-Authenticate challenge is read within its bounds on fuzzed bytes" {
 /// (`login_words.zig`), not here.
 fn fuzzChallenge(_: void, smith: *testing.Smith) anyerror!void {
     const discovery = mcp.auth.discovery;
-    var buffer: [2048]u8 = undefined;
+    var buffer: [challenge_buffer_bytes]u8 = undefined;
     const value = buffer[0..smith.slice(&buffer)];
     var first: std.heap.ArenaAllocator = .init(testing.allocator);
     defer first.deinit();

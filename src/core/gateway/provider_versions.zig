@@ -1,22 +1,15 @@
-const std = @import("std");
-const io_mod = @import("../shared/io.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
-const host_target = @import("../hosts/target.zig");
+//! The Codex and Grok client versions fx reports to ChatGPT and Grok. Each
+//! release pins them, so fx never asks npm or x.ai for them and the update
+//! check stays its only background connection (RULES.md R4.7).
+//! `scripts/check-provider-versions.sh` stops a stable release whose pins are
+//! behind the providers' current releases.
 const update_target = @import("../upgrade/update_target.zig");
-const json_decode = @import("../shared/json_decode.zig");
 
-const Allocator = std.mem.Allocator;
-const cache_dir_name = "provider-versions";
-const max_cache_bytes = 256;
-
+/// How often a subscription model list is fetched again while fx runs.
 pub const refresh_interval_ms: i64 = 60_000;
-pub const Provider = enum { codex, grok };
-pub const Error = Allocator.Error || error{ Cancelled, ProviderVersionUnavailable };
 
-pub const Version = struct {
-    bytes: [update_target.max_version_bytes]u8,
-    len: u8,
+pub const codex_client_version = "0.172.0";
+pub const grok_client_version = "1.0.92";
 
     pub fn parse(raw: []const u8) ?Version {
         const value = update_target.normalizeVersion(std.mem.trim(u8, raw, " \r\n\t"));

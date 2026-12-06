@@ -53,6 +53,36 @@ const everyone = struct {
     var exiting: std.atomic.Value(bool) = .init(false);
 };
 
+/// How the engine starts a server and the stop helper: the host hands in its
+/// own door, which fx's does, so its close can stop them; the default spawns
+/// direct, for the engine's lab. `release` is called once the exit watcher
+/// reaped the server, with the token its start returned.
+pub const Spawner = struct {
+    context: ?*anyopaque = null,
+    spawn: *const fn (context: ?*anyopaque, io: std.Io, options: std.process.SpawnOptions) std.process.SpawnError!Spawned = directSpawn,
+    release: *const fn (context: ?*anyopaque, token: Token) void = noRelease,
+    /// Starts a child that must outlive the program, as the stop helper does.
+    spawn_outliving: *const fn (context: ?*anyopaque, io: std.Io, options: std.process.SpawnOptions) std.process.SpawnError!std.process.Child = directOutliving,
+};
+
+/// What a host's start keeps for the child's release.
+pub const Token = [2]u64;
+
+pub const Spawned = struct {
+    child: std.process.Child,
+    token: Token = .{ 0, 0 },
+};
+
+fn directSpawn(_: ?*anyopaque, io: std.Io, options: std.process.SpawnOptions) std.process.SpawnError!Spawned {
+    return .{ .child = try std.process.spawn(io, options) };
+}
+
+fn noRelease(_: ?*anyopaque, _: Token) void {}
+
+fn directOutliving(_: ?*anyopaque, io: std.Io, options: std.process.SpawnOptions) std.process.SpawnError!std.process.Child {
+    return std.process.spawn(io, options);
+}
+
 /// For a program about to exit. Sends SIGTERM to every server's process
 /// group and returns at once; a server that starts afterwards gets it as it
 /// starts. Their stdin closes when the program exits. Safe from any thread.
@@ -112,7 +142,7 @@ const helper = struct {
         defer mutex.unlock(io);
         if (started) return;
         started = true;
-        const child = std.process.spawn(io, .{
+        const child = spawner.spawn_outliving(spawner.context, io, .{
             .argv = &.{ "/bin/sh", "-c", script },
             .stdin = .pipe,
             .stdout = .ignore,
@@ -143,6 +173,46 @@ const helper = struct {
     }
 };
 
+/// One waitpid call and the errno it set, read right after the call.
+const WaitReply = struct {
+    result: std.posix.pid_t,
+    err: std.posix.E,
+};
+
+/// Makes the real waitpid calls. Tests pass a fake with the same methods.
+const SystemWaiter = struct {
+    /// Asks without blocking whether `pid` has ended.
+    fn poll(_: *SystemWaiter, pid: std.posix.pid_t, status: *c_int) WaitReply {
+        const result = std.c.waitpid(pid, status, std.c.W.NOHANG);
+        return .{ .result = result, .err = std.posix.errno(result) };
+    }
+
+    /// Waits until `pid` has ended.
+    fn block(_: *SystemWaiter, pid: std.posix.pid_t) WaitReply {
+        const result = std.c.waitpid(pid, null, 0);
+        return .{ .result = result, .err = std.posix.errno(result) };
+    }
+};
+
+/// Reaps `pid`, already sent SIGKILL, then tells the exit helper its group
+/// is gone. An interrupted wait is asked again: an unreaped server told gone
+/// stays a zombie the helper no longer lists (`tests/tla/mcp/ExitReaper.tla`
+/// Reap). `waiter.block(pid)` makes each blocking waitpid call.
+fn reapKilledAndTell(io: std.Io, pid: std.posix.pid_t, waiter: anytype) void {
+    reapKilled(pid, waiter);
+    helper.tell(io, '-', pid);
+}
+
+/// Reaps `pid`, already sent SIGKILL, and asks again while the wait is
+/// interrupted. `waiter.block(pid)` makes each blocking waitpid call.
+fn reapKilled(pid: std.posix.pid_t, waiter: anytype) void {
+    while (true) {
+        const reply = waiter.block(pid);
+        if (reply.result == -1 and reply.err == .INTR) continue;
+        return;
+    }
+}
+
 pub const Options = struct {
     argv: []const []const u8,
     environ_map: ?*const std.process.Environ.Map = null,
@@ -150,7 +220,7 @@ pub const Options = struct {
     cwd: ?[]const u8 = null,
     config: core.Config = .{},
     /// The longest stdout line; a longer one is a connection error.
-    max_line: usize = 16 * 1024 * 1024,
+    max_line: usize = @import("limits.zig").max_message_bytes,
     /// The longest stderr line kept for logs; the rest of that line is dropped.
     max_stderr_line: usize = 8 * 1024,
     /// How often the exit watcher checks on the process.
@@ -163,6 +233,8 @@ pub const Options = struct {
     /// be safe to call from another thread. Without one they are queued for
     /// `next`, and dropped when the queue is full.
     stderr: ?Sink = null,
+    /// How the server starts (`Spawner`); direct by default.
+    spawner: Spawner = .{},
 };
 
 pub const Sink = struct {
@@ -221,6 +293,9 @@ const tail_lines = 3;
 /// reader to reach the end of the pipe. A child that keeps the pipe open
 /// delays the exit by this much and no more.
 const stderr_drain_ms = 250;
+
+/// How long one drain poll of a helper's stderr waits.
+const stderr_poll_ms = 1;
 
 fn exitOf(status: u32) ?Exit {
     if (comptime builtin.target.os.tag == .windows) {
@@ -584,9 +659,10 @@ pub const Process = struct {
 
     fn spawn(p: *Process, generation: core.Generation) SpawnError!void {
         std.debug.assert(p.stdin == null);
-        helper.start(p.io);
+        const spawner = p.options.spawner;
+        helper.start(p.io, spawner);
         const stdin = try p.gpa.create(Stdin);
-        const child = std.process.spawn(p.io, .{
+        const spawned = spawner.spawn(spawner.context, p.io, .{
             .argv = p.options.argv,
             .environ_map = p.options.environ_map,
             .cwd = if (p.options.cwd) |dir| .{ .path = dir } else .inherit,
@@ -599,6 +675,7 @@ pub const Process = struct {
             p.gpa.destroy(stdin);
             return err;
         };
+        const child = spawned.child;
         const pid = child.id.?;
         if (comptime builtin.target.os.tag == .windows) _ = windows_terminate.CloseHandle(child.thread_handle);
         // The server goes into a job before anything else can fail, so the
@@ -608,6 +685,7 @@ pub const Process = struct {
         }
         p.pid_lock.lockUncancelable(p.io);
         p.pid = pid;
+        p.spawn_token = spawned.token;
         p.pid_lock.unlock(p.io);
         // Before the exit watcher, which reaps it, starts.
         helper.tell(p.io, '+', pid);
@@ -650,6 +728,12 @@ pub const Process = struct {
         p.closeStdin();
         if (stdout) |f| f.close(p.io);
         if (stderr) |f| f.close(p.io);
+    }
+
+    /// Tells the host's door the reaped server is gone. Under `pid_lock`.
+    fn releaseSpawned(p: *Process) void {
+        p.options.spawner.release(p.options.spawner.context, p.spawn_token);
+        p.spawn_token = .{ 0, 0 };
     }
 
     fn signal(p: *Process, which: core.Signal) void {
@@ -799,6 +883,13 @@ pub const Process = struct {
     }
 
     fn watch(p: *Process, generation: core.Generation, pid: std.posix.pid_t) std.Io.Cancelable!void {
+        var system: SystemWaiter = .{};
+        return p.watchWith(generation, pid, &system);
+    }
+
+    /// `watch`, with `waiter.poll(pid, status)` making each non-blocking
+    /// waitpid call. Tests pass a fake waiter.
+    fn watchWith(p: *Process, generation: core.Generation, pid: std.posix.pid_t, waiter: anytype) std.Io.Cancelable!void {
         while (true) {
             p.pid_lock.lockUncancelable(p.io);
             if (p.pid == null or p.pid.? != pid) {
@@ -819,8 +910,22 @@ pub const Process = struct {
                 try p.awaitStderr(generation);
                 return p.post(.{ .exited = generation });
             }
+            if (step == .retry) continue;
             try p.io.sleep(.fromMilliseconds(p.options.poll_ms), .awake);
         }
+    }
+
+    const WaitStep = enum { running, exited, gone, retry };
+
+    /// What one `waitpid(pid, WNOHANG)` that returned `result` with errno
+    /// `err` says about the server. An interrupted call says nothing, so it
+    /// is asked again: counting the server gone would tell the exit helper
+    /// it was reaped while it runs (`tests/tla/mcp/ExitReaper.tla` Reap). Any
+    /// other -1 means the pid is no longer ours to wait for.
+    fn classifyWait(pid: std.posix.pid_t, result: std.posix.pid_t, err: std.posix.E) WaitStep {
+        if (result == pid) return .exited;
+        if (result == -1) return if (err == .INTR) .retry else .gone;
+        return .running;
     }
 
     /// Waits up to `stderr_drain_ms` for `generation`'s stderr reader to
@@ -832,7 +937,7 @@ pub const Process = struct {
         while (p.stderr_done.load(.acquire) < generation and
             std.Io.Clock.awake.now(p.io).toMilliseconds() < deadline)
         {
-            try p.io.sleep(.fromMilliseconds(1), .awake);
+            try p.io.sleep(.fromMilliseconds(stderr_poll_ms), .awake);
         }
     }
 
@@ -840,7 +945,7 @@ pub const Process = struct {
         p.tail_lock.lockUncancelable(p.io);
         defer p.tail_lock.unlock(p.io);
         const slot = p.tail_next;
-        p.tail_len[slot] = @intCast(maskedPrefix(&p.tail[slot], std.mem.trimEnd(u8, line, " \t\r")).len);
+        p.tail_len[slot] = @intCast(maskedPrefix(&p.tail[slot], std.mem.trimEnd(u8, line, &std.ascii.whitespace)).len);
         p.tail_next = (slot + 1) % tail_lines;
         p.tail_count = @min(p.tail_count + 1, tail_lines);
     }
@@ -888,6 +993,16 @@ pub const Process = struct {
 
 const testing = std.testing;
 
+/// The longest a test waits for the fake helper to say something.
+const test_wait_ms = 5_000;
+/// The longest a test waits where the helper has a deadline of its own.
+const long_wait_ms = 10_000;
+/// The wait where the test expects a timeout, or polls for a state it expects
+/// at once, so a failure shows up quickly.
+const short_wait_ms = 20;
+/// The wait that gives the helper time to reach its next state.
+const reached_wait_ms = 50;
+
 const test_config: core.Config = .{ .max_attempts = 2, .grace_ms = 100, .term_ms = 100, .backoff_ms = 20, .backoff_cap_ms = 40 };
 
 fn shell(script: []const u8) [3][]const u8 {
@@ -900,7 +1015,7 @@ fn initTest(p: *Process, argv: []const []const u8) void {
 
 /// Waits until the connection reaches `state`, skipping other output.
 fn expectState(p: *Process, state: core.State) !void {
-    for (0..200) |_| switch (try p.next(5_000)) {
+    for (0..200) |_| switch (try p.next(test_wait_ms)) {
         .changed => |c| if (c.state == state) return,
         .timeout => return error.TestTimeout,
         else => {},
@@ -909,12 +1024,31 @@ fn expectState(p: *Process, state: core.State) !void {
 }
 
 fn expectStderr(p: *Process, line: []const u8) !void {
-    for (0..200) |_| switch (try p.next(5_000)) {
+    for (0..200) |_| switch (try p.next(test_wait_ms)) {
         .stderr => |bytes| if (std.mem.eql(u8, bytes, line)) return,
         .timeout => return error.TestTimeout,
         else => {},
     };
     return error.TestUnexpectedResult;
+}
+
+/// The pid a test's child reported on stderr, when it names one process. Zero and negative numbers name groups, and 1 is
+/// the system's first process, so the test refuses them before it signals anything. `testing_pid.check`, in
+/// `src/core/shared/`, holds the same rule for the core tests; this folder imports only `std` and its own files.
+fn reportedChildPid(text: []const u8) !std.posix.pid_t {
+    const pid = try std.fmt.parseInt(std.posix.pid_t, text, 10);
+    if (pid <= 1) return error.TestUnexpectedResult;
+    return pid;
+}
+
+test "a reported child pid counts only above 1" {
+    try testing.expectEqual(@as(std.posix.pid_t, 2), try reportedChildPid("2"));
+    const max: std.posix.pid_t = std.math.maxInt(std.posix.pid_t);
+    try testing.expectEqual(max, try reportedChildPid(std.fmt.comptimePrint("{d}", .{max})));
+    const min = std.fmt.comptimePrint("{d}", .{std.math.minInt(std.posix.pid_t)});
+    for ([_][]const u8{ "1", "0", "-1", min }) |text| {
+        try testing.expectError(error.TestUnexpectedResult, reportedChildPid(text));
+    }
 }
 
 test "messages arrive, and a stop that closes stdin ends the server" {
@@ -929,7 +1063,7 @@ test "messages arrive, and a stop that closes stdin ends the server" {
     defer p.deinit();
     try p.start();
     try testing.expectEqual(core.State.running, p.conn.state);
-    const first = try p.next(5_000);
+    const first = try p.next(test_wait_ms);
     try testing.expectEqualStrings("notifications/message", first.message.message.notification.method);
     try p.send(.request, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}");
     try p.stop();
@@ -945,7 +1079,7 @@ test "lines past the budget all arrive, each once the one before it is taken" {
     defer p.deinit();
     try p.start();
     var got: usize = 0;
-    while (got < 6) switch (try p.next(5_000)) {
+    while (got < 6) switch (try p.next(test_wait_ms)) {
         .message => got += 1,
         .timeout => return error.TestTimeout,
         else => {},
@@ -963,7 +1097,7 @@ test "a server starts in the directory it's given" {
     defer p.deinit();
     p.options.cwd = "/";
     try p.start();
-    const first = try p.next(5_000);
+    const first = try p.next(test_wait_ms);
     try testing.expectEqualStrings("/", first.message.message.notification.method);
     try p.stop();
     try expectState(&p, .stopped);
@@ -1073,8 +1207,8 @@ test "lines that aren't MCP messages are dropped, and CRLF and empty lines are h
     initTest(&p, &argv);
     defer p.deinit();
     try p.start();
-    try testing.expectEqual(wire.DecodeError.InvalidJson, (try p.next(5_000)).dropped.err);
-    const message = (try p.next(5_000)).message;
+    try testing.expectEqual(wire.DecodeError.InvalidJson, (try p.next(test_wait_ms)).dropped.err);
+    const message = (try p.next(test_wait_ms)).message;
     try testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"method\":\"m\"}", message.bytes);
 }
 
@@ -1122,7 +1256,7 @@ test "a server that closes its stdin is a broken connection once a write fails" 
     // Writes before the shell closes stdin still land in the pipe.
     for (0..250) |_| {
         try p.send(.notification, "{}");
-        switch (try p.next(20)) {
+        switch (try p.next(short_wait_ms)) {
             .changed => |c| if (c.state == .killing) return,
             else => {},
         }
@@ -1137,7 +1271,7 @@ test "a write failure from an earlier process is ignored" {
     defer p.deinit();
     try p.start();
     try p.post(.{ .write_failed = p.conn.generation -% 1 });
-    try testing.expect(try p.next(50) == .timeout);
+    try testing.expect(try p.next(reached_wait_ms) == .timeout);
     try testing.expectEqual(core.State.running, p.conn.state);
     try p.post(.{ .write_failed = p.conn.generation });
     try expectState(&p, .killing);
@@ -1160,7 +1294,7 @@ test "the loss from killing a server for an oversized line says so, and an ordin
     initTest(&p, &big);
     defer p.deinit();
     try p.start();
-    const lost = for (0..200) |_| switch (try p.next(5_000)) {
+    const lost = for (0..200) |_| switch (try p.next(test_wait_ms)) {
         .changed => |c| if (c.lost) break c,
         .timeout => return error.TestTimeout,
         else => {},
@@ -1173,7 +1307,7 @@ test "the loss from killing a server for an oversized line says so, and an ordin
     initTest(&q, &quits);
     defer q.deinit();
     try q.start();
-    const gone = for (0..200) |_| switch (try q.next(5_000)) {
+    const gone = for (0..200) |_| switch (try q.next(test_wait_ms)) {
         .changed => |c| if (c.lost) break c,
         .timeout => return error.TestTimeout,
         else => {},
@@ -1187,7 +1321,7 @@ test "stderr lines reach the host and never change the state" {
     initTest(&p, &argv);
     defer p.deinit();
     try p.start();
-    try testing.expectEqualStrings("warming up", (try p.next(5_000)).stderr);
+    try testing.expectEqualStrings("warming up", (try p.next(test_wait_ms)).stderr);
     try testing.expectEqual(core.State.running, p.conn.state);
 }
 
@@ -1200,7 +1334,7 @@ const SlowSink = struct {
 
     fn line(context: *anyopaque, bytes: []const u8) void {
         const s: *SlowSink = @ptrCast(@alignCast(context));
-        testing.io.sleep(.fromMilliseconds(40), .awake) catch {};
+        testing.io.sleep(.fromMilliseconds(settle_ms), .awake) catch {};
         s.mutex.lockUncancelable(testing.io);
         defer s.mutex.unlock(testing.io);
         s.len = @min(bytes.len, s.seen.len);
@@ -1233,6 +1367,19 @@ test "a server's last stderr lines reach the sink and the tail before its exit d
     try testing.expectEqualStrings("trace-me", p.stderrTail(&tail));
 }
 
+test "a server's stderr tail drops the whitespace at each line's end, VT and FF too" {
+    // Each kept line goes through `maskedPrefix`, which shows a control byte as '?', so an untrimmed VT or FF showed as
+    // "vt?" before the joiner.
+    const argv = shell("printf 'vt\\013\\nff\\014\\ntab \\t\\r\\n' >&2; exit 3");
+    var p: Process = undefined;
+    p.init(testing.io, testing.allocator, .{ .argv = &argv, .config = test_config, .poll_ms = 5, .max_line = 64 });
+    defer p.deinit();
+    try p.start();
+    try expectState(&p, .backoff);
+    var tail: [tail_max]u8 = undefined;
+    try testing.expectEqualStrings("vt / ff / tab", p.stderrTail(&tail));
+}
+
 test "a child that keeps stderr open delays a server's exit by at most stderr_drain_ms" {
     if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     // The background sleep inherits stderr, so the pipe outlives the server.
@@ -1241,7 +1388,7 @@ test "a child that keeps stderr open delays a server's exit by at most stderr_dr
     initTest(&p, &argv);
     defer p.deinit();
     try p.start();
-    const child = try std.fmt.parseInt(std.posix.pid_t, (try p.next(5_000)).stderr, 10);
+    const child = try reportedChildPid((try p.next(test_wait_ms)).stderr);
     defer std.posix.kill(child, .KILL) catch {};
     const started = std.Io.Clock.awake.now(testing.io).toMilliseconds();
     try expectState(&p, .backoff);
@@ -1257,17 +1404,21 @@ test "a stop signals the server's whole process group, so its children stop too"
     initTest(&p, &argv);
     defer p.deinit();
     try p.start();
-    const child = try std.fmt.parseInt(std.posix.pid_t, (try p.next(5_000)).stderr, 10);
-    defer std.posix.kill(child, .KILL) catch {};
+    const child = try reportedChildPid((try p.next(test_wait_ms)).stderr);
+    var child_alive = true;
+    defer if (child_alive) std.posix.kill(child, .KILL) catch {};
     try p.stop();
     try expectState(&p, .stopped);
     try testing.expect(p.conn.term_sent);
     for (0..100) |_| {
         std.posix.kill(child, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
-            error.ProcessNotFound => return,
+            error.ProcessNotFound => {
+                child_alive = false;
+                return;
+            },
             else => return err,
         };
-        try testing.io.sleep(.fromMilliseconds(10), .awake);
+        try testing.io.sleep(.fromMilliseconds(poll_step_ms), .awake);
     }
     return error.ChildStillRunning;
 }
@@ -1275,7 +1426,7 @@ test "a stop signals the server's whole process group, so its children stop too"
 test "the helper hears each server group that starts and each one that is reaped, in order" {
     if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     // The test reads in place of the helper.
-    helper.start(testing.io);
+    helper.start(testing.io, .{});
     const ends = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     defer for (ends) |fd| {
         _ = std.c.close(fd);
@@ -1315,7 +1466,7 @@ test "once the program is gone, the helper kills a server that ignores SIGTERM a
     defer p.deinit();
     try p.start();
     // Once its trap is set.
-    try testing.expectEqualStrings("ready", (try p.next(5_000)).stderr);
+    try testing.expectEqualStrings("ready", (try p.next(test_wait_ms)).stderr);
     // What the system does as the program exits: the helper's stdin closes.
     helper.mutex.lockUncancelable(testing.io);
     const fd = helper.stdin;
@@ -1324,7 +1475,7 @@ test "once the program is gone, the helper kills a server that ignores SIGTERM a
     helper.mutex.unlock(testing.io);
     if (fd == null) return error.NoHelper;
     const closed = std.Io.Clock.awake.now(testing.io).toMilliseconds();
-    while (true) switch (try p.next(10_000)) {
+    while (true) switch (try p.next(long_wait_ms)) {
         .changed => |c| if (c.state != .running) break,
         .timeout => return error.TestTimeout,
         else => {},
@@ -1338,16 +1489,24 @@ test "deinit kills the server's whole process group, so its children stop too" {
     const argv = shell("sleep 30 & echo $! >&2; wait");
     var p: Process = undefined;
     initTest(&p, &argv);
+    // A failure before the explicit `deinit` below still kills the server's group.
+    var deinited = false;
+    defer if (!deinited) p.deinit();
     try p.start();
-    const child = try std.fmt.parseInt(std.posix.pid_t, (try p.next(5_000)).stderr, 10);
-    defer std.posix.kill(child, .KILL) catch {};
+    const child = try reportedChildPid((try p.next(test_wait_ms)).stderr);
     p.deinit();
+    deinited = true;
+    var child_alive = true;
+    defer if (child_alive) std.posix.kill(child, .KILL) catch {};
     for (0..100) |_| {
         std.posix.kill(child, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
-            error.ProcessNotFound => return,
+            error.ProcessNotFound => {
+                child_alive = false;
+                return;
+            },
             else => return err,
         };
-        try testing.io.sleep(.fromMilliseconds(10), .awake);
+        try testing.io.sleep(.fromMilliseconds(poll_step_ms), .awake);
     }
     return error.ChildStillRunning;
 }
@@ -1367,6 +1526,17 @@ fn stubbornGroup() !std.process.Child {
     return child;
 }
 
+/// The cap on a wait for a process group that the helper kills.
+const gone_wait_ms = 1_000;
+/// The cap on a wait for a helper that the test starts a round of kills for.
+const reap_wait_ms = 6_000;
+/// The wait for a helper that a test already saw disappear.
+const confirmed_gone_wait_ms = 100;
+/// The wait between polls of a helper's state.
+const poll_step_ms = 10;
+/// The pause that lets a helper reach the state a test just asked for.
+const settle_ms = 40;
+
 /// Whether child `pid` has ended within `ms`, reaping it if so.
 fn endsWithin(pid: std.posix.pid_t, ms: u32) bool {
     for (0..ms / 10) |_| {
@@ -1382,11 +1552,14 @@ test "the helper kills the groups it still lists 2 s after its stdin closes, and
     defer listed.stderr.?.close(testing.io);
     var gone = try stubbornGroup();
     defer gone.stderr.?.close(testing.io);
-    defer if (!endsWithin(gone.id.?, 10)) {
+    // A group the test already reaped is not signalled again: its id may be reused.
+    var listed_reaped = false;
+    var gone_reaped = false;
+    defer if (!gone_reaped and !endsWithin(gone.id.?, poll_step_ms)) {
         std.posix.kill(-gone.id.?, .KILL) catch {};
         _ = waitOnce(gone.id.?);
     };
-    defer if (!endsWithin(listed.id.?, 10)) {
+    defer if (!listed_reaped and !endsWithin(listed.id.?, poll_step_ms)) {
         std.posix.kill(-listed.id.?, .KILL) catch {};
         _ = waitOnce(listed.id.?);
     };
@@ -1396,11 +1569,13 @@ test "the helper kills the groups it still lists 2 s after its stdin closes, and
     try testing.expectEqual(@as(isize, @intCast(told.len)), std.c.write(reaper.stdin.?.handle, told.ptr, told.len));
     reaper.stdin.?.close(testing.io);
     const closed = std.Io.Clock.awake.now(testing.io).toMilliseconds();
-    try testing.expect(endsWithin(reaper.id.?, 6_000));
+    try testing.expect(endsWithin(reaper.id.?, reap_wait_ms));
     const waited = std.Io.Clock.awake.now(testing.io).toMilliseconds() - closed;
     try testing.expect(waited >= 1_900);
-    try testing.expect(endsWithin(listed.id.?, 1_000));
-    try testing.expect(!endsWithin(gone.id.?, 100));
+    listed_reaped = endsWithin(listed.id.?, gone_wait_ms);
+    try testing.expect(listed_reaped);
+    gone_reaped = endsWithin(gone.id.?, confirmed_gone_wait_ms);
+    try testing.expect(!gone_reaped);
 }
 
 /// How many descriptors are open in this process.
@@ -1462,7 +1637,7 @@ test "what a process says wakes a timed wait at once" {
         defer p.deinit();
         try p.start();
         const started = std.Io.Clock.awake.now(testing.io).toMilliseconds();
-        const incoming = try p.next(10_000);
+        const incoming = try p.next(long_wait_ms);
         if (i == 0)
             try testing.expectEqualStrings("notifications/message", incoming.message.message.notification.method)
         else
@@ -1477,5 +1652,77 @@ test "a timed wait starts no task, so it works where none can run" {
     var p: Process = undefined;
     p.init(threaded.io(), testing.allocator, .{ .argv = &.{"/bin/true"}, .config = test_config });
     defer p.deinit();
-    try testing.expect((try p.next(20)) == .timeout);
+    try testing.expect((try p.next(short_wait_ms)) == .timeout);
+}
+
+test "a server wait that a signal interrupted asks again" {
+    try testing.expectEqual(Process.WaitStep.retry, Process.classifyWait(7, -1, .INTR));
+}
+
+test "a server wait that finds no child to wait for counts the server gone" {
+    try testing.expectEqual(Process.WaitStep.gone, Process.classifyWait(7, -1, .CHILD));
+}
+
+test "a server wait that finds the server still running keeps it" {
+    try testing.expectEqual(Process.WaitStep.running, Process.classifyWait(7, 0, .SUCCESS));
+}
+
+test "a server wait that reaps the server counts it exited" {
+    try testing.expectEqual(Process.WaitStep.exited, Process.classifyWait(7, 7, .SUCCESS));
+}
+
+/// Replays a fixed list of waitpid replies to `poll` and `block` and counts
+/// the calls. Past the end it reports ECHILD, so a loop that asks too often
+/// shows in `calls`.
+const FakeWaiter = struct {
+    replies: []const WaitReply,
+    exit_status: c_int = 0,
+    calls: usize = 0,
+
+    fn next(self: *FakeWaiter) WaitReply {
+        self.calls += 1;
+        if (self.calls > self.replies.len) return .{ .result = -1, .err = .CHILD };
+        return self.replies[self.calls - 1];
+    }
+
+    fn poll(self: *FakeWaiter, _: std.posix.pid_t, status: *c_int) WaitReply {
+        status.* = self.exit_status;
+        return self.next();
+    }
+
+    fn block(self: *FakeWaiter, _: std.posix.pid_t) WaitReply {
+        return self.next();
+    }
+};
+
+test "reaping a killed server that a signal interrupted waits again before the helper is told" {
+    var fake = FakeWaiter{ .replies = &.{
+        .{ .result = -1, .err = .INTR },
+        .{ .result = 7, .err = .SUCCESS },
+    } };
+    reapKilledAndTell(testing.io, 7, &fake);
+    try testing.expectEqual(@as(usize, 2), fake.calls);
+}
+
+test "an exit watch that a signal interrupted asks again and reports the exit" {
+    var p: Process = undefined;
+    initTest(&p, &.{"/bin/true"});
+    defer p.deinit();
+    const generation: core.Generation = 1;
+    // A pid the test makes up: `deinit` must find none to kill.
+    p.pid = 7;
+    defer p.pid = null;
+    // Its stderr reader is done, so the watch posts the exit at once.
+    p.stderr_done.store(generation, .release);
+    var fake = FakeWaiter{
+        .replies = &.{
+            .{ .result = -1, .err = .INTR },
+            .{ .result = 7, .err = .SUCCESS },
+        },
+        .exit_status = 3 << 8,
+    };
+    try p.watchWith(generation, 7, &fake);
+    try testing.expectEqual(@as(usize, 2), fake.calls);
+    try testing.expectEqual(@as(?Exit, .{ .code = 3 }), p.exitStatus());
+    try testing.expectEqual(@as(?std.posix.pid_t, null), p.pid);
 }

@@ -5,13 +5,15 @@
 // titles, crash recovery, and noninteractive output stay with their domain
 // owners.
 
-const std = @import("std");
 const builtin = @import("builtin");
+const std = @import("std");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const readiness = @import("../../core/shared/readiness.zig");
 const record_tape = @import("../../core/workspace/record_tape.zig");
 const types = @import("../../core/shared/types.zig");
 const terminal_diff = @import("../render_engine/terminal_diff.zig");
+const terminal_hangup = @import("../../core/shared/terminal_hangup.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 
 const Allocator = std.mem.Allocator;
@@ -94,19 +96,31 @@ pub fn writeFrameBytes(shell: anytype, metrics: *Metrics, bytes: []const u8) ter
         return recordCompleteFrame(metrics, bytes);
     }
     var accepted_bytes: usize = 0;
-    while (accepted_bytes < bytes.len) {
-        const written = shell.stdout_file.writeStreaming(
-            io_mod.getIo(),
-            &.{},
-            &.{bytes[accepted_bytes..]},
-            1,
-        ) catch |err| return recordPartialFrame(
-            metrics,
-            bytes[0..accepted_bytes],
-            if (terminalHungUp(shell.stdout_file, err)) error.TerminalHungUp else err,
-        );
-        if (written == 0) return recordPartialFrame(metrics, bytes[0..accepted_bytes], error.NoProgress);
-        accepted_bytes += written;
+    while (true) {
+        const owed = owedBytes(shell);
+        if (owed.len == 0 and accepted_bytes == bytes.len) break;
+        const rest = bytes[accepted_bytes..];
+        const test_tty: ?*TestTty = if (comptime builtin.is_test and @hasField(Shell, "test_tty")) shell.test_tty else null;
+        const written = (if (test_tty) |tty|
+            tty.write(owed, rest)
+        else
+            shell.stdout_file.writeStreaming(io_mod.getIo(), &.{}, &.{ owed, rest }, 1)) catch |err|
+            return notePartialFrame(shell, metrics, bytes[0..accepted_bytes], writeError(shell, err));
+        if (written == 0) return notePartialFrame(shell, metrics, bytes[0..accepted_bytes], error.NoProgress);
+        const owed_written = @min(written, owed.len);
+        if (comptime @hasField(Shell, "terminal_owed")) {
+            if (owed_written > 0) {
+                record_tape.recordStdout(owed[0..owed_written]);
+                metrics.ansi_bytes += owed_written;
+                shell.terminal_owed.consume(owed_written);
+                if (shell.terminal_owed.len == 0) debug_trace.logf("terminal", "owed bytes drained", .{});
+            }
+        }
+        accepted_bytes += written - owed_written;
+    }
+    if (comptime @hasField(Shell, "terminal_owed")) {
+        shell.terminal_owed.would_block = false;
+        if (bytes.len > 0) shell.terminal_owed.frame_cut_open = false;
     }
     return recordCompleteFrame(metrics, bytes);
 }
@@ -142,8 +156,12 @@ fn recordCompleteFrame(metrics: *Metrics, bytes: []const u8) terminal_diff.Frame
     return .complete;
 }
 
-pub fn frameSinkFrom(ctx: *anyopaque, write_frame: *const fn (*anyopaque, *Metrics, []const u8) terminal_diff.FrameSinkWriteResult) terminal_diff.FrameSink {
-    return .{ .ctx = ctx, .write_frame = write_frame };
+pub fn frameSinkFrom(
+    ctx: *anyopaque,
+    write_frame: *const fn (*anyopaque, *Metrics, []const u8) terminal_diff.FrameSinkWriteResult,
+    owe_bytes: *const fn (*anyopaque, []const u8) bool,
+) terminal_diff.FrameSink {
+    return .{ .ctx = ctx, .write_frame = write_frame, .owe_bytes = owe_bytes };
 }
 
 test "writeFrameBytes writes the frame without feeding shadow" {
@@ -195,11 +213,11 @@ test "standalone presentation bell is written without changing the shadow grid" 
 }
 
 test "writeFrameBytes reports a terminal that hung up as a hang-up" {
-    const shell_runtime = @import("../shell_runtime.zig");
-    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+    const test_pty = @import("../../core/shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
     const FakeShell = struct { stdout_file: std.Io.File };
 
-    const pty = try shell_runtime.TestPty.open();
+    const pty = try test_pty.TestPty.open();
     var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
     defer if (master) |file| file.close(io_mod.getIo());
     const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
@@ -222,6 +240,85 @@ test "writeFrameBytes reports a terminal that hung up as a hang-up" {
         // file and can never stall.
         .stalled => return error.TestUnexpectedResult,
     }
+}
+
+test "bytes the terminal still owes go out before the next write" {
+    const FakeShell = struct { stdout_file: std.Io.File, terminal_owed: OwedBytes = .{} };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "owed.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+
+    var shell = FakeShell{ .stdout_file = file };
+    var metrics: Metrics = .{};
+    try std.testing.expect(shell.terminal_owed.append(.event, "\x18\x1b[0m"));
+    try std.testing.expect(writeFrameBytes(&shell, &metrics, "abc") == .complete);
+    var bytes: [8]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 8), try file.readPositionalAll(io_mod.getIo(), &bytes, 0));
+    try std.testing.expectEqualStrings("\x18\x1b[0mabc", &bytes);
+    try std.testing.expectEqual(@as(usize, 0), shell.terminal_owed.len);
+    try std.testing.expectEqual(@as(usize, 8), metrics.ansi_bytes);
+}
+
+test "a frame waits while a busy terminal has not taken the bytes it owes" {
+    const FakeShell = struct { stdout_file: std.Io.File, terminal_owed: OwedBytes = .{} };
+
+    const fds = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    const reader: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+    defer reader.close(io_mod.getIo());
+    const writer: std.Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = true } };
+    defer writer.close(io_mod.getIo());
+
+    // Fill the pipe until the terminal would block.
+    var fill: [4096]u8 = @splat('f');
+    while (true) {
+        _ = writer.writeStreaming(io_mod.getIo(), &.{}, &.{&fill}, 1) catch |err| switch (err) {
+            error.WouldBlock => break,
+            else => return err,
+        };
+    }
+    var shell = FakeShell{ .stdout_file = writer };
+    var metrics: Metrics = .{};
+    try std.testing.expect(shell.terminal_owed.append(.event, "OWED"));
+    switch (writeFrameBytes(&shell, &metrics, "frame")) {
+        .complete => return error.TestUnexpectedResult,
+        .partial => |partial| {
+            try std.testing.expectEqual(@as(usize, 0), partial.accepted_bytes);
+            try std.testing.expectEqual(error.WouldBlock, partial.err);
+        },
+    }
+    try std.testing.expectEqualStrings("OWED", shell.terminal_owed.pending());
+    // No frame is built while the terminal still would block.
+    try std.testing.expect(shell.terminal_owed.would_block);
+    try std.testing.expect(!terminalTakesBytes(&shell));
+
+    // The terminal reads everything; the owed bytes go out, then the frame.
+    var drain: [4096]u8 = undefined;
+    while (true) {
+        const n = reader.readStreaming(io_mod.getIo(), &.{&drain}) catch |err| switch (err) {
+            error.WouldBlock => break,
+            else => return err,
+        };
+        if (n == 0) break;
+    }
+    try std.testing.expect(terminalTakesBytes(&shell));
+    try std.testing.expect(!shell.terminal_owed.would_block);
+    try std.testing.expect(writeFrameBytes(&shell, &metrics, "frame") == .complete);
+    var got: [9]u8 = undefined;
+    const n = try reader.readStreaming(io_mod.getIo(), &.{&got});
+    try std.testing.expectEqualStrings("OWEDframe", got[0..n]);
+}
+
+test "a terminal that went away while busy counts as ready, so its write ends fx" {
+    const FakeShell = struct { stdout_file: std.Io.File, terminal_owed: OwedBytes = .{} };
+
+    const fds = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    const writer: std.Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = true } };
+    defer writer.close(io_mod.getIo());
+    var shell = FakeShell{ .stdout_file = writer, .terminal_owed = .{ .would_block = true } };
+    (std.Io.File{ .handle = fds[0], .flags = .{ .nonblocking = true } }).close(io_mod.getIo());
+    try std.testing.expect(terminalTakesBytes(&shell));
 }
 
 test "writeFrameBytes keeps the error of a write that fails another way" {
@@ -266,4 +363,366 @@ test "enableShadowVt matches fx's no-autowrap terminal mode" {
     try enableShadowVt(&shell, std.testing.allocator);
 
     try std.testing.expect(!shell.shadow_vt.?.autowrap);
+}
+
+const frame_scroll_plan = @import("../render_engine/frame_scroll_plan.zig");
+const frame_surface = @import("../render_engine/frame_surface.zig");
+const paint_plan = @import("../render_engine/paint_plan.zig");
+
+/// A shell with the one tty writer, writing to a busy test terminal.
+const BusyShell = struct {
+    stdout_file: std.Io.File,
+    terminal_owed: OwedBytes = .{},
+    test_tty: ?*TestTty = null,
+
+    fn sink(self: *BusyShell) terminal_diff.FrameSink {
+        return .{ .ctx = self, .write_frame = writeFrame, .owe_bytes = owe };
+    }
+
+    fn writeFrame(ctx: *anyopaque, metrics: *Metrics, bytes: []const u8) terminal_diff.FrameSinkWriteResult {
+        const self: *BusyShell = @ptrCast(@alignCast(ctx));
+        return writeFrameBytes(self, metrics, bytes);
+    }
+
+    fn owe(ctx: *anyopaque, bytes: []const u8) bool {
+        const self: *BusyShell = @ptrCast(@alignCast(ctx));
+        return oweFrameBytes(self, bytes);
+    }
+};
+
+fn busyTestPlan() paint_plan.PaintPlan {
+    return .{
+        .layout = .{ .rows = 4, .cols = 8, .content_bottom = 2, .divider_top_row = 3, .input_row = 3, .divider_bottom_row = 3, .hint_row = 4 },
+        .viewport = .{ .top_row = 2, .bottom_row = 2, .start_line = 0, .partial_skip_rows = 0, .line_count = 1, .last_visible_row = 2 },
+        .footer = .{ .top = 3, .top_divider = 3, .banner = 3, .banner_active = false, .input_base = 3, .picker_divider = 3, .picker_start = 4, .bottom_divider = 3, .hint = 4, .total_rows = 2 },
+        .activity = .none,
+        .preserved_band = .{ .top = 1, .bottom = 1, .owner = .preserved_shell },
+        .transcript_band = .{ .top = 2, .bottom = 2, .owner = .transcript },
+        .activity_band = paint_plan.FrameBand.empty(.activity),
+        .footer_band = .{ .top = 3, .bottom = 4, .owner = .footer },
+        .invalidation = paint_plan.FrameInvalidationSet.empty(),
+        .footer_clean_allowed = true,
+        .synchronized_update = true,
+        .cursor_target = .{ .row = 3, .col = 1, .visible = true },
+        .bottom_reserved_rows = 0,
+        .preserve_scrollback = true,
+    };
+}
+
+const SplitCharacterCase = struct {
+    /// What the terminal shows before the frame.
+    seed: []const u8,
+    /// The frame's history append; its first character is the one the cut
+    /// splits.
+    append: []const u8,
+    start_col: u16,
+    start_pending_wrap: bool = false,
+    scroll_rows: u16,
+    /// A character the terminal shows: the split one, or for a combining
+    /// mark the character it joins.
+    codepoint: u21,
+    /// The bytes of the split character the first frame gets.
+    taken_of_character: usize = 1,
+    /// What the terminal takes in each frame after the cut, while it drains.
+    drains: []const usize,
+};
+
+/// A frame cut inside a character, then frames that the busy terminal takes
+/// only `case.drains` bytes of: the terminal shows the character the frame
+/// meant, no replacement character, and the frames count every row that
+/// scrolled.
+fn expectSplitCharacterSurvivesDrains(case: SplitCharacterCase) !void {
+    const alloc = std.testing.allocator;
+    const plan = busyTestPlan();
+    var previous = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer previous.deinit();
+    try previous.feed(case.seed);
+    var surface = try frame_surface.FrameSurface.initFromShadow(alloc, plan, previous);
+    defer surface.deinit();
+    _ = try surface.writeAnsiBand(plan.footer_band.top, 1, ">", .footer, .same_owner);
+    surface.cursor_target = .{ .row = 4, .col = 2, .visible = true };
+    const append: frame_scroll_plan.FrameDocumentAppend = .{
+        .bytes = case.append,
+        .start_row = 4,
+        .start_col = case.start_col,
+        .start_pending_wrap = case.start_pending_wrap,
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "tty.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var metrics: Metrics = .{};
+
+    // Where the character starts on the wire, from a frame nothing cuts.
+    const lead = blk: {
+        var dry_previous = try previous.clone(alloc);
+        defer dry_previous.deinit();
+        dry_previous.pending_wrap = previous.pending_wrap;
+        dry_previous.cursor_row = previous.cursor_row;
+        dry_previous.cursor_col = previous.cursor_col;
+        var dry_file = try tmp.dir.createFile(std.testing.io, "dry.log", .{ .read = true });
+        defer dry_file.close(io_mod.getIo());
+        var dry = BusyShell{ .stdout_file = dry_file };
+        _ = try terminal_diff.flushFrame(.{
+            .previous = &dry_previous,
+            .surface = &surface,
+            .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(plan, .{ .include_transcript = true }),
+            .synchronized_update = true,
+            .scroll_plan = frame_scroll_plan.merge(4, 1, 0, case.scroll_rows),
+            .document_append = append,
+            .sink = dry.sink(),
+            .metrics = &metrics,
+        });
+        const len = try dry_file.length(std.testing.io);
+        const wire = try alloc.alloc(u8, @intCast(len));
+        defer alloc.free(wire);
+        _ = try dry_file.readPositionalAll(std.testing.io, wire, 0);
+        break :blk std.mem.find(u8, wire, case.append[0..1]) orelse return error.TestLeadByteMissing;
+    };
+
+    var tty = TestTty{ .file = file, .budget = lead + case.taken_of_character };
+    var shell = BusyShell{ .stdout_file = file, .test_tty = &tty };
+    var scrolled: u32 = 0;
+    const cut = try terminal_diff.flushFrame(.{
+        .previous = &previous,
+        .surface = &surface,
+        .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(plan, .{ .include_transcript = true }),
+        .synchronized_update = true,
+        .scroll_plan = frame_scroll_plan.merge(4, 1, 0, case.scroll_rows),
+        .document_append = append,
+        .sink = shell.sink(),
+        .metrics = &metrics,
+    });
+    try std.testing.expect(!cut.is_committed());
+    scrolled += cut.terminal_scroll_rows_applied();
+    // The cut split the character: the rest of it is owed first.
+    const character_len = try std.unicode.utf8ByteSequenceLength(case.append[0]);
+    try std.testing.expect(std.mem.startsWith(u8, shell.terminal_owed.pending(), case.append[case.taken_of_character..character_len]));
+    for (case.drains) |drain| {
+        tty.budget = drain;
+        const next = try terminal_diff.flushFrame(.{
+            .previous = &previous,
+            .surface = &surface,
+            .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(plan, .{ .include_transcript = true }),
+            .synchronized_update = true,
+            .scroll_plan = frame_scroll_plan.merge(4, 1, 0, 0),
+            .sink = shell.sink(),
+            .metrics = &metrics,
+        });
+        scrolled += next.terminal_scroll_rows_applied();
+    }
+    // The terminal reads again: what it is owed goes out.
+    tty.budget = std.math.maxInt(usize);
+    try std.testing.expect(writeFrameBytes(&shell, &metrics, "") == .complete);
+    try std.testing.expectEqual(@as(usize, 0), shell.terminal_owed.len);
+
+    const len = try file.length(std.testing.io);
+    const wire = try alloc.alloc(u8, @intCast(len));
+    defer alloc.free(wire);
+    _ = try file.readPositionalAll(std.testing.io, wire, 0);
+    var physical = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer physical.deinit();
+    try physical.feed(case.seed);
+    var stats: vt_emulator.FeedStats = .{};
+    try physical.feedWithStats(wire, &stats);
+    var shown = false;
+    for (1..5) |row| for (1..9) |col| {
+        const cell = physical.cellAt(@intCast(row), @intCast(col)) orelse continue;
+        try std.testing.expect(cell.codepoint != 0xfffd);
+        if (cell.codepoint == case.codepoint) shown = true;
+    };
+    try std.testing.expect(shown);
+    try std.testing.expectEqual(@as(u32, stats.scroll_rows), scrolled);
+}
+
+test "a 3-byte combining mark a cut splits at the pending wrap survives a second cut while the rest drains a byte" {
+    try expectSplitCharacterSurvivesDrains(.{
+        .seed = "A\r\nB\r\nC\r\n12345678",
+        .append = "\xe2\x83\x9dX\r\nY\r\n",
+        .start_col = 8,
+        .start_pending_wrap = true,
+        .scroll_rows = 3,
+        .codepoint = '8',
+        .drains = &.{1},
+    });
+}
+
+test "a 3-byte character a cut splits survives a second cut while the rest drains a byte" {
+    try expectSplitCharacterSurvivesDrains(.{
+        .seed = "A\r\nB\r\nC\r\n1234",
+        .append = "\xe7\x95\x8c\r\nY\r\n",
+        .start_col = 5,
+        .scroll_rows = 2,
+        .codepoint = 0x754c,
+        .drains = &.{1},
+    });
+}
+
+test "a 2-byte and a 4-byte character a cut splits survive cuts while the rest drains" {
+    try expectSplitCharacterSurvivesDrains(.{
+        .seed = "A\r\nB\r\nC\r\n1234",
+        .append = "\xc3\xa9\r\nY\r\n",
+        .start_col = 5,
+        .scroll_rows = 2,
+        .codepoint = 0xe9,
+        .drains = &.{ 0, 0 },
+    });
+    try expectSplitCharacterSurvivesDrains(.{
+        .seed = "A\r\nB\r\nC\r\n1234",
+        .append = "\xf0\x9f\x98\x80\r\nY\r\n",
+        .start_col = 5,
+        .scroll_rows = 2,
+        .codepoint = 0x1f600,
+        .taken_of_character = 2,
+        .drains = &.{ 1, 0, 1, 2 },
+    });
+}
+
+test "owed bytes go out in the order they were owed, and a new cleanup never replaces them" {
+    var owed: OwedBytes = .{};
+    owed.frame_cut_open = true;
+    try std.testing.expect(owed.oweCleanup("\x83\x9d\x18A"));
+    // A frame that took none of its bytes owes no second cleanup.
+    try std.testing.expect(owed.oweCleanup("\x18B"));
+    try std.testing.expectEqualStrings("\x83\x9d\x18A", owed.pending());
+    owed.consume(1);
+    owed.frame_cut_open = true;
+    try std.testing.expect(owed.oweCleanup("\x18B"));
+    try std.testing.expectEqualStrings("\x9d\x18A\x18B", owed.pending());
+}
+
+test "a progress report waiting whole gives way to a newer one; events keep every copy" {
+    var owed: OwedBytes = .{};
+    try std.testing.expect(owed.append(.terminal_progress, "\x1b]9;4;3\x07"));
+    try std.testing.expect(owed.append(.event, "\x07"));
+    for (0..1000) |_| try std.testing.expect(owed.append(.terminal_progress, "\x1b]9;4;3\x07"));
+    try std.testing.expect(owed.append(.terminal_progress, "\x1b]9;4;0\x07"));
+    try std.testing.expect(owed.append(.event, "\x07"));
+    try std.testing.expectEqual(@as(usize, 1), owed.count(.terminal_progress));
+    try std.testing.expectEqualStrings("\x07\x1b]9;4;0\x07\x07", owed.pending());
+
+    // A report the terminal took part of finishes first; the newer one waits.
+    var started: OwedBytes = .{};
+    try std.testing.expect(started.append(.terminal_progress, "\x1b]9;4;3\x07"));
+    started.consume(3);
+    try std.testing.expect(started.append(.terminal_progress, "\x1b]9;4;0\x07"));
+    try std.testing.expect(started.append(.terminal_progress, "\x1b]9;4;1\x07"));
+    try std.testing.expectEqualStrings(";4;3\x07\x1b]9;4;1\x07", started.pending());
+}
+
+test "a control sequence a busy terminal cuts goes out whole before the next frame" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "tty.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var tty = TestTty{ .file = file, .budget = 5 };
+    var shell = BusyShell{ .stdout_file = file, .test_tty = &tty };
+    var metrics: Metrics = .{};
+
+    try std.testing.expectEqual(ControlWrite.owed, try writeControlBytes(&shell, &metrics, .event, "\x1b]7501;state=working\x07"));
+    tty.budget = 0;
+    try std.testing.expect(writeFrameBytes(&shell, &metrics, "\x1b[?2026h\x1b[1;1HVISIBLE\x1b[?2026l") != .complete);
+    tty.budget = std.math.maxInt(usize);
+    try std.testing.expect(writeFrameBytes(&shell, &metrics, "\x1b[?2026h\x1b[1;1HVISIBLE\x1b[?2026l") == .complete);
+
+    const len = try file.length(std.testing.io);
+    const wire = try std.testing.allocator.alloc(u8, @intCast(len));
+    defer std.testing.allocator.free(wire);
+    _ = try file.readPositionalAll(std.testing.io, wire, 0);
+    try std.testing.expectEqualStrings("\x1b]7501;state=working\x07\x1b[?2026h\x1b[1;1HVISIBLE\x1b[?2026l", wire);
+    var physical = try vt_emulator.Grid.init(std.testing.allocator, 8, 4);
+    defer physical.deinit();
+    try physical.feed(wire);
+    try std.testing.expectEqual(@as(u21, 'V'), physical.cellAt(1, 1).?.codepoint);
+}
+
+test "a control sequence that does not fit in the queue is not written at all" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "tty.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var tty = TestTty{ .file = file, .budget = 0 };
+    var shell = BusyShell{ .stdout_file = file, .test_tty = &tty };
+    var metrics: Metrics = .{};
+    const big: [OwedBytes.capacity - 8]u8 = @splat('x');
+    try std.testing.expectEqual(ControlWrite.owed, try writeControlBytes(&shell, &metrics, .event, &big));
+    try std.testing.expectEqual(ControlWrite.dropped, try writeControlBytes(&shell, &metrics, .event, "\x1b]7501;state=working\x07"));
+    try std.testing.expectEqual(big.len, shell.terminal_owed.len);
+}
+
+test "a control write longer than the queue goes straight to a terminal that takes it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "tty.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var tty = TestTty{ .file = file };
+    var shell = BusyShell{ .stdout_file = file, .test_tty = &tty };
+    var metrics: Metrics = .{};
+    const big: [2 * OwedBytes.capacity]u8 = @splat('x');
+    try std.testing.expectEqual(ControlWrite.written, try writeControlBytes(&shell, &metrics, .event, &big));
+    try std.testing.expectEqual(@as(usize, 0), shell.terminal_owed.len);
+    try std.testing.expectEqual(@as(u64, big.len), try file.length(std.testing.io));
+}
+
+test "only the rest a busy terminal did not take is queued, and it finishes before a newer report" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "tty.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var tty = TestTty{ .file = file, .budget = 3 };
+    var shell = BusyShell{ .stdout_file = file, .test_tty = &tty };
+    var metrics: Metrics = .{};
+    try std.testing.expectEqual(ControlWrite.owed, try writeControlBytes(&shell, &metrics, .terminal_progress, "\x1b]9;4;3\x07"));
+    try std.testing.expectEqualStrings(";4;3\x07", shell.terminal_owed.pending());
+    try std.testing.expectEqual(ControlWrite.owed, try writeControlBytes(&shell, &metrics, .terminal_progress, "\x1b]9;4;0\x07"));
+    try std.testing.expectEqual(ControlWrite.owed, try writeControlBytes(&shell, &metrics, .terminal_progress, "\x1b]9;4;1\x07"));
+    try std.testing.expectEqualStrings(";4;3\x07\x1b]9;4;1\x07", shell.terminal_owed.pending());
+    // A write cut short on an idle terminal opens no frame cut.
+    try std.testing.expect(!shell.terminal_owed.frame_cut_open);
+}
+
+test "a control write that fails another way queues nothing" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "tty.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var tty = TestTty{ .file = file, .fail = error.InputOutput };
+    var shell = BusyShell{ .stdout_file = file, .test_tty = &tty };
+    var metrics: Metrics = .{};
+    try std.testing.expectError(error.InputOutput, writeControlBytes(&shell, &metrics, .event, "\x1b[?1049h"));
+    try std.testing.expectEqual(@as(usize, 0), shell.terminal_owed.len);
+    try std.testing.expectEqual(@as(usize, 0), shell.terminal_owed.segment_count);
+}
+
+test "a queue of 64 segments refuses a 65th and stays as it was" {
+    var owed: OwedBytes = .{};
+    for (0..OwedBytes.max_segments) |_| try std.testing.expect(owed.append(.event, "\x07"));
+    try std.testing.expect(!owed.append(.event, "\x07"));
+    try std.testing.expectEqual(@as(usize, OwedBytes.max_segments), owed.segment_count);
+    try std.testing.expectEqual(@as(usize, OwedBytes.max_segments), owed.len);
+    // A progress report with no waiting copy needs a segment too.
+    try std.testing.expect(!owed.append(.terminal_progress, "\x1b]9;4;3\x07"));
+    try std.testing.expectEqual(@as(usize, OwedBytes.max_segments), owed.len);
+}
+
+test "owed bytes drain without a frame, and the loop watches the terminal only while it holds them back" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "tty.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var tty = TestTty{ .file = file, .budget = 0 };
+    var shell = BusyShell{ .stdout_file = file, .test_tty = &tty };
+    var metrics: Metrics = .{};
+    try std.testing.expect(owedOutputHandle(&shell) == null);
+    try std.testing.expectEqual(ControlWrite.owed, try writeControlBytes(&shell, &metrics, .event, "\x07"));
+    try std.testing.expectEqual(file.handle, owedOutputHandle(&shell).?);
+
+    tty.budget = std.math.maxInt(usize);
+    drainOwedBytes(&shell, &metrics);
+    try std.testing.expectEqual(@as(usize, 0), shell.terminal_owed.len);
+    try std.testing.expect(owedOutputHandle(&shell) == null);
+    var wire: [1]u8 = undefined;
+    _ = try file.readPositionalAll(std.testing.io, &wire, 0);
+    try std.testing.expectEqual(@as(u8, 0x07), wire[0]);
 }

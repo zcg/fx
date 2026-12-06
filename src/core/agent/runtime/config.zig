@@ -6,6 +6,7 @@ const tool_result_limits = @import("../../tooling/tool_result_limits.zig");
 const session_child_store = @import("../../session/session_child_store.zig");
 const command_replay_store = @import("../../session/command_replay_store.zig");
 const context_limits = @import("../../config/context_limits.zig");
+const model_capabilities = @import("../../config/model_capabilities.zig");
 const compactor = @import("../../compactor/compactor.zig");
 const workspace_access = @import("../../workspace/workspace_access.zig");
 const provider_set = @import("../../gateway/provider_set.zig");
@@ -56,14 +57,28 @@ pub const Config = struct {
     /// request that needs the user then waits for this flag or the cancel
     /// flag. Without it, such a request ends the turn.
     recovery_continue_flag: ?*std.atomic.Value(bool) = null,
+    /// Optional retry budget in milliseconds from a request's first failure.
+    /// Only `fx ask` sets this; null retries transient failures without a cap.
+    recovery_retry_budget_ms: ?u64 = null,
+    /// Call-scoped output flag set when the turn ended because
+    /// `recovery_retry_budget_ms` ran out. Only `fx ask` sets this.
+    recovery_retry_budget_exhausted: ?*bool = null,
     /// Set by the same host when the sign-in it opened for a request that
     /// waits for one closes without a new login, so the request tries the
     /// saved login once more.
     recovery_sign_in_closed_flag: ?*std.atomic.Value(bool) = null,
+    /// Set by a host that restarts between steps, which only the TUI does
+    /// for an upgrade (Ctrl+G): the turn stops at its next step boundary
+    /// after its first model request (`src/core/quiesce/`).
+    yield_flag: ?*const std.atomic.Value(bool) = null,
     review_enabled: bool = false,
     fast_mode: bool = false,
     ultrafast_mode: bool = false,
     effort: ReasoningEffort = .auto,
+    /// Set when `effort` is a launch `--effort` that no turn has checked:
+    /// the turn checks it against the model's levels when it starts, and
+    /// runs at this effort when the model does not list it.
+    effort_if_unlisted: ?ReasoningEffort = null,
     /// Borrowed gateway provider slugs in preference order; empty leaves
     /// routing to the gateway. Backing memory is owned by the caller and must
     /// outlive every request built from this config.
@@ -90,4 +105,36 @@ pub const Config = struct {
     ephemeral_command_replay: ?*command_replay_store.EphemeralStore = null,
     subagent_id: u64 = 0,
     context_limits: context_limits.Values = .{},
+
+    /// What a request of this turn sends with `resolved`, the options its model
+    /// takes for the turn's effort and speed: the provider's prompt caching and
+    /// the turn's provider routing. Every request of a turn and a manual
+    /// compaction's summary add them here, so none can leave one out.
+    pub fn requestProviderOptions(self: *const Config, resolved: model_capabilities.ResolvedProviderOptions) model_capabilities.ResolvedProviderOptions {
+        var options = resolved;
+        options.prompt_caching = self.provider_capabilities.gateway_prompt_caching;
+        const routing: model_capabilities.GatewayRouting = .{ .order = self.provider_order, .strict = self.provider_strict };
+        return routing.apply(options, .agent);
+    }
 };
+
+test "a request's provider options keep what its model takes and add the provider's caching and the turn's routing" {
+    var cancel = std.atomic.Value(bool).init(false);
+    const order = [_][]const u8{ "azure", "anthropic" };
+    const config: Config = .{
+        .system_prompt = "",
+        .gateway_retry_count = 0,
+        .gateway_chat_url = "",
+        .agent_step_limit = 1,
+        .cancel_flag = &cancel,
+        .provider_capabilities = .{ .gateway_prompt_caching = false },
+        .provider_order = &order,
+        .provider_strict = true,
+    };
+    const options = config.requestProviderOptions(.{ .fast = true, .parallel_tool_calls = false, .prompt_caching = true });
+    try std.testing.expect(options.fast);
+    try std.testing.expectEqual(@as(?bool, false), options.parallel_tool_calls);
+    try std.testing.expect(!options.prompt_caching);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &order), options.provider_order);
+    try std.testing.expect(options.provider_strict);
+}

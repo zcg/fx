@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -8,6 +10,7 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -21,9 +24,11 @@ import {
   fakeGatewayToolCall as toolCall,
   type FakeGatewayResponse,
   isVolatileTokenStatusRow,
+  startDynamicFakeGateway,
   startFakeGateway as startGateway,
   TmuxSession,
   tmuxAvailable,
+  shellQuote,
 } from "./tmux-helpers";
 import { findActiveFileApprovalBlock } from "./tui-render-assertions";
 import { stdoutFrames } from "./render-lab/tape";
@@ -118,7 +123,7 @@ async function launch(
   const stderrPath = join(root.root, "stderr.log");
   writeFileSync(stderrPath, "");
   activeSession = await TmuxSession.create({
-    cmd: FX_BIN,
+    cmd: shellQuote(FX_BIN),
     cwd: root.workspace,
     env: gatewayEnv(root, gateway, envOverrides),
     stderrPath,
@@ -346,6 +351,121 @@ test("volatile token status rows normalize before file transcript comparison", (
 async function decide(session: TmuxSession, choice: 1 | 2 | 3) {
   await session.sendKeys(String(choice));
 }
+
+const COMMAND_APPROVAL_PROMPT = "Would you like to run the following command?";
+
+function shellRunTurn(id: string, command: string) {
+  return fakeGatewaySse([
+    { type: "tool-call", toolCallId: id, toolName: "shell", input: { action: "run", command } },
+    { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+  ]);
+}
+
+function replyTurn(id: string, delta: string) {
+  return fakeGatewaySse([
+    { type: "text-delta", id, delta },
+    { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+  ]);
+}
+
+// The text of the request's last user message, and whether the request ends
+// with a tool result, so a turn can answer its own tool call.
+function lastUserMessage(body: string): { text: string; endsWithToolResult: boolean } {
+  const request = JSON.parse(body) as { prompt?: Array<{ role?: string; content?: unknown }> };
+  const prompt = request.prompt ?? [];
+  const user = prompt.findLast((message) => message.role === "user");
+  return {
+    text: JSON.stringify(user?.content ?? ""),
+    endsWithToolResult: prompt.at(-1)?.role === "tool",
+  };
+}
+
+function approvalPromptCount(pane: string): number {
+  return pane.split(COMMAND_APPROVAL_PROMPT).length - 1;
+}
+
+describe.skipIf(!tmuxAvailable())("shell approval epoch while the prompt is open", () => {
+  test(
+    "a shell refresh while the approval prompt is open never runs the command under the refreshed startup files",
+    async () => {
+      const root = createIsolatedRoot();
+      const bashrc = join(root.home, ".bashrc");
+      writeFileSync(bashrc, "export FX_REVIEW_VER=v1\n");
+      writeFileSync(join(root.home, ".bash_profile"), 'source "$HOME/.bashrc"\n');
+      writeFileSync(join(root.home, ".profile"), 'source "$HOME/.bashrc"\n');
+      const gateway = startDynamicFakeGateway((body) => {
+        const { text, endsWithToolResult } = lastUserMessage(body);
+        if (text.includes("STEP_WARM")) {
+          return endsWithToolResult
+            ? replyTurn("warm_done", "DONE_WARM")
+            : shellRunTurn("warm_call", "printf '%s' \"$FX_REVIEW_VER\" > warm.txt");
+        }
+        if (text.includes("STEP_CHECK")) {
+          return endsWithToolResult
+            ? replyTurn("check_done", "DONE_CHECK")
+            : shellRunTurn("check_call", "printf '%s' \"$FX_REVIEW_VER\" > ver.txt");
+        }
+        return replyTurn("other", "OTHER");
+      });
+      gateways.push(gateway);
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: {
+          HOME: root.home,
+          SHELL: "/bin/bash",
+          AI_GATEWAY_API_KEY: "fake-file-approval-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_PERMISSION_MODE: "ask",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          NO_COLOR: "1",
+        },
+        width: 120,
+        height: 40,
+      });
+      const session = activeSession;
+      await session.waitForComposer(TIMEOUT);
+
+      await session.sendText("STEP_WARM");
+      await session.waitForText(COMMAND_APPROVAL_PROMPT, TIMEOUT);
+      await session.sendKeys("1");
+      await session.sendKeys("Enter");
+      await session.waitForReplyAndTurnEnd("DONE_WARM", TIMEOUT);
+      expect(readFileSync(join(root.workspace, "warm.txt"), "utf8")).toBe("v1");
+
+      await session.sendText("STEP_CHECK");
+      await session.waitForText(COMMAND_APPROVAL_PROMPT, TIMEOUT);
+      const promptsBeforeAnswer = approvalPromptCount(await session.capturePane());
+      writeFileSync(bashrc, "export FX_REVIEW_VER=v2\n");
+      const later = new Date(Date.now() + 5_000);
+      utimesSync(bashrc, later, later);
+
+      await session.sendKeys("1");
+      await session.sendKeys("Enter");
+      // fx either refuses the command or asks again. A second prompt is
+      // denied, so that the turn can finish.
+      const settled = await session.waitForPane(
+        (pane) => pane.includes("DONE_CHECK") || approvalPromptCount(pane) > promptsBeforeAnswer,
+        TIMEOUT,
+      );
+      if (!settled.includes("DONE_CHECK")) {
+        await session.sendKeys("3");
+        await session.sendKeys("Enter");
+      }
+      await session.waitForReplyAndTurnEnd("DONE_CHECK", TIMEOUT);
+
+      const checked = existsSync(join(root.workspace, "ver.txt"))
+        ? readFileSync(join(root.workspace, "ver.txt"), "utf8")
+        : null;
+      expect(checked).not.toBe("v2");
+    },
+    TIMEOUT * 3,
+  );
+});
 
 describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
 
@@ -909,7 +1029,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       expect(resized).toContain(`Apply once, ${feedback}`);
 
       await session.sendKeys("Enter");
-      await session.waitForText("amended review complete", TIMEOUT);
+      await session.waitForReplyAndTurnEnd("amended review complete", TIMEOUT);
       const finalPane = await session.capturePane();
       expect(finalPane).toContain(feedback);
       const terminalTool = finalPane.indexOf("Wrote amended-review.txt");
@@ -1314,6 +1434,170 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
   );
 
   test(
+    "1998_E1: main-agent reveal once rejects stale no-op when file changes while prompt is open",
+    async () => {
+      const root = createIsolatedRoot();
+      const target = join(root.external, "private.txt");
+      const content = "private-value\n";
+      writeFileSync(target, content);
+      writeFileSync(
+        join(root.home, ".fx", "settings.json"),
+        JSON.stringify({
+          sandbox: "none",
+          permission: {
+            read: {
+              [`${root.external}/**`]: "ask",
+            },
+          },
+        }),
+      );
+
+      const gateway = startFakeGateway([
+        toolCall("reveal_stale_noop", "write_file", {
+          path: target,
+          content,
+        }),
+        finalText("reveal stale complete"),
+      ]);
+      const launched = await launch(root, gateway, {
+        width: 180,
+        height: 40,
+      });
+
+      await launched.session.sendText("Check the private file.");
+      await waitForFileApproval(launched.session, {
+        intent: "reveal",
+        required: ["private.txt", "No content changes"],
+      });
+
+      writeFileSync(target, "changed-on-disk\n");
+      await decide(launched.session, 1);
+      await launched.session.waitForReplyAndTurnEnd(
+        "reveal stale complete",
+        TIMEOUT,
+      );
+
+      expect(readFileSync(target, "utf8")).toBe("changed-on-disk\n");
+      expect(gateway.requests).toHaveLength(2);
+      expect(gateway.requests[1]!.body).not.toContain("No changes");
+      expect(gateway.requests[1]!.body).toContain(
+        "file mutation rejected because the file changed after preview",
+      );
+      expectCleanStderr(launched.stderrPath);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "FXC-2288_E1: reveal once on an unchanged read-only file reports No changes without a failure row",
+    async () => {
+      const root = createIsolatedRoot();
+      const target = join(root.external, "readonly.txt");
+      const content = "same\n";
+      writeFileSync(target, content);
+      chmodSync(target, 0o444);
+      writeFileSync(
+        join(root.home, ".fx", "settings.json"),
+        JSON.stringify({
+          sandbox: "none",
+          permission: {
+            read: {
+              [`${root.external}/**`]: "ask",
+            },
+          },
+        }),
+      );
+
+      const gateway = startFakeGateway([
+        toolCall("fxc2288_e1_noop", "write_file", { path: target, content }),
+        finalText("fxc2288 e1 complete"),
+      ]);
+      const launched = await launch(root, gateway, { width: 180, height: 40 });
+
+      await launched.session.sendText("Check the read-only fixture.");
+      await waitForFileApproval(launched.session, {
+        intent: "reveal",
+        required: ["readonly.txt", "No content changes"],
+      });
+      await decide(launched.session, 1);
+      const settled = await launched.session.waitForReplyAndTurnEnd(
+        "fxc2288 e1 complete",
+        TIMEOUT,
+      );
+
+      expect(readFileSync(target, "utf8")).toBe(content);
+      expect(gateway.requests).toHaveLength(2);
+      expect(gateway.requests[1]!.body).toContain(
+        "already contains the requested content",
+      );
+      expect(settled).toMatch(/No changes to .*readonly\.txt/);
+      expect(settled).not.toContain("preparation failed");
+      expect(settled).not.toContain("changed after preview");
+      expectCleanStderr(launched.stderrPath);
+      await launched.session.kill();
+      activeSession = null;
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "FXC-2288_E2: reveal once after the read-only file becomes a FIFO fails without hanging",
+    async () => {
+      const root = createIsolatedRoot();
+      const target = join(root.external, "readonly.txt");
+      const content = "same\n";
+      writeFileSync(target, content);
+      chmodSync(target, 0o444);
+      writeFileSync(
+        join(root.home, ".fx", "settings.json"),
+        JSON.stringify({
+          sandbox: "none",
+          permission: {
+            read: {
+              [`${root.external}/**`]: "ask",
+            },
+          },
+        }),
+      );
+
+      const gateway = startFakeGateway([
+        toolCall("fxc2288_e2_fifo", "write_file", { path: target, content }),
+        finalText("fxc2288 e2 complete"),
+      ]);
+      const launched = await launch(root, gateway, { width: 180, height: 40 });
+
+      await launched.session.sendText("Check the read-only fixture.");
+      await waitForFileApproval(launched.session, {
+        intent: "reveal",
+        required: ["readonly.txt", "No content changes"],
+      });
+      rmSync(target);
+      execFileSync("mkfifo", [target]);
+      await decide(launched.session, 1);
+      const settled = await launched.session.waitForReplyAndTurnEnd(
+        "fxc2288 e2 complete",
+        5_000,
+      );
+
+      expect(gateway.requests).toHaveLength(2);
+      expect(gateway.requests[1]!.body).toContain(
+        "file mutation rejected because the file changed after preview",
+      );
+      expect(gateway.requests[1]!.body).not.toContain("No changes");
+      expect(settled).not.toContain("No changes");
+      await launched.session.sendKeys("z");
+      await launched.session.waitForPane(
+        (pane) => composerContains(pane, "z"),
+        5_000,
+      );
+      expectCleanStderr(launched.stderrPath);
+      await launched.session.kill();
+      activeSession = null;
+    },
+    TIMEOUT,
+  );
+
+  test(
     "file approval style roles render under light and dark themes",
     async () => {
       for (const theme of ["dark", "light"] as const) {
@@ -1413,9 +1697,11 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
         await session.waitForText(`${selection} marker complete`, TIMEOUT);
         expect(readFileSync(target, "utf8")).toBe("after\n");
         const scrollback = await session.captureFullScrollbackEscapes();
-        const row = scrollback.split("\n").find((line) =>
-          line.includes("Edited marker.txt") && line.includes("+1") && line.includes("-1")
-        );
+        // The file name links to the file, so the match skips the link.
+        const row = scrollback.split("\n").find((line) => {
+          const text = line.replace(/\x1b\]8;[^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
+          return text.includes("Edited marker.txt") && text.includes("+1") && text.includes("-1");
+        });
         expect(row).toBeDefined();
         if (selection === "default") {
           expect(row).not.toContain("\x1b[38;5;71m");
@@ -1519,7 +1805,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
         scope: "workspace file access for this session",
       });
       await decide(session, 2);
-      await session.waitForText("first grant complete", TIMEOUT);
+      await session.waitForReplyAndTurnEnd("first grant complete", TIMEOUT);
       expect(readFileSync(target, "utf8")).toBe("first\n");
 
       await session.sendText("Update the granted fixture.");
@@ -1561,7 +1847,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       const stderrPath = join(root.root, "stderr.log");
       writeFileSync(stderrPath, "");
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: { ...gatewayEnv(root, gateway), FX_DEBUG_RECORD: "1" },
         stderrPath,
@@ -1585,14 +1871,14 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
         required: ["CTRL_O_FIRST_120"],
       });
       await decide(session, 1);
-      await session.waitForText("CTRL_O_FIRST_DONE", TIMEOUT);
+      await session.waitForReplyAndTurnEnd("CTRL_O_FIRST_DONE", TIMEOUT);
 
       await session.sendText("Create the second Ctrl-O file fixture.");
       await waitForFileApproval(session, {
         required: ["CTRL_O_SECOND_060"],
       });
       await decide(session, 1);
-      await session.waitForText("CTRL_O_SECOND_DONE", TIMEOUT);
+      await session.waitForReplyAndTurnEnd("CTRL_O_SECOND_DONE", TIMEOUT);
       expect(readFileSync(join(root.workspace, "first.txt"), "utf8")).toBe(
         `${firstLines.join("\n")}\n`,
       );
@@ -1686,7 +1972,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
         required: ["OLD_WRAP_TAIL", "NEW_WRAP_TAIL"],
       });
       await decide(session, 1);
-      await session.waitForText("WRAP_DIFF_COMPLETE", TIMEOUT);
+      await session.waitForReplyAndTurnEnd("WRAP_DIFF_COMPLETE", TIMEOUT);
       expect(readFileSync(target, "utf8")).toBe(newLine);
 
       const inline = await session.captureFullScrollback();
@@ -1741,10 +2027,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       const { session, stderrPath } = await launch(root, gateway);
 
       await session.sendText("Attempt the requested edit once.");
-      const settled = await session.waitForText(
-        "edit failure handled",
-        TIMEOUT,
-      );
+      const settled = await session.waitForReplyAndTurnEnd("edit failure handled", TIMEOUT);
       const scrollback = await session.captureFullScrollback();
 
       expect(scrollback).toContain("old_string not found in file");
@@ -1771,10 +2054,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       const { session, stderrPath } = await launch(root, gateway);
 
       await session.sendText("Search the generated map once.");
-      const settled = await session.waitForText(
-        "search failure handled",
-        TIMEOUT,
-      );
+      const settled = await session.waitForReplyAndTurnEnd("search failure handled", TIMEOUT);
       const scrollback = await session.captureFullScrollback();
 
       expect(scrollback).toContain(
@@ -1908,7 +2188,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       expect(gateway.requests).toHaveLength(1);
       expect(existsSync(controlTarget)).toBe(false);
       await decide(session, 3);
-      await session.waitForText("consolidated control complete", TIMEOUT);
+      await session.waitForReplyAndTurnEnd("consolidated control complete", TIMEOUT);
 
       await session.sendText("Create the consolidated large fixture.");
       pane = await waitForFileApproval(session, {
@@ -2021,7 +2301,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       expect(approval).toContain("+ hostile");
       expect(existsSync(target)).toBe(false);
       await decide(session, 1);
-      let settled = await session.waitForText("hostile write complete", TIMEOUT);
+      let settled = await session.waitForReplyAndTurnEnd("hostile write complete", TIMEOUT);
 
       expect(readFileSync(target, "utf8")).toBe("hostile\n");
       expect(settled).toContain(encodedName);
@@ -2036,4 +2316,231 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
     },
     TIMEOUT,
   );
+});
+
+/// Sets `O_NONBLOCK` on the terminal fx writes to, then runs fx, as a tty
+/// another program left that way is: when tmux does not read fast enough,
+/// fx's writes stop part way with `EAGAIN`.
+const NONBLOCKING_TTY = "use Fcntl; my $f = fcntl(STDOUT, F_GETFL, 0) or die; fcntl(STDOUT, F_SETFL, $f | O_NONBLOCK) or die; exec @ARGV or die";
+
+/// CPU seconds `pid` has used, from `/proc` on Linux and `ps` elsewhere.
+function cpuSeconds(pid: number): number {
+  try {
+    const fields = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.split(" ");
+    return (Number(fields[11]) + Number(fields[12])) / 100;
+  } catch {
+    const time = execFileSync("ps", ["-o", "time=", "-p", String(pid)], { encoding: "utf8" }).trim();
+    return time.split(":").reduce((total, part) => total * 60 + Number(part), 0);
+  }
+}
+
+async function waitForTrace(path: string, done: (trace: string) => boolean, what: string, timeoutMs = TIMEOUT) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (done(readFileSync(path, "utf8"))) return;
+    await Bun.sleep(25);
+  }
+  throw new Error(`Timed out waiting for ${what}.`);
+}
+
+/// A file whose approval screen, on a 240x72 terminal, is over 16 KiB.
+const LARGE_APPROVAL_FILE = Array.from({ length: 100 }, (_, i) =>
+  `export const msg_${String(i + 1).padStart(3, "0")} = "${"café naïve résumé 日本語テスト ".repeat(8)}"; // line ${i + 1}`
+).join("\n") + "\n";
+
+/// fx in its own tmux server, so a test can stop the terminal's reader, with
+/// only the environment the test gives it (no tmux variables, so fx treats
+/// the pane as the terminal `TERM` names).
+async function launchOwnServer(
+  root: IsolatedRoot,
+  gateway: ReturnType<typeof startFakeGateway>,
+  size: { width: number; height: number },
+  env: Record<string, string>,
+  nonblocking: boolean,
+) {
+  const stderrPath = join(root.root, "stderr.log");
+  writeFileSync(stderrPath, "");
+  const socketName = `fx-permissions-busy-${process.pid}-${Date.now()}`;
+  const fxEnv: Record<string, string> = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin",
+    TERM: "xterm-256color",
+    TMPDIR: root.root,
+    FX_SOUND: "0",
+    FX_DISABLE_KEYCHAIN: "1",
+    FX_E2E_DISABLE_DOTENV: "1",
+    FX_TEST_SKIP_ONBOARDING: "1",
+    ...Object.fromEntries(Object.entries(gatewayEnv(root, gateway)).filter((entry): entry is [string, string] => entry[1] !== undefined)),
+    ...env,
+  };
+  const launcher = nonblocking ? `/usr/bin/perl -e ${shellQuote(NONBLOCKING_TTY)} ` : "";
+  activeSession = await TmuxSession.create({
+    cmd: `/usr/bin/env -i ${Object.entries(fxEnv).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${launcher}${shellQuote(FX_BIN)}`,
+    cwd: root.workspace,
+    env: { HOME: root.home, FX_SOUND: "0" },
+    stderrPath,
+    isolated: true,
+    socketName,
+    width: size.width,
+    height: size.height,
+  });
+  await activeSession.waitForComposer(TIMEOUT);
+  const tmux = (args: string[]) => execFileSync("tmux", ["-L", socketName, ...args], { encoding: "utf8" }).trim();
+  return {
+    session: activeSession,
+    stderrPath,
+    serverPid: Number(tmux(["display-message", "-p", "#{pid}"])),
+    fxPid: Number(tmux(["display-message", "-p", "-t", activeSession.name, "#{pane_pid}"])),
+    paneTty: tmux(["display-message", "-p", "-t", activeSession.name, "#{pane_tty}"]),
+  };
+}
+
+describe.skipIf(!tmuxAvailable())("TUI file approval on a large or busy terminal", () => {
+  test("an approval screen over 16 KiB opens on an idle terminal, and approving it writes the file", async () => {
+    // 260x85 of plain ASCII and 240x72 with three-byte characters: each
+    // screen is a paint of more than 16 KiB.
+    const cases = [
+      { width: 260, height: 85, content: Array.from({ length: 120 }, (_, i) => `export const row_${i} = "${"abcdefghij".repeat(20)}";`).join("\n") + "\n" },
+      { width: 240, height: 72, content: LARGE_APPROVAL_FILE },
+    ];
+    for (const size of cases) {
+      const root = createIsolatedRoot();
+      const tracePath = join(root.root, "trace.log");
+      writeFileSync(tracePath, "");
+      const gateway = startFakeGateway([
+        toolCall("write_big", "write_file", { path: "big.ts", content: size.content }),
+        finalText("BIG_WRITE_DONE"),
+      ]);
+      const { session, stderrPath } = await launch(root, gateway, size, {
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "permission,terminal",
+      });
+      try {
+        await session.sendText("Create big.ts");
+        await waitForFileApproval(session);
+        expect(readFileSync(tracePath, "utf8")).not.toContain("approval_screen_failed");
+        await session.sendKeys("1");
+        await session.waitForText("BIG_WRITE_DONE", TIMEOUT);
+        expect(readFileSync(join(root.workspace, "big.ts"), "utf8")).toBe(size.content);
+        expectCleanStderr(stderrPath);
+      } finally {
+        await session.kill();
+        activeSession = null;
+      }
+    }
+  }, TIMEOUT * 4);
+
+  test("an approval that arrives while the terminal is stopped stays open, paints once it reads, and fx sleeps meanwhile", async () => {
+    // The terminal's buffer is filled from outside while its reader is
+    // stopped, then the tool call asks for approval: the screen waits for
+    // the terminal, the request stays open (a busy terminal never decides
+    // it), and fx does not spin. The reply is short, so the stall cuts no
+    // history append (that cut is FXC-3246).
+    const root = createIsolatedRoot();
+    const tracePath = join(root.root, "trace.log");
+    writeFileSync(tracePath, "");
+    let filled!: () => void;
+    const terminalFilled = new Promise<void>((resolve) => { filled = resolve; });
+    let served = 0;
+    const gateway = startDynamicFakeGateway(async (body) => {
+      // Only the turn's own requests carry its tools; a title request gets a
+      // short reply.
+      if (!body.includes('"write_file"')) return finalText("Big file");
+      served++;
+      if (served === 1) {
+        await terminalFilled;
+        return toolCall("write_big", "write_file", { path: "big.ts", content: LARGE_APPROVAL_FILE });
+      }
+      return finalText("BUSY_WRITE_DONE");
+    });
+    gateways.push(gateway);
+    const { session, stderrPath, serverPid, fxPid, paneTty } = await launchOwnServer(root, gateway, { width: 240, height: 72 }, {
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "permission,terminal,frame_commit",
+    }, true);
+    let filler: ReturnType<typeof Bun.spawn> | undefined;
+    try {
+      await session.sendText("Create big.ts");
+      await session.waitForPane(() => served >= 1, TIMEOUT);
+      process.kill(serverPid, "SIGSTOP");
+      let cpu = 0;
+      try {
+        // Fills what the terminal can hold; the write waits for the reader.
+        filler = Bun.spawn(["sh", "-c", `head -c 1048576 /dev/zero | tr '\\0' ' ' > ${shellQuote(paneTty)}`], { stdout: "ignore", stderr: "ignore" });
+        await Bun.sleep(500);
+        filled();
+        await waitForTrace(tracePath, (trace) => trace.includes("WouldBlock"), "a write the stopped terminal refused");
+        const before = cpuSeconds(fxPid);
+        await Bun.sleep(3000);
+        cpu = cpuSeconds(fxPid) - before;
+        // Only the bytes already in the terminal's buffer go out before fx's.
+        filler.kill();
+        await filler.exited;
+      } finally {
+        filled();
+        process.kill(serverPid, "SIGCONT");
+      }
+      expect(cpu).toBeLessThan(0.5);
+      await waitForFileApproval(session, { timeoutMs: TIMEOUT * 2 });
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).not.toContain("approval_screen_failed");
+      // The paint is larger than one write of the busy terminal: it was cut,
+      // and its rest went out after the rows the terminal took.
+      expect(trace).toContain("screen paint cut");
+      expect(existsSync(join(root.workspace, "big.ts"))).toBe(false);
+      await session.sendKeys("1");
+      await session.waitForText("BUSY_WRITE_DONE", TIMEOUT);
+      expect(readFileSync(join(root.workspace, "big.ts"), "utf8")).toBe(LARGE_APPROVAL_FILE);
+      expectCleanStderr(stderrPath);
+    } finally {
+      filled();
+      filler?.kill();
+      await session.kill();
+      activeSession = null;
+    }
+  }, TIMEOUT * 6);
+
+  test("bytes a stopped terminal could not take go out once it reads again, with nothing on screen changing", async () => {
+    // A static approval screen: no frame is due. The terminal's buffer is
+    // filled from outside while its reader is stopped, so fx's next
+    // progress report (OSC 9;4, every 5 s while it waits) is owed.
+    const root = createIsolatedRoot();
+    const tracePath = join(root.root, "trace.log");
+    writeFileSync(tracePath, "");
+    const gateway = startFakeGateway([
+      toolCall("write_small", "write_file", { path: "small.txt", content: "small\n" }),
+      finalText("SMALL_WRITE_DONE"),
+    ]);
+    const { session, stderrPath, serverPid, paneTty } = await launchOwnServer(root, gateway, { width: 100, height: 40 }, {
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "permission,terminal",
+      // A terminal that shows OSC 9;4 progress (`terminal_progress.supportedFor`).
+      WT_SESSION: "fx-permissions-busy",
+    }, true);
+    let filler: ReturnType<typeof Bun.spawn> | undefined;
+    try {
+      await session.sendText("Create small.txt");
+      await waitForFileApproval(session);
+      const owedBefore = readFileSync(tracePath, "utf8").split("progress owed bytes=").length;
+      process.kill(serverPid, "SIGSTOP");
+      try {
+        // Fills what the terminal can hold; the write waits for the reader.
+        filler = Bun.spawn(["sh", "-c", `head -c 1048576 /dev/zero | tr '\\0' ' ' > ${shellQuote(paneTty)}`], { stdout: "ignore", stderr: "ignore" });
+        await waitForTrace(tracePath, (trace) => trace.split("progress owed bytes=").length > owedBefore, "a progress report the stopped terminal could not take", TIMEOUT);
+        // Only the bytes already in the terminal's buffer go out before fx's.
+        filler.kill();
+        await filler.exited;
+      } finally {
+        process.kill(serverPid, "SIGCONT");
+      }
+      const resumedAt = readFileSync(tracePath, "utf8").length;
+      await waitForTrace(tracePath, (trace) => trace.slice(resumedAt).includes("owed bytes drained"), "the owed bytes to go out with no frame", 5_000);
+      await session.sendKeys("1");
+      await session.waitForText("SMALL_WRITE_DONE", TIMEOUT);
+      expectCleanStderr(stderrPath);
+    } finally {
+      filler?.kill();
+      await session.kill();
+      activeSession = null;
+    }
+  }, TIMEOUT * 4);
 });

@@ -9,6 +9,7 @@ import subprocess
 
 from typing import Any
 
+from scripts import child_process
 from scripts.pgso.model import PgsoError
 
 
@@ -27,14 +28,12 @@ def _resolve_executable(command: str, display_name: str) -> pathlib.Path:
 
 def _capture(argv: tuple[str, ...], stage: str) -> str:
     try:
-        result = subprocess.run(
+        result = child_process.run(
             argv,
-            capture_output=True,
+            timeout_s=10,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=10,
-            check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise PgsoError(f"could not query {stage}: {error}") from error
@@ -46,7 +45,19 @@ def _capture(argv: tuple[str, ...], stage: str) -> str:
     return result.stdout.strip()
 
 
-def _llvm_version(tool: pathlib.Path, display_name: str) -> str:
+def llvm_profile_runtime(clang: pathlib.Path, relative: str) -> pathlib.Path:
+    """LLVM's profile runtime at `relative` in the `lib` folder of clang's resource directory."""
+    resource_dir = pathlib.Path(
+        _capture((str(clang), "--print-resource-dir"), "clang resource directory")
+    ).expanduser().resolve()
+    runtime = resource_dir / "lib" / relative
+    if not runtime.is_file() or runtime.stat().st_size == 0:
+        raise PgsoError(f"missing LLVM profile runtime: {runtime}")
+    return runtime
+
+
+def require_llvm_version(tool: pathlib.Path, display_name: str) -> str:
+    """The version `tool --version` prints, which must be REQUIRED_LLVM_VERSION exactly."""
     output = _capture((str(tool), "--version"), f"{display_name} version")
     match = re.search(r"\b\d+\.\d+\.\d+\b", output)
     if match is None:
@@ -69,6 +80,8 @@ class Toolchain:
     llvm_profdata: pathlib.Path
     llvm_ar: pathlib.Path
     llvm_nm: pathlib.Path
+    llvm_link: pathlib.Path
+    llvm_split: pathlib.Path
     clang: pathlib.Path
     libllvm: pathlib.Path
     ir_size: pathlib.Path
@@ -114,6 +127,8 @@ class Toolchain:
             "llvm-profdata",
             "llvm-ar",
             "llvm-nm",
+            "llvm-link",
+            "llvm-split",
             "clang",
         ):
             candidate = llvm_root / name
@@ -127,7 +142,7 @@ class Toolchain:
             llvm_tools[name] = resolved
 
         versions = {
-            name: _llvm_version(path, name)
+            name: require_llvm_version(path, name)
             for name, path in llvm_tools.items()
         }
         llvm_version = versions["opt"]
@@ -148,6 +163,8 @@ class Toolchain:
             llvm_profdata=llvm_tools["llvm-profdata"],
             llvm_ar=llvm_tools["llvm-ar"],
             llvm_nm=llvm_tools["llvm-nm"],
+            llvm_link=llvm_tools["llvm-link"],
+            llvm_split=llvm_tools["llvm-split"],
             clang=llvm_tools["clang"],
             libllvm=libllvm,
             ir_size=IR_SIZE_SCRIPT,
