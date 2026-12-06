@@ -130,7 +130,7 @@ pub fn render(alloc: Allocator, input: Input) !?Card {
             width,
         );
         if (script_lines > shown_script_lines) {
-            const note = try alloc.print("... ({d} more lines)", .{script_lines - shown_script_lines});
+            const note = try alloc.print("... ({d} more lines; Ctrl+O for all)", .{script_lines - shown_script_lines});
             defer alloc.free(note);
             try appendPlainRow(alloc, &out, &rows, note, input.styles, provenance, width);
         }
@@ -155,7 +155,7 @@ pub fn render(alloc: Allocator, input: Input) !?Card {
     const shown_calls = if (input.expanded) calls.items.len else @min(calls.items.len, collapsed_calls);
     const first_shown = calls.items.len - shown_calls;
     if (first_shown > 0) {
-        const note = try alloc.print("... ({d} earlier calls)", .{first_shown});
+        const note = try alloc.print("... ({d} earlier calls; Ctrl+O for all)", .{first_shown});
         defer alloc.free(note);
         try appendPlainRow(alloc, &out, &rows, note, input.styles, provenance, width);
     }
@@ -394,7 +394,7 @@ fn appendOutputRow(
     try appendStyledRow(alloc, out, rows, row.items, styles.reset_style, provenance, width);
 }
 
-/// A dim note under the rows it counts, such as `... (4 earlier calls)`.
+/// A dim note under the rows it counts, such as `... (4 earlier calls; Ctrl+O for all)`.
 fn appendPlainRow(
     alloc: Allocator,
     out: *std.ArrayList(u8),
@@ -889,8 +889,8 @@ test "a collapsed card clips the script, the calls, and the output" {
     try expectFits(120, card.bytes);
     const plain = try stripAnsi(alloc, card.bytes);
     defer alloc.free(plain);
-    try std.testing.expect(std.mem.find(u8, plain, "... (5 more lines)") != null);
-    try std.testing.expect(std.mem.find(u8, plain, "... (4 earlier calls)") != null);
+    try std.testing.expect(std.mem.find(u8, plain, "... (5 more lines; Ctrl+O for all)") != null);
+    try std.testing.expect(std.mem.find(u8, plain, "... (4 earlier calls; Ctrl+O for all)") != null);
     // The first ten script lines, the last eight calls, and five output lines.
     try std.testing.expect(std.mem.find(u8, plain, "value10 =") != null);
     try std.testing.expect(std.mem.find(u8, plain, "value11 =") == null);
@@ -899,7 +899,7 @@ test "a collapsed card clips the script, the calls, and the output" {
     try std.testing.expect(std.mem.find(u8, plain, "ok (5ms)") != null);
     try std.testing.expectEqual(@as(usize, 5), std.mem.count(u8, plain, "out "));
     // Collapsed output gets no note of its own.
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, plain, "more lines)"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, plain, "more lines; Ctrl+O for all)"));
 }
 
 test "an expanded card shows the whole script, every call, and all the output" {

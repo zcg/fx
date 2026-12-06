@@ -10646,7 +10646,7 @@ fn fillProjection(
         if (isCodemodeDetail(detail)) {
             // Only a drawable card stands between two groups; a recorded row
             // with no arguments is still an ordinary member of its group.
-            if (detail != null and detail.?.arguments_json != null) group_breaks += 1;
+            if (detail != null and detail.?.arguments_json != null and !collapse_tool_calls) group_breaks += 1;
             continue;
         }
         const group_id = presentationGroupId(detail) orelse continue;
@@ -10804,7 +10804,7 @@ fn fillProjection(
             index += 1;
             continue;
         }
-        if (mode == .compact) if (try codemodeGroupBlock(alloc, detail, entry_id, cols, styles)) |row| {
+        if (mode == .compact and !collapse_tool_calls) if (try codemodeGroupBlock(alloc, detail, entry_id, cols, styles)) |row| {
             try projection.setOwnedGroup(alloc, index, row);
             index += 1;
             continue;
