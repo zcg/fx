@@ -343,7 +343,7 @@ fn codemodeGroupBlock(
     styles: transcript_blocks.Styles,
 ) !?GroupBlock {
     const record = detail orelse return null;
-    if (!isCodemodeDetail(record)) return null;
+    if (record.streaming or !isCodemodeDetail(record)) return null;
     const arguments_json = record.arguments_json orelse return null;
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
     defer scratch_state.deinit();
@@ -378,10 +378,18 @@ const RunRow = enum { joins, stays_out, ends };
 /// their presentation group until the model writes text, and a report or
 /// message has none, so it neither joins nor ends their group: it keeps a
 /// line of its own after it, and reports next to each other share one.
-fn runRow(entry: TranscriptEntry, detail: ?*const ToolDetailRecord, updates_run: bool) RunRow {
+fn runRow(entry: TranscriptEntry, detail: ?*const ToolDetailRecord, updates_run: bool, split_codemode: bool) RunRow {
     if (statusNamesAsk(entry, detail)) return .ends;
+    // A drawable codemode card is its own row, so a run that reaches one ends
+    // instead of swallowing it as a group child.
+    if (split_codemode and isDrawableCodemodeDetail(detail)) return .ends;
     if (isSubagentUpdateRow(detail) == updates_run) return .joins;
     return if (updates_run) .ends else .stays_out;
+}
+
+fn isDrawableCodemodeDetail(detail: ?*const ToolDetailRecord) bool {
+    const record = detail orelse return false;
+    return !record.streaming and isCodemodeDetail(record) and record.arguments_json != null;
 }
 
 fn isAttachedEntry(entry: TranscriptEntry) bool {
@@ -10468,7 +10476,7 @@ fn callIsAloneInGroup(
         if (!transcript_blocks.isEntryVisibleInCompactPresentation(entry)) continue;
         if (presentation_group_indices[next] != null) return true;
         if (toolStatusEntryId(entry)) |entry_id| {
-            switch (runRow(entry, detailForEntry(details, detail_indices, entry_id, null), false)) {
+            switch (runRow(entry, detailForEntry(details, detail_indices, entry_id, null), false, false)) {
                 .joins => return false,
                 .stays_out => continue,
                 .ends => return true,
@@ -10645,9 +10653,12 @@ fn fillProjection(
         // the group, so a call after it is never hoisted above the card.
         if (isCodemodeDetail(detail)) {
             // Only a drawable card stands between two groups; a recorded row
-            // with no arguments is still an ordinary member of its group.
-            if (detail != null and detail.?.arguments_json != null and !collapse_tool_calls) group_breaks += 1;
-            continue;
+            // with no arguments is still an ordinary member of its group. When
+            // calls are collapsed, the summary row owns codemode too.
+            if (!collapse_tool_calls) {
+                if (isDrawableCodemodeDetail(detail)) group_breaks += 1;
+                continue;
+            }
         }
         const group_id = presentationGroupId(detail) orelse continue;
 
@@ -10826,7 +10837,7 @@ fn fillProjection(
                 const group_detail = detailForEntry(details, detail_indices, group_entry_id, stats);
                 // A message a wait's row took shows there (`joinWaitChain`).
                 if (isSubagentUpdateRow(group_detail) and projection.entry_actions.items[index] == .hide) continue;
-                switch (runRow(entries[index], group_detail, updates_run)) {
+                switch (runRow(entries[index], group_detail, updates_run, !collapse_tool_calls)) {
                     .joins => {},
                     .stays_out => {
                         if (first_left_out == null) first_left_out = index;

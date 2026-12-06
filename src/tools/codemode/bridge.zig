@@ -221,9 +221,14 @@ fn call(
     );
     if (nested_slot != null) publishNestedProgress(state, tool.name, args_summary, .running, 0, null);
     errdefer {
-        const failed_duration = nestedDurationMs(started_ms, io_mod.milliTimestamp());
-        state.finishNestedCall(arena, nested_slot, .cancelled, failed_duration, "cancelled", "");
-        publishNestedProgress(state, tool.name, args_summary, .cancelled, failed_duration, "cancelled");
+        // A nested exit already closed by admission or execution keeps its
+        // real outcome. Only a call a prompt cancellation or an allocation
+        // failure left open is closed as cancelled here.
+        if (state.nestedCallRunning(nested_slot)) {
+            const failed_duration = nestedDurationMs(started_ms, io_mod.milliTimestamp());
+            state.finishNestedCall(arena, nested_slot, .cancelled, failed_duration, "cancelled", "");
+            publishNestedProgress(state, tool.name, args_summary, .cancelled, failed_duration, "cancelled");
+        }
     }
 
     var check = ctx;

@@ -177,6 +177,23 @@ pub const ToolActivityState = struct {
         self.* = .{};
     }
 
+    /// Clears every row while keeping the finalized-turn fence monotonic. A
+    /// backgrounded command can still publish an old turn's lifecycle after a
+    /// session switch; without the fence that event would look like a new,
+    /// unknown identity and abort the app.
+    pub fn clearKeepingFence(self: *ToolActivityState, alloc: std.mem.Allocator) void {
+        var fence = @max(
+            self.finalized_turn_watermark,
+            self.batch_finalized_turn_watermark orelse 0,
+        );
+        var iterator = self.records.valueIterator();
+        while (iterator.next()) |record_ptr| fence = @max(fence, record_ptr.id.turn_id);
+        self.deinit(alloc);
+        // wasi reuses one turn id (`debug_trace.zig`), so raising its fence
+        // would reject live turns; every other target advances turn ids.
+        if (comptime @import("builtin").target.os.tag != .wasi) self.finalized_turn_watermark = fence;
+    }
+
     pub fn ensureRecordCapacity(
         self: *ToolActivityState,
         alloc: std.mem.Allocator,
@@ -567,6 +584,24 @@ test "tool activity start admission describes invalid and finalized identities" 
         .finalized => |fence| try std.testing.expectEqual(@as(u64, 1), fence),
         .accepted, .invalid_identity => return error.TestUnexpectedResult,
     }
+}
+
+test "clearing a transcript keeps the finalized turn fence" {
+    const alloc = std.testing.allocator;
+    var state: ToolActivityState = .{};
+    defer state.deinit(alloc);
+    state.finalized_turn_watermark = 4;
+    try state.ensureRecordCapacity(alloc);
+    const call_id = try alloc.dupe(u8, "old");
+    errdefer alloc.free(call_id);
+    const tool_name = try alloc.dupe(u8, "read_file");
+    errdefer alloc.free(tool_name);
+    const id = types.ToolLifecycleId{ .turn_id = 6, .call_id = call_id };
+    state.putOwnedRecord(id, tool_name, .read, 1, .authoritative);
+    state.clearKeepingFence(alloc);
+    try std.testing.expectEqual(@as(usize, 0), state.records.count());
+    try std.testing.expect(state.isFenced(6));
+    try std.testing.expect(!state.isFenced(7));
 }
 
 test "lifecycle transition reports focus changes from immutable snapshots" {

@@ -436,14 +436,20 @@ pub const Host = struct {
 
         const console_obj = c.JS_NewObject(ctx);
         if (c.JS_IsException(console_obj)) return error.BindingFailed;
-        const log_fn = c.JS_NewCFunction(ctx, consoleLogCallback, "log", 1);
-        if (c.JS_IsException(log_fn)) {
-            c.JS_FreeValue(ctx, console_obj);
-            return error.BindingFailed;
-        }
-        if (c.JS_SetPropertyStr(ctx, console_obj, "log", log_fn) < 0) {
-            c.JS_FreeValue(ctx, console_obj);
-            return error.BindingFailed;
+        // Every level writes one line to the same console stream with the
+        // same capture cap: the model reads one block regardless of method,
+        // and a script using console.warn is not silently dropping output.
+        const console_levels = [_][:0]const u8{ "log", "info", "warn", "error", "debug" };
+        for (console_levels) |level| {
+            const level_fn = c.JS_NewCFunction(ctx, consoleLogCallback, level.ptr, 1);
+            if (c.JS_IsException(level_fn)) {
+                c.JS_FreeValue(ctx, console_obj);
+                return error.BindingFailed;
+            }
+            if (c.JS_SetPropertyStr(ctx, console_obj, level.ptr, level_fn) < 0) {
+                c.JS_FreeValue(ctx, console_obj);
+                return error.BindingFailed;
+            }
         }
         if (c.JS_SetPropertyStr(ctx, global, "console", console_obj) < 0) return error.BindingFailed;
 
@@ -1513,6 +1519,25 @@ test "codemode console.log captures every argument" {
     defer result.deinit();
     try std.testing.expectEqualStrings("ok", result.value);
     try std.testing.expectEqualStrings("a 1 true\n\n", result.console);
+    try std.testing.expectEqualStrings("", result.text);
+}
+
+test "codemode console.info, warn, error, and debug write like console.log" {
+    var host = Host.init(std.testing.allocator, .{});
+    defer host.deinit();
+
+    var result = try host.eval(
+        \\console.info("i", 1);
+        \\console.warn({a: 1});
+        \\console.error("e");
+        \\console.debug();
+        \\"ok";
+    );
+    defer result.deinit();
+    try std.testing.expectEqualStrings("ok", result.value);
+    // Same joining, JSON rendering, trailing newline, and empty-call newline
+    // as console.log; one stream for every level.
+    try std.testing.expectEqualStrings("i 1\n{\"a\":1}\ne\n\n", result.console);
     try std.testing.expectEqualStrings("", result.text);
 }
 

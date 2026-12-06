@@ -6828,7 +6828,7 @@ pub const TranscriptRuntime = struct {
             debug_trace.logf("scroll", "session_scrollback_handoff_discard remaining_rows={d} reason=transcript_clear", .{pending.remaining_rows});
             self.pending_session_scrollback_handoff = null;
         }
-        self.notebook.lifecycle_state.deinit(alloc);
+        self.notebook.lifecycle_state.clearKeepingFence(alloc);
         self.notebook.worker_status.reset();
         self.clearToolDetails(alloc);
         return transcript_store.clearTranscript(self, alloc);
@@ -7319,8 +7319,14 @@ pub const TranscriptRuntime = struct {
                     has_stored_replay;
                 if (has_stored_copy and !replay_unavailable) {
                     if (detail.result) |old| {
+                        // The compact codemode card draws its own preview, and
+                        // the stored body is model-facing plumbing. Keep the
+                        // clean preview instead of dropping the body entirely.
+                        const keep_preview = std.mem.eql(u8, detail.tool_name, "codemode");
+                        const preview = if (keep_preview) result_store.storedPreview(old) orelse old else null;
+                        const kept = if (preview) |value| alloc.dupe(u8, value) catch null else null;
                         alloc.free(old);
-                        detail.result = null;
+                        detail.result = kept;
                     }
                 }
                 if (record.activity_kind == .command and
@@ -7728,7 +7734,10 @@ pub const TranscriptRuntime = struct {
         else
             null;
         defer if (projected_shell_result) |value| alloc.free(value);
-        const presentation_result = projected_shell_result orelse (result.display_output orelse result.output);
+        const codemode_preview = std.mem.eql(u8, call.name, "codemode") and
+            result.output_handle != null and result.preview != null;
+        const presentation_result = projected_shell_result orelse
+            (if (codemode_preview) result.preview.? else result.display_output orelse result.output);
         const check_found_command_ended = shell_command and
             try agent_tool_presentation.checkFoundCommandEnded(call, result.output);
         const command_artifact_handle = if (!deferred and

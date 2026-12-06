@@ -7418,7 +7418,7 @@ fn appendDetailContent(
     const has_body = has_semantic_arguments or
         clock != null or
         stored_result != null or
-        detail.result != null or
+        (detail.result != null and detail.result.?.len > 0) or
         command_block_index != null or
         active_partial or
         deferred_command_source;
@@ -7430,7 +7430,9 @@ fn appendDetailContent(
         if (detail.result_handle != null) if (stored_result) |stored_value| {
             var stored = stored_value;
             stored.owner_entry_id = detail.entry_id;
-            stored.line_prefix = detail_indent;
+            // A codemode card's body sits at two spaces, so its saved tail
+            // continues that column instead of the ordinary four-space detail.
+            stored.line_prefix = if (std.mem.eql(u8, detail.tool_name, "codemode")) "  " else detail_indent;
             try builder.appendStoredResult(stored);
         };
         return .{ .attached = true, .ends_with_newline = true };

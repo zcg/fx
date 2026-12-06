@@ -53,6 +53,10 @@ pub const Input = struct {
     }
 };
 
+const empty_script_message = "codemode script is empty. Provide JavaScript source; the first line may be `// @options: {\"timeout_ms\": N, \"max_output_tokens\": N}`.";
+const header_only_message = "codemode @options header is not followed by JavaScript. Put the script on the line after the header.";
+const misplaced_options_message = "codemode @options header must be the first non-empty line; found one after the script started. Move it to the top or remove it.";
+
 pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
     var args: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "codemode" };
     var parsed = args.parse(args_json) catch |err| return .{ .failure = try args.takeFailure(err) };
@@ -66,9 +70,17 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
 
     var options_violation: OptionsViolation = .{};
     const script_options = parseScriptOptions(script, &options_violation) catch |err| switch (err) {
-        error.Malformed => return .{ .failure = try ctx.allocator.dupe(u8, "codemode @options header is malformed. The first non-empty line must be `// @options: {\"timeout_ms\": N, \"max_output_tokens\": N}` holding valid JSON; unknown fields are ignored.") },
+        error.Malformed => return .{ .failure = try ctx.allocator.dupe(u8, "codemode @options header is malformed. The first non-empty line must be `// @options: {\"timeout_ms\": N, \"max_output_tokens\": N}` holding valid JSON; the only supported fields are timeout_ms and max_output_tokens.") },
         error.OutOfRange => return .{ .failure = try optionsOutOfRangeMessage(ctx.allocator, &options_violation) },
+        error.Misplaced => return .{ .failure = try ctx.allocator.dupe(u8, misplaced_options_message) },
+        error.UnknownField => return .{ .failure = try optionsUnknownFieldMessage(ctx.allocator, &options_violation) },
     };
+    // A script with no code never reaches the engine: pi rejects it, and an
+    // empty eval would report a success that ran nothing.
+    if (!scriptHasBody(script)) {
+        const message = if (std.mem.trim(u8, script, " \t\r\n").len == 0) empty_script_message else header_only_message;
+        return .{ .failure = try ctx.allocator.dupe(u8, message) };
+    }
     const effective = effectiveScriptOptions(script_options);
 
     const owned_script = try ctx.allocator.dupe(u8, script);
@@ -485,6 +497,54 @@ test "decode reports a missing script as a failure body" {
         .failure => |body| {
             defer allocator.free(body);
             try std.testing.expect(body.len > 0);
+        },
+    }
+}
+
+test "decode rejects an empty or header-only script with a correction" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { args: []const u8, expected: []const u8 }{
+        .{ .args = "{\"script\":\"   \\n\\t\"}", .expected = "codemode script is empty" },
+        .{ .args = "{\"script\":\"// @options: {\\\"timeout_ms\\\": 60000}\"}", .expected = "not followed by JavaScript" },
+    };
+    for (cases) |case| {
+        const decoded = try decode(.{ .allocator = allocator }, case.args);
+        switch (decoded) {
+            .input => |input| {
+                input.deinit(allocator);
+                return error.TestUnexpectedResult;
+            },
+            .failure => |body| {
+                defer allocator.free(body);
+                try std.testing.expect(std.mem.find(u8, body, case.expected) != null);
+            },
+        }
+    }
+}
+
+test "decode rejects a misplaced header and an unsupported field" {
+    const allocator = std.testing.allocator;
+    const misplaced = try decode(.{ .allocator = allocator }, "{\"script\":\"text(1);\\n// @options: {\\\"timeout_ms\\\": 60000}\"}");
+    switch (misplaced) {
+        .input => |input| {
+            input.deinit(allocator);
+            return error.TestUnexpectedResult;
+        },
+        .failure => |body| {
+            defer allocator.free(body);
+            try std.testing.expect(std.mem.find(u8, body, "must be the first non-empty line") != null);
+        },
+    }
+    const unknown = try decode(.{ .allocator = allocator }, "{\"script\":\"// @options: {\\\"timeout\\\": 1}\\ntext(1);\"}");
+    switch (unknown) {
+        .input => |input| {
+            input.deinit(allocator);
+            return error.TestUnexpectedResult;
+        },
+        .failure => |body| {
+            defer allocator.free(body);
+            try std.testing.expect(std.mem.find(u8, body, "\"timeout\"") != null);
+            try std.testing.expect(std.mem.find(u8, body, "timeout_ms and max_output_tokens") != null);
         },
     }
 }
@@ -939,32 +999,65 @@ const EffectiveOptions = struct {
     output_buffer_bytes: usize,
 };
 
-const OptionsParseError = error{ Malformed, OutOfRange };
+const OptionsParseError = error{ Malformed, OutOfRange, Misplaced, UnknownField };
 
 /// Parses the script-level @options header from the first non-empty line.
-/// A header anywhere else is ignored; a header line must hold a JSON object
-/// with integer timeout_ms and max_output_tokens, or the script is rejected.
+/// A header after any content line is rejected rather than read as a
+/// comment, so a budget the script declared can never be silently ignored.
+/// A header line must hold a JSON object with integer timeout_ms and
+/// max_output_tokens, or the script is rejected.
 fn parseScriptOptions(
     script: []const u8,
     violation: ?*OptionsViolation,
 ) OptionsParseError!ScriptOptions {
+    var options: ScriptOptions = .{};
+    var header_seen = false;
+    var content_seen = false;
     var rest = script;
     while (rest.len > 0) {
         const line_end = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
         const line = std.mem.trimStart(u8, rest[0..line_end], " \t\r");
         if (line.len > 0) {
-            if (!std.mem.startsWith(u8, line, options_header_prefix)) return .{};
-            return parseOptionsHeader(line[options_header_prefix.len..], violation);
+            if (std.mem.startsWith(u8, line, options_header_prefix)) {
+                if (content_seen or header_seen) return error.Misplaced;
+                options = try parseOptionsHeader(line[options_header_prefix.len..], violation);
+                header_seen = true;
+            } else {
+                content_seen = true;
+            }
         }
         rest = rest[if (line_end < rest.len) line_end + 1 else rest.len..];
     }
-    return .{};
+    return options;
+}
+
+/// Whether the script carries any line other than leading blank lines and
+/// the optional first-line @options header. An empty script, or one that is
+/// only a header, never reaches the engine: it has nothing to run, and the
+/// model gets the correction instead of an empty success.
+fn scriptHasBody(script: []const u8) bool {
+    var header_seen = false;
+    var rest = script;
+    while (rest.len > 0) {
+        const line_end = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
+        const line = std.mem.trimStart(u8, rest[0..line_end], " \t\r");
+        if (line.len > 0) {
+            if (!header_seen and std.mem.startsWith(u8, line, options_header_prefix)) {
+                header_seen = true;
+            } else {
+                return true;
+            }
+        }
+        rest = rest[if (line_end < rest.len) line_end + 1 else rest.len..];
+    }
+    return false;
 }
 
 /// Parses the JSON payload after the `// @options:` prefix. Malformed JSON,
 /// an empty payload, or a non-integer field value rejects the script;
 /// timeout_ms outside [1000, 300000] and max_output_tokens of 0 do too.
-/// Unknown fields are ignored; missing fields stay null.
+/// An unsupported field is rejected with its name, so a typo cannot leave
+/// the script on a budget the model did not intend; missing fields stay null.
 fn parseOptionsHeader(
     json_text_in: []const u8,
     violation: ?*OptionsViolation,
@@ -986,6 +1079,11 @@ fn parseOptionsHeader(
             options.timeout_ms = try optionsInteger(value, key, violation);
         } else if (std.mem.eql(u8, key, "max_output_tokens")) {
             options.max_output_tokens = try optionsInteger(value, key, violation);
+        } else {
+            // The field name travels in the violation buffer; the message is
+            // composed after the parse arena dies.
+            if (violation) |buffer| buffer.set(key);
+            return error.UnknownField;
         }
     }
     if (options.timeout_ms) |timeout_ms| {
@@ -1043,6 +1141,20 @@ fn optionsOutOfRangeMessage(alloc: Allocator, violation: *const OptionsViolation
         return alloc.print(range ++ " (received {s}). A valid header line is: // @options: {{\"timeout_ms\": {d}}}", .{ bounds[0], bounds[1], violation.text, host_mod.max_options_timeout_ms });
     }
     return alloc.print(range ++ " (received {s}). A valid header line is: // @options: {{\"max_output_tokens\": {d}}}", .{ bounds[0], bounds[1], violation.text, host_mod.max_options_output_tokens });
+}
+
+/// The model-visible text for an unsupported @options field. The field name
+/// comes from the violation buffer and is echoed, so a typo such as
+/// "timeout" is visible next to the two fields that are accepted.
+fn optionsUnknownFieldMessage(alloc: Allocator, violation: *const OptionsViolation) Allocator.Error![]u8 {
+    const supported = "timeout_ms and max_output_tokens";
+    if (violation.text.len == 0) {
+        return alloc.print("codemode @options has an unsupported field; the supported fields are {s}.", .{supported});
+    }
+    return alloc.print(
+        "codemode @options has an unsupported field \"{s}\"; the supported fields are {s}. Remove it or fix its spelling.",
+        .{ violation.text, supported },
+    );
 }
 
 /// The model-visible text for a missing or mistyped top-level "script"
@@ -1104,9 +1216,45 @@ test "parseScriptOptions reads a first-line header" {
     try std.testing.expectEqual(@as(?u64, 4096), opts.max_output_tokens);
 }
 
-test "parseScriptOptions ignores a header past the first non-empty line" {
-    const opts = try parseScriptOptions("console.log(1);\n// @options: {\"timeout_ms\": 60000}", null);
-    try std.testing.expectEqual(@as(?u64, null), opts.timeout_ms);
+test "parseScriptOptions rejects a header after the script starts" {
+    // pi rejects an options line that is not the first line; otherwise the
+    // declared budget silently does nothing.
+    try std.testing.expectError(
+        error.Misplaced,
+        parseScriptOptions("console.log(1);\n// @options: {\"timeout_ms\": 60000}", null),
+    );
+    try std.testing.expectError(
+        error.Misplaced,
+        parseScriptOptions("// @options: {\"timeout_ms\": 60000}\n// @options: {\"timeout_ms\": 90000}\ntext(\"hi\");", null),
+    );
+    // Leading blank lines are still fine: the header is the first non-empty
+    // line, which is what the message and the docs say.
+    const opts = try parseScriptOptions("\n \n// @options: {\"timeout_ms\": 60000}\ntext(\"hi\");", null);
+    try std.testing.expectEqual(@as(?u64, 60000), opts.timeout_ms);
+}
+
+test "parseScriptOptions rejects an unsupported field and names it" {
+    var violation: OptionsViolation = .{};
+    try std.testing.expectError(
+        error.UnknownField,
+        parseScriptOptions("// @options: {\"timeout\": 60000}\ntext(\"hi\");", &violation),
+    );
+    try std.testing.expectEqualStrings("timeout", violation.text);
+    // A supported field next to an unsupported one is still rejected, so a
+    // half-typoed header never runs with the half that parsed.
+    try std.testing.expectError(
+        error.UnknownField,
+        parseScriptOptions("// @options: {\"timeout_ms\": 60000, \"max_tokens\": 10}\ntext(\"hi\");", null),
+    );
+}
+
+test "scriptHasBody rejects empty, whitespace, and header-only scripts" {
+    try std.testing.expect(!scriptHasBody(""));
+    try std.testing.expect(!scriptHasBody("  \n\t\r\n"));
+    try std.testing.expect(!scriptHasBody("// @options: {\"timeout_ms\": 60000}"));
+    try std.testing.expect(!scriptHasBody("// @options: {\"timeout_ms\": 60000}\n  \n"));
+    try std.testing.expect(scriptHasBody("// @options: {\"timeout_ms\": 60000}\ntext(\"hi\");"));
+    try std.testing.expect(scriptHasBody("text(\"hi\");"));
 }
 
 test "parseScriptOptions falls back to defaults without a header" {

@@ -977,9 +977,12 @@ fn emitMcpProgress(raw_context: *anyopaque, progress: tool_mcp_runtime.Progress)
             return;
         }
     }
+    // A nested call carries no lifecycle id. Without a row to attach to, the
+    // command-output fallback would append its text to an unrelated open block.
+    const lifecycle_id = bridge.ctx.output_chunk_lifecycle_id orelse return;
     bridge.ctx.on_output_chunk(
         bridge.ctx.output_chunk_ctx,
-        bridge.ctx.output_chunk_lifecycle_id,
+        lifecycle_id,
         .stdout,
         text,
     ) catch |err| {
@@ -2170,6 +2173,11 @@ pub const CodemodeHostState = struct {
         record.duration_ms = duration_ms;
         NestedCallRecord.writeSummary(alloc, &record.error_bytes, &record.error_len, error_text orelse "");
         self.nested_output_excerpt.set(record.name, outcome, duration_ms, output_text orelse "");
+    }
+
+    pub fn nestedCallRunning(self: *const CodemodeHostState, slot: ?usize) bool {
+        const index = slot orelse return false;
+        return index < self.nested_call_count and self.nested_calls[index].outcome == .running;
     }
 
     pub fn nestedCallCount(self: *const CodemodeHostState) usize {

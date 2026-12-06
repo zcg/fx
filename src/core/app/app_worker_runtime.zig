@@ -1834,10 +1834,20 @@ pub fn Runtime(comptime App: type) type {
                 .provisional, .authoritative_started, .progress => true,
                 .terminal, .turn_finished => false,
             };
-            const transition = try presenter.apply(
+            const transition = presenter.apply(
                 app.alloc,
                 lifecycle,
-            );
+            ) catch |err| switch (err) {
+                // A projection never owns process lifetime. A lifecycle that
+                // cannot be placed (an old background call after a transcript
+                // clear, or a future producer that skipped admission) is
+                // dropped with a trace instead of aborting the session.
+                error.UnknownToolLifecycleIdentity => {
+                    debug_trace.logf("worker", "dropped unplaceable tool lifecycle kind={s}", .{@tagName(lifecycle)});
+                    return;
+                },
+                else => return err,
+            };
             if (comptime @hasField(App, "program_status")) {
                 if (lifecycle == .turn_finished and !offScreen(app, agent)) app.program_status.noteTurnFinished(lifecycle.turn_finished.outcome);
             }
