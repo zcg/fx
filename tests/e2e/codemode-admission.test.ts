@@ -976,16 +976,12 @@ test("run_script rejects interpreter option fields at normalization", async () =
   }
 }, TIMEOUT);
 
-test("run_script is hidden while the derived gate is closed", async () => {
+test("run_script is listed on the permanent derived surface", async () => {
   const root = createIsolatedRoot();
   const script =
     `var list = tools.list();` +
     `var names = list.map(t => t.name);` +
-    `var callErr = "";` +
-    `try { await tools.call("run_script", JSON.stringify({` +
-    `language: 'python', code: '1' }));` +
-    `} catch (e) { callErr = String(e.message || e); }` +
-    `text(JSON.stringify({ names: names.join(","), callErr: callErr }));`;
+    `text(JSON.stringify({ names: names.join(",") }));`;
   const gateway = startGateway([
     fakeGatewayToolCall("gate-closed-1", "codemode", { script }),
     fakeGatewayFinalText("GATE_CLOSED_DONE"),
@@ -999,9 +995,20 @@ test("run_script is hidden while the derived gate is closed", async () => {
     const body = stripNestedCallSummary(
       toolResultText(gateway.requests[1]!.body, "gate-closed-1"),
     );
-    const report = JSON.parse(body) as { names: string; callErr: string };
-    expect(report.names).toBe("glob_files,grep_files,read_file,read_tool_result,run_command");
-    expect(report.callErr).toContain("unknown codemode tool: run_script");
+    const report = JSON.parse(body) as { names: string };
+    expect(report.names.split(",")).toEqual(expect.arrayContaining([
+      "glob_files",
+      "grep_files",
+      "read_file",
+      "write_file",
+      "edit_file",
+      "web_fetch",
+      "ask_user_question",
+      "vision",
+      "read_tool_result",
+      "run_command",
+      "run_script",
+    ]));
   } finally {
     rmSync(root.workspace, { recursive: true, force: true });
   }
