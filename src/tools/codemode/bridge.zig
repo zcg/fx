@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const bindings = @import("bindings.zig");
 const shell = @import("shell.zig");
 const sort_utils = @import("../../core/shared/sort_utils.zig");
@@ -12,6 +13,7 @@ const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const model_tool_schema = @import("../../core/tooling/model_tool_schema.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
+const windows_shell = @import("../../core/shared/windows_shell.zig");
 const host_mod = @import("host.zig");
 
 // Test-only fixture imports (plan v2 groups 5-8): the minimal runtime
@@ -114,7 +116,8 @@ fn call(
     state.nested_argument_error.clear();
     const canonical = try canonicalNestedCall(arena, tool, args_json, .{
         .workspace_root = ctx.workspace_root,
-        .interpreter = ctx.codemode_python orelse "python3",
+        .interpreter = try resolveInterpreter(arena, ctx.codemode_python),
+        .shell = try detectCommandShell(arena),
     }, &script_temp_dir, &state.nested_argument_error);
     const nested_call: types.ToolCall = .{
         .id = nested_id,
@@ -348,16 +351,26 @@ fn wrapPrimaryParameter(arena: std.mem.Allocator, name: []const u8, field: []con
     return .{ .name = name, .arguments_json = try out.toOwnedSlice() };
 }
 
+/// The shell family a run_script command line is written for. A POSIX
+/// `CTX_FILE=... cmd` prefix fails in cmd and PowerShell, and their own
+/// assignment forms are wrong in a POSIX shell, so the bridge writes the
+/// prefix and the quoting per family.
+pub const CommandShell = enum { posix, cmd, powershell };
+
 /// Inputs canonicalNestedCall needs only for run_script: the workspace
-/// root the `file` argument resolves against, and the base directory for
-/// the fx-written temp files. Tests inject temp_base; production leaves it
-/// empty and the TMPDIR environment decides.
+/// root the `file` argument resolves against, the base directory for the
+/// fx-written temp files, and the shell family the command line targets.
+/// Tests inject temp_base and keep the POSIX shell; production leaves
+/// temp_base empty and detects the shell it will run under.
 pub const RunScriptEnv = struct {
     workspace_root: []const u8 = "",
     temp_base: []const u8 = "",
-    /// The python interpreter token, from the profile setting
-    /// experimental.codemode_python. Defaults to python3; the caller quotes it
-    /// for the shell command line, so a path with spaces keeps the argv shape.
+    shell: CommandShell = .posix,
+    /// The python interpreter command, from the profile setting
+    /// experimental.codemode_python. One program path (spaces allowed) or
+    /// several words such as `py -3`; each word is quoted for the shell
+    /// command line, so a path with spaces keeps the argv shape. Production
+    /// resolves the platform default through resolveInterpreter.
     interpreter: []const u8 = "python3",
 };
 
@@ -376,6 +389,12 @@ fn parseRunScriptLanguage(value: []const u8) ?RunScriptLanguage {
 /// context, but the bridge still bounds its own memory: 1MiB matches the
 /// script shell budget in shell.zig.
 pub const run_script_max_ctx_file_bytes: usize = 1024 * 1024;
+
+/// The whole inline `-c` command must fit the shell that runs it. cmd.exe
+/// stops at 8191 bytes, so Windows keeps a conservative 6000; POSIX shells
+/// allow far more. A python body over the cap is rejected rather than handed
+/// to the reviewer as an opaque file path.
+const max_inline_python_command_bytes: usize = if (builtin.target.os.tag == .windows) 6000 else 32 * 1024;
 
 const run_script_temp_prefix = "fx-run-script-";
 
@@ -409,7 +428,7 @@ fn makeRunScriptTempDir(arena: std.mem.Allocator, temp_base: []const u8) ![]cons
     var suffix: [8]u8 = undefined;
     io_mod.getIo().random(&suffix);
     const hex = std.fmt.bytesToHex(suffix, .lower);
-    const base = if (temp_base.len > 0) temp_base else io_mod.getenv("TMPDIR") orelse "/tmp";
+    const base = if (temp_base.len > 0) temp_base else try io_mod.tempDir(arena);
     const dir_path = try std.Io.Dir.path.join(arena, &.{ base, try arena.print("{s}{s}", .{ run_script_temp_prefix, &hex }) });
     std.Io.Dir.cwd().createDir(io_mod.getIo(), dir_path, io_mod.permissionsForMode(0o700)) catch |err| switch (err) {
         error.PathAlreadyExists => return error.RunScriptTempUnavailable,
@@ -432,6 +451,24 @@ fn writeRunScriptFile(
     try file.writeStreamingAll(io_mod.getIo(), content);
 }
 
+/// Whether `candidate` is `root` or sits below it. Windows compares case
+/// insensitively and accepts either separator, because a real path there can
+/// come back with a different case or a forward-slash spelling than the root
+/// realpath returned.
+fn pathInside(root_in: []const u8, candidate: []const u8) bool {
+    const root = std.mem.trimEnd(u8, root_in, "/\\");
+    if (candidate.len < root.len) return false;
+    const fold = comptime builtin.target.os.tag == .windows;
+    for (root, candidate[0..root.len]) |a, b| {
+        const left = if (fold) std.ascii.toLower(a) else a;
+        const right = if (fold) std.ascii.toLower(b) else b;
+        if (left != right) return false;
+    }
+    if (candidate.len == root.len) return true;
+    const next = candidate[root.len];
+    return next == '/' or next == '\\';
+}
+
 /// Resolves the run_script `file` argument against the workspace root and
 /// refuses anything that resolves outside it, so a script cannot be pointed
 /// at an arbitrary host path through a traversal escape. The script reads
@@ -449,11 +486,15 @@ fn resolveRunScriptFile(
         return rejectArgument(arena, error_out, "run_script field \"file\" has no readable workspace root", .{});
     const candidate = std.Io.Dir.path.resolveAlloc(arena, &.{ root_real, file_param }) catch
         return rejectArgument(arena, error_out, "run_script field \"file\" does not name a readable workspace file", .{});
+    // The containment check comes before readability: an outside path is
+    // refused as an escape even when it does not exist, and never reveals
+    // whether a host path exists.
+    if (!pathInside(root_real, candidate)) {
+        return rejectArgument(arena, error_out, "run_script field \"file\" must stay inside the workspace", .{});
+    }
     const real = io_mod.realpathAlloc(arena, candidate) catch
         return rejectArgument(arena, error_out, "run_script field \"file\" does not name a readable workspace file", .{});
-    const inside = std.mem.eql(u8, real, root_real) or
-        (real.len > root_real.len and real[root_real.len] == '/' and std.mem.startsWith(u8, real, root_real));
-    if (!inside) return rejectArgument(arena, error_out, "run_script field \"file\" must stay inside the workspace", .{});
+    if (!pathInside(root_real, real)) return rejectArgument(arena, error_out, "run_script field \"file\" must stay inside the workspace", .{});
     return real;
 }
 
@@ -486,6 +527,126 @@ fn clampRunScriptTimeout(requested: i64) u64 {
     return @intCast(std.math.clamp(requested, min, max));
 }
 
+/// The shell family the command will run under. POSIX hosts, and Windows
+/// hosts whose preferred shell is Git Bash, write the POSIX form; cmd.exe and
+/// PowerShell each need their own assignment form and quoting.
+fn detectCommandShell(alloc: std.mem.Allocator) !CommandShell {
+    if (comptime builtin.target.os.tag == .windows) {
+        const detected = (try windows_shell.detectPreferred(alloc, null)) orelse return .powershell;
+        defer alloc.free(detected.path);
+        return switch (detected.kind) {
+            .git_bash => .posix,
+            .cmd => .cmd,
+            .pwsh => .powershell,
+        };
+    }
+    return .posix;
+}
+
+/// Quotes one path for the shell family: a POSIX shell keeps the single-quote
+/// form, cmd.exe doubles quotes inside double quotes, and PowerShell doubles
+/// single quotes inside single quotes.
+fn quoteForShell(alloc: std.mem.Allocator, family: CommandShell, path: []const u8) ![]const u8 {
+    return switch (family) {
+        .posix => quoteShellPath(alloc, path),
+        .cmd => quoteCmdPath(alloc, path),
+        .powershell => quotePowerShellPath(alloc, path),
+    };
+}
+
+fn quoteCmdPath(alloc: std.mem.Allocator, path: []const u8) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    try out.writer.writeByte('"');
+    for (path) |c| {
+        if (c == '"') try out.writer.writeByte('"');
+        try out.writer.writeByte(c);
+    }
+    try out.writer.writeByte('"');
+    return out.toOwnedSlice();
+}
+
+fn quotePowerShellPath(alloc: std.mem.Allocator, path: []const u8) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    try out.writer.writeByte('\'');
+    for (path) |c| {
+        if (c == '\'') try out.writer.writeByte('\'');
+        try out.writer.writeByte(c);
+    }
+    try out.writer.writeByte('\'');
+    return out.toOwnedSlice();
+}
+
+/// Writes the CTX_FILE assignment for the shell family, ahead of the command
+/// it applies to. cmd and PowerShell wrap their assignment so the path never
+/// reaches their parsing unquoted.
+fn writeCtxPrefix(alloc: std.mem.Allocator, out: *std.Io.Writer, family: CommandShell, ctx_path: ?[]const u8) !void {
+    const path = ctx_path orelse return;
+    switch (family) {
+        .posix => try out.print("CTX_FILE={s} ", .{try quoteShellPath(alloc, path)}),
+        .cmd => try out.print("set \"CTX_FILE={s}\" && ", .{path}),
+        .powershell => try out.print("$env:CTX_FILE={s}; ", .{try quotePowerShellPath(alloc, path)}),
+    }
+}
+
+/// The python command run_script starts. The profile setting wins verbatim.
+/// Without it Windows finds a real launcher on PATH before falling back to
+/// `python3`: the Microsoft Store ships a zero-byte execution alias under that
+/// name, so `python` and the `py` launcher are tried first. POSIX keeps
+/// `python3`.
+fn resolveInterpreter(alloc: std.mem.Allocator, configured: ?[]const u8) ![]const u8 {
+    if (configured) |value| {
+        const trimmed = std.mem.trim(u8, value, &std.ascii.whitespace);
+        if (trimmed.len != 0) return alloc.dupe(u8, trimmed);
+    }
+    if (comptime builtin.target.os.tag == .windows) {
+        if (try findRealProgram(alloc, "python")) |found| return found;
+        if (try findRealProgram(alloc, "py")) |found| {
+            defer alloc.free(found);
+            return alloc.print("{s} -3", .{found});
+        }
+        if (try findRealProgram(alloc, "python3")) |found| return found;
+    }
+    return alloc.dupe(u8, "python3");
+}
+
+/// A program from PATH that is a real file, not the zero-byte reparse point
+/// Windows ships for a Store app that is not installed.
+fn findRealProgram(alloc: std.mem.Allocator, name: []const u8) !?[]u8 {
+    const found = (try windows_shell.findProgram(alloc, name)) orelse return null;
+    var file = std.Io.Dir.cwd().openFile(io_mod.getIo(), found, .{}) catch {
+        alloc.free(found);
+        return null;
+    };
+    defer file.close(io_mod.getIo());
+    const stat = file.stat(io_mod.getIo()) catch {
+        alloc.free(found);
+        return null;
+    };
+    if (stat.size == 0) {
+        alloc.free(found);
+        return null;
+    }
+    return found;
+}
+
+/// Appends the interpreter command, quoting each word for the shell family. A
+/// value holding a path separator is one program path even when it holds
+/// spaces; a value without one is split into words so `py -3` stays two argv
+/// tokens.
+fn appendInterpreterCommand(alloc: std.mem.Allocator, out: *std.Io.Writer, command: []const u8, family: CommandShell) !void {
+    if (std.mem.findAny(u8, command, "/\\") != null) {
+        try out.writeAll(try quoteForShell(alloc, family, command));
+        return;
+    }
+    var words = std.mem.tokenizeAny(u8, command, &std.ascii.whitespace);
+    var first = true;
+    while (words.next()) |word| {
+        if (!first) try out.writeByte(' ');
+        try out.writeAll(try quoteForShell(alloc, family, word));
+        first = false;
+    }
+}
+
 /// Normalizes one run_script call onto the registered shell tool's
 /// `action:"run"` form. The interpreter token comes from the profile
 /// (default python3), the python script body and any CTX_FILE copy are written
@@ -497,6 +658,10 @@ fn clampRunScriptTimeout(requested: i64) u64 {
 /// the normalization layer, before admission and before the shell decode.
 /// The action goes first so the bytes match a direct model call that names
 /// the same action and command.
+///
+/// The command line is written for the shell family in `env.shell`: a POSIX
+/// shell takes `CTX_FILE=... cmd`, cmd.exe takes `set "CTX_FILE=..." && cmd`,
+/// and PowerShell takes `$env:CTX_FILE='...'; cmd`.
 fn canonicalRunScript(
     arena: std.mem.Allocator,
     args_json: []const u8,
@@ -578,23 +743,34 @@ fn canonicalRunScript(
 
     var command: []const u8 = undefined;
     switch (language) {
-        .shell => command = if (ctx_path) |path|
-            try arena.print("CTX_FILE={s} {s}", .{ try quoteShellPath(arena, path), code_value.string })
-        else
-            code_value.string,
+        .shell => {
+            var out: std.Io.Writer.Allocating = .init(arena);
+            try writeCtxPrefix(arena, &out.writer, env.shell, ctx_path);
+            try out.writer.writeAll(code_value.string);
+            command = try out.toOwnedSlice();
+        },
         .python => {
-            // One per-call directory serves both the script body and the
-            // CTX_FILE copy.
-            if (temp_dir == null) {
-                temp_dir = try makeRunScriptTempDir(arena, env.temp_base);
-                if (temp_dir_out) |out| out.* = temp_dir.?;
+            // The body rides on the command line so the permission reviewer
+            // reads exactly what the interpreter is asked to run, instead of
+            // an opaque path to a file it never sees.
+            var out: std.Io.Writer.Allocating = .init(arena);
+            try writeCtxPrefix(arena, &out.writer, env.shell, ctx_path);
+            // PowerShell runs a quoted program path through the call
+            // operator; cmd and POSIX start the quoted word directly.
+            if (env.shell == .powershell) try out.writer.writeAll("& ");
+            try appendInterpreterCommand(arena, &out.writer, env.interpreter, env.shell);
+            try out.writer.writeAll(" -c ");
+            try out.writer.writeAll(try quoteForShell(arena, env.shell, code_value.string));
+            const built = try out.toOwnedSlice();
+            if (built.len > max_inline_python_command_bytes) {
+                return rejectArgument(
+                    arena,
+                    error_out,
+                    "run_script python code is too long for an inline -c command: the quoted command is {d} bytes and the cap is {d}; write the code with write_file and run that file as language \"shell\"",
+                    .{ built.len, max_inline_python_command_bytes },
+                );
             }
-            try writeRunScriptFile(arena, temp_dir.?, "script.py", code_value.string);
-            const script_path = try std.Io.Dir.path.join(arena, &.{ temp_dir.?, "script.py" });
-            command = if (ctx_path) |path|
-                try arena.print("CTX_FILE={s} {s} {s}", .{ try quoteShellPath(arena, path), try quoteShellPath(arena, env.interpreter), try quoteShellPath(arena, script_path) })
-            else
-                try arena.print("{s} {s}", .{ try quoteShellPath(arena, env.interpreter), try quoteShellPath(arena, script_path) });
+            command = built;
         },
     }
 
@@ -647,7 +823,7 @@ const run_script_properties = [_]model_tool_schema.Property{
 };
 pub const run_script_model_schema = model_tool_schema.FunctionSchema{
     .name = "run_script",
-    .description = "Run code with an fx-picked interpreter. python: fx temp file run via python3. shell: the command line.",
+    .description = "Run code with an fx-picked interpreter. python: the body runs inline via python3 -c. shell: the command line.",
     .input_schema = model_tool_schema.ObjectSchema.pack(.{
         .properties = &run_script_properties,
         .required = &.{ "language", "code" },
@@ -968,7 +1144,7 @@ test "run_script file rejections name the constraint" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const ws_root = try arena.print("/tmp/fx-run-script-detail-ws-{d}", .{io_mod.nanoTimestamp()});
+    const ws_root = try testTempBase(arena, "fx-run-script-detail-ws");
     try std.Io.Dir.cwd().createDirPath(io_mod.getIo(), ws_root);
     defer std.Io.Dir.cwd().deleteTree(io_mod.getIo(), ws_root) catch {};
     const env = RunScriptEnv{ .workspace_root = ws_root, .temp_base = ws_root };
@@ -1019,43 +1195,42 @@ test "other whitelisted tools keep their exact arguments" {
 
 // --- run_script tests (T-20) ---
 
-test "run_script python canonicalizes to a fixed python3 argv through a fx temp script" {
+/// A fresh directory name under the platform temp dir, so a test never
+/// depends on `/tmp` existing (it does not on Windows).
+fn testTempBase(arena: std.mem.Allocator, prefix: []const u8) ![]const u8 {
+    const base = try io_mod.tempDir(arena);
+    return arena.print("{s}{c}{s}-{d}", .{ base, std.Io.Dir.path.sep, prefix, io_mod.nanoTimestamp() });
+}
+
+test "run_script python canonicalizes to an inline python3 -c command" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const temp_base = try arena.print("/tmp/fx-run-script-test-{d}", .{io_mod.nanoTimestamp()});
+    const temp_base = try testTempBase(arena, "fx-run-script-test");
     try std.Io.Dir.cwd().createDirPath(io_mod.getIo(), temp_base);
     defer std.Io.Dir.cwd().deleteTree(io_mod.getIo(), temp_base) catch {};
     var temp_dir: ?[]const u8 = null;
     const canonical = try canonicalNestedCall(
         arena,
         .{ .name = "run_script" },
-        "{\"language\":\"python\",\"code\":\"print('hi')\"}",
+        "{\"language\":\"python\",\"code\":\"print(42)\"}",
         .{ .workspace_root = temp_base, .temp_base = temp_base },
         &temp_dir,
         null,
     );
     try std.testing.expectEqualStrings("shell", canonical.name);
-    // argv is always exactly python3 plus the fx-written temp script path;
-    // model text never becomes an argv token.
-    try std.testing.expect(std.mem.startsWith(u8, canonical.arguments_json, "{\"action\":\"run\",\"command\":\"python3 "));
-    try std.testing.expect(std.mem.endsWith(u8, canonical.arguments_json, "/script.py\"}"));
-    // The temp dir is recorded for the caller's cleanup, and the fx-written
-    // script file carries the code verbatim.
-    const dir = temp_dir.?;
-    try std.testing.expect(std.mem.startsWith(u8, dir, temp_base));
-    const script_path = try std.Io.Dir.path.join(arena, &.{ dir, "script.py" });
-    var file = try std.Io.Dir.cwd().openFile(io_mod.getIo(), script_path, .{});
-    defer file.close(io_mod.getIo());
-    const content = try io_mod.readFileToEnd(arena, &file, 4096);
-    try std.testing.expectEqualStrings("print('hi')", content);
+    // The body rides inline, so the reviewer reads the code rather than an
+    // opaque temp path, and no temp dir is created without a CTX_FILE copy.
+    try std.testing.expect(std.mem.startsWith(u8, canonical.arguments_json, "{\"action\":\"run\",\"command\":\"python3 -c "));
+    try std.testing.expect(std.mem.find(u8, canonical.arguments_json, "print(42)") != null);
+    try std.testing.expect(temp_dir == null);
 }
 
 test "run_script file param copies a workspace file and prefixes CTX_FILE" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const ws_root = try arena.print("/tmp/fx-run-script-ws-{d}", .{io_mod.nanoTimestamp()});
+    const ws_root = try testTempBase(arena, "fx-run-script-ws");
     try std.Io.Dir.cwd().createDirPath(io_mod.getIo(), ws_root);
     defer std.Io.Dir.cwd().deleteTree(io_mod.getIo(), ws_root) catch {};
     const temp_base = try std.Io.Dir.path.join(arena, &.{ ws_root, "tmp" });
@@ -1077,11 +1252,11 @@ test "run_script file param copies a workspace file and prefixes CTX_FILE" {
     );
     try std.testing.expectEqualStrings("shell", canonical.name);
     try std.testing.expect(std.mem.startsWith(u8, canonical.arguments_json, "{\"action\":\"run\",\"command\":\"CTX_FILE="));
-    try std.testing.expect(std.mem.indexOf(u8, canonical.arguments_json, " python3 ") != null);
-    try std.testing.expect(std.mem.endsWith(u8, canonical.arguments_json, "/script.py\"}"));
-    // The copy carries the workspace file's content; the source path never
-    // appears in the command.
-    const ctx_path = try std.Io.Dir.path.join(arena, &.{ temp_dir.?, "ctx_file" });
+    // The body rides inline after the CTX_FILE assignment.
+    try std.testing.expect(std.mem.indexOf(u8, canonical.arguments_json, " python3 -c ") != null);
+    // The CTX_FILE copy is the only fx-written temp file now.
+    const dir = temp_dir.?;
+    const ctx_path = try std.Io.Dir.path.join(arena, &.{ dir, "ctx_file" });
     var file = try std.Io.Dir.cwd().openFile(io_mod.getIo(), ctx_path, .{});
     defer file.close(io_mod.getIo());
     const content = try io_mod.readFileToEnd(arena, &file, 4096);
@@ -1093,7 +1268,7 @@ test "run_script file param refuses traversal outside the workspace" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const ws_root = try arena.print("/tmp/fx-run-script-trav-{d}", .{io_mod.nanoTimestamp()});
+    const ws_root = try testTempBase(arena, "fx-run-script-trav");
     try std.Io.Dir.cwd().createDirPath(io_mod.getIo(), ws_root);
     defer std.Io.Dir.cwd().deleteTree(io_mod.getIo(), ws_root) catch {};
     try std.testing.expectError(
@@ -1113,7 +1288,7 @@ test "run_script file param refuses a missing file" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const ws_root = try arena.print("/tmp/fx-run-script-missing-{d}", .{io_mod.nanoTimestamp()});
+    const ws_root = try testTempBase(arena, "fx-run-script-missing");
     try std.Io.Dir.cwd().createDirPath(io_mod.getIo(), ws_root);
     defer std.Io.Dir.cwd().deleteTree(io_mod.getIo(), ws_root) catch {};
     try std.testing.expectError(
@@ -1196,7 +1371,7 @@ test "a failed run_script call leaves no temp dir behind" {
     }
     // call() leaves temp_base empty in production, so the base is the same
     // one makeRunScriptTempDir resolves: TMPDIR or /tmp.
-    const temp_base = if (io_mod.getenv("TMPDIR")) |t| (if (t.len > 0) t else "/tmp") else "/tmp";
+    const temp_base = try io_mod.tempDir(arena);
     var before: std.StringHashMap(void) = .init(allocator);
     defer {
         var key_it = before.keyIterator();
@@ -1715,7 +1890,7 @@ const TestCodemodeRuntime = struct {
 
     fn context(self: *TestCodemodeRuntime) tool_runtime.Context {
         return .{
-            .workspace_root = "/tmp",
+            .workspace_root = ".",
             .ignored_list_entries = &.{},
             .max_list_entries = 100,
             .max_read_file_bytes = 64 * 1024,
@@ -1748,14 +1923,14 @@ test "run_script python uses the configured interpreter and quotes a space path"
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const temp_base = try arena.print("/tmp/fx-run-script-interp-{d}", .{io_mod.nanoTimestamp()});
+    const temp_base = try testTempBase(arena, "fx-run-script-interp");
     try std.Io.Dir.cwd().createDirPath(io_mod.getIo(), temp_base);
     defer std.Io.Dir.cwd().deleteTree(io_mod.getIo(), temp_base) catch {};
     var temp_dir: ?[]const u8 = null;
     const canonical = try canonicalNestedCall(
         arena,
         .{ .name = "run_script" },
-        "{\"language\":\"python\",\"code\":\"print('hi')\"}",
+        "{\"language\":\"python\",\"code\":\"print(42)\"}",
         .{
             .workspace_root = temp_base,
             .temp_base = temp_base,
@@ -1765,12 +1940,88 @@ test "run_script python uses the configured interpreter and quotes a space path"
         null,
     );
     try std.testing.expectEqualStrings("shell", canonical.name);
-    // The configured interpreter is the argv token, single-quoted because the
-    // path holds a space; the fx-written temp script stays the second token.
+    // The configured interpreter is the program word, single-quoted because
+    // the path holds a space; the body follows its -c flag inline.
     try std.testing.expect(std.mem.startsWith(
         u8,
         canonical.arguments_json,
-        "{\"action\":\"run\",\"command\":\"'/Users/example/my interpreters/bin/python3' ",
+        "{\"action\":\"run\",\"command\":\"'/Users/example/my interpreters/bin/python3' -c ",
     ));
-    try std.testing.expect(std.mem.endsWith(u8, canonical.arguments_json, "/script.py\"}"));
+    try std.testing.expect(std.mem.find(u8, canonical.arguments_json, "print(42)") != null);
+    try std.testing.expect(temp_dir == null);
+}
+
+test "run_script writes the CTX_FILE assignment for cmd and PowerShell" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const temp_base = try testTempBase(arena, "fx-run-script-shells");
+    try std.Io.Dir.cwd().createDirPath(io_mod.getIo(), temp_base);
+    defer std.Io.Dir.cwd().deleteTree(io_mod.getIo(), temp_base) catch {};
+    const data_path = try std.Io.Dir.path.join(arena, &.{ temp_base, "data.txt" });
+    {
+        var data = try std.Io.Dir.cwd().createFile(io_mod.getIo(), data_path, .{ .truncate = true });
+        defer data.close(io_mod.getIo());
+        try data.writeStreamingAll(io_mod.getIo(), "x");
+    }
+    const args = "{\"language\":\"python\",\"code\":\"print(42)\",\"file\":\"data.txt\"}";
+    for ([_]CommandShell{ .cmd, .powershell }) |family| {
+        var temp_dir: ?[]const u8 = null;
+        const canonical = try canonicalNestedCall(arena, .{ .name = "run_script" }, args, .{
+            .workspace_root = temp_base,
+            .temp_base = temp_base,
+            .shell = family,
+            .interpreter = "python",
+        }, &temp_dir, null);
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, canonical.arguments_json, .{});
+        const command = parsed.object.get("command").?.string;
+        switch (family) {
+            .cmd => {
+                try std.testing.expect(std.mem.startsWith(u8, command, "set \"CTX_FILE="));
+                try std.testing.expect(std.mem.indexOf(u8, command, "\" && \"python\" ") != null);
+            },
+            .powershell => {
+                try std.testing.expect(std.mem.startsWith(u8, command, "$env:CTX_FILE='"));
+                try std.testing.expect(std.mem.indexOf(u8, command, "'; & 'python' ") != null);
+            },
+            .posix => unreachable,
+        }
+        if (temp_dir) |dir_path| std.Io.Dir.cwd().deleteTree(io_mod.getIo(), dir_path) catch {};
+    }
+}
+
+test "the interpreter default is python3 on POSIX and a setting may be several words" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    if (comptime builtin.target.os.tag != .windows) {
+        try std.testing.expectEqualStrings("python3", try resolveInterpreter(arena, null));
+        try std.testing.expectEqualStrings("python3", try resolveInterpreter(arena, "  "));
+    }
+    try std.testing.expectEqualStrings("py -3", try resolveInterpreter(arena, "py -3"));
+}
+
+test "run_script python body beyond the inline cap is rejected with guidance" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const body = try arena.alloc(u8, 40000);
+    @memset(body, 'x');
+    var args: std.ArrayList(u8) = .empty;
+    try args.appendSlice(arena, "{\"language\":\"python\",\"code\":\"");
+    try args.appendSlice(arena, body);
+    try args.appendSlice(arena, "\"}");
+    var detail: tool_runtime.NestedArgumentError = .{};
+    try std.testing.expectError(
+        error.InvalidToolArguments,
+        canonicalNestedCall(
+            arena,
+            .{ .name = "run_script" },
+            args.items,
+            .{ .workspace_root = "." },
+            null,
+            &detail,
+        ),
+    );
+    try std.testing.expect(std.mem.find(u8, detail.text, "write the code with write_file") != null);
 }

@@ -1651,6 +1651,7 @@ fn executeProcessWithInput(
         .cwd = .{ .path = cwd },
         .environ_map = &environment,
         .pgid = if (isolate_process_group and builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) 0 else null,
+        .start_suspended = builtin.target.os.tag == .windows,
     }, .{});
     // Released at the end, after the cleanup below reaped the process.
     defer process_group.release(spawned.slot);
@@ -2067,6 +2068,7 @@ fn executeProcessWithScriptUnisolated(
         .cwd = .{ .path = cwd },
         .pgid = if (builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) 0 else null,
         .environ_map = environ_map,
+        .start_suspended = builtin.target.os.tag == .windows,
     }, .{});
     // Released at the end, after the cleanup below reaped the process.
     defer process_group.release(spawned.slot);
@@ -3612,8 +3614,11 @@ const ProcessObserver = struct {
             child.stderr = null;
         }
         // Assigned before the command can start any child of its own, so
-        // anything it spawns is already inside the job.
+        // anything it spawns is already inside the job. Windows commands are
+        // spawned suspended for exactly this window; resuming a child that
+        // was not suspended is a no-op that fails harmlessly.
         const job = if (comptime windows_job.supported) windows_job.assign(process_id) else windows_job.none;
+        if (comptime builtin.target.os.tag == .windows) io_mod.resumeThread(child.thread_handle);
         return .{
             .waiter = ChildWaiter.init(child),
             .process_id = process_id,

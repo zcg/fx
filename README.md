@@ -32,6 +32,7 @@ fx is meant to be embedded and extended. Scripts call it with `fx ask`, editors 
 - **Your own shell**: commands run in your login shell, with your aliases, functions, and `PATH`. fx runs your startup files once and reuses the result until one of them changes, so a slow `.zshrc` doesn't slow down every command. Commands also receive `AI_AGENT=fx` in their environment, so development tools can detect fx.
 - **Permissions**: the default `auto` mode runs routine work, such as editing project files and running tests, without asking. Anything else goes first to a model that checks the exact action for prompt injection or malicious behavior, and fx holds the action if the check finds a problem. Switch to `ask` to approve each action yourself, or to `full-access` to turn the checks off ([permissions](https://fx.sh/docs/configure-fx/permissions)).
 - **Sessions**: fx saves your conversations under `~/.fx/sessions/`, and `fx -c` picks up where you left off in a project. When a conversation fills the model's context, fx compacts older turns but keeps their full text on disk, where the agent can look it up ([sessions](https://fx.sh/docs/using-fx/sessions)).
+- **Codemode**: the `codemode` tool runs JavaScript in a QuickJS sandbox so several tool calls land in one model call. It is on by default; set `experimental.codemode` to `false` in `~/.fx/settings.json` to hide it.
 
 ## Install
 
@@ -44,8 +45,9 @@ fx runs on macOS and Linux, on x86_64 and arm64, and this fork also builds on Wi
 ## Windows fork
 
 This fork tracks `vercel-labs/fx` and adds Windows work: shell handling, native
-credential storage, git discovery, path and file handling, and terminal
-rendering. `zig build` works as usual; a debug build installs `fx-dev.exe` so a
+credential storage, git discovery, path and file handling, terminal rendering,
+and the Codemode QuickJS sandbox with its Windows temp-file and interpreter
+handling. `zig build` works as usual; a debug build installs `fx-dev.exe` so a
 running `fx.exe` is never replaced. Nothing else changes about the terminal
 workflow: output prints into the scrollback, so scrolling, searching, copying,
 and tmux bindings keep working.

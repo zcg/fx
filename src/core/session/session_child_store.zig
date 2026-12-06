@@ -224,9 +224,18 @@ pub const ManagedFile = struct {
     }
 };
 
+/// The session's codemode store hook: the adapter supplies one reader for
+/// the folded store and one appender for a successful script's writes.
+pub const StoreLog = struct {
+    ctx: *anyopaque,
+    readFn: *const fn (ctx: *anyopaque, alloc: Allocator) anyerror!?[]u8,
+    appendFn: *const fn (ctx: *anyopaque, data: []const u8) anyerror!void,
+};
+
 const CapabilityImpl = struct {
     alloc: Allocator,
     mode: Mode,
+    store_log: ?StoreLog = null,
     /// Null for a v2 session's capability, which holds its bodies as blobs
     /// and has no side folder (D48).
     session_dir: ?io_mod.VerifiedDir,
@@ -800,6 +809,24 @@ pub const SessionChildCapability = struct {
     /// Whether bodies are blobs of a v2 session rather than files (D44).
     pub fn holdsBlobs(self: *const SessionChildCapability) bool {
         return self.impl.blobs != null;
+    }
+
+    /// Installs the session's codemode store reader and appender.
+    pub fn setStoreLog(self: *SessionChildCapability, log: StoreLog) void {
+        self.impl.store_log = log;
+    }
+
+    /// The folded codemode store for the next script, or null when the
+    /// session keeps none. The caller owns the returned bytes.
+    pub fn codemodeStore(self: *const SessionChildCapability, alloc: Allocator) !?[]u8 {
+        const log = self.impl.store_log orelse return null;
+        return log.readFn(log.ctx, alloc);
+    }
+
+    /// Appends one successful script's JSON store writes to the session.
+    pub fn appendCodemodeStore(self: *const SessionChildCapability, data: []const u8) !void {
+        const log = self.impl.store_log orelse return;
+        return log.appendFn(log.ctx, data);
     }
 
     /// Stores a body as a blob and returns its hash; `holdsBlobs` only.

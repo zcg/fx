@@ -500,7 +500,7 @@ pub const Session = struct {
     /// settings or input records; they wait in memory, already framed (seq 2 onward).
     fn hold(session: *Session, bodies: []const schema.Body, ts: u64) AppendError!void {
         for (bodies) |body| switch (body) {
-            .set, .input_accepted, .input_delivered, .input_withdrawn => {},
+            .set, .codemode_store, .input_accepted, .input_delivered, .input_withdrawn => {},
             else => return error.InvalidTransition,
         };
         const gpa = session.env.gpa;

@@ -200,7 +200,7 @@ const experimental_child_descriptions = [_][]const u8{
     "Record the repository's state at each turn's start and end in the session, for evals",
     "Run JavaScript in a QuickJS sandbox so several tool calls land in one model call; on unless set false",
     "Let codemode scripts name the registry-derived tool surface instead of the shipped names",
-    "Python interpreter for codemode run_script: an absolute path or a PATH command name; defaults to python3",
+    "Python interpreter for codemode run_script: an absolute path or a PATH command name; defaults to the platform Python",
 };
 const experimental_child_kinds = [_]Kind{ .boolean, .boolean, .boolean, .boolean, .boolean, .boolean, .string };
 const retired_description = "No longer used; fx ignores it";

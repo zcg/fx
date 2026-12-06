@@ -870,8 +870,9 @@ test "codemode description states the nested command budget truthfully" {
     try std.testing.expect(std.mem.find(u8, codemode_description, "tools.call(\"run_command\", {command: \"...\"})") != null);
     // ISSUE-36 F-2: the script parameter description shows the object
     // form and keeps no string-form concession wording.
-    const script_description = for (codemode.model_schema.input_schema.properties) |property| {
-        if (std.mem.eql(u8, property.name, "script")) break property.description;
+    const script_description = for (0..codemode.model_schema.input_schema.propertyCount()) |index| {
+        if (std.mem.eql(u8, codemode.model_schema.input_schema.propertyName(index), "script"))
+            break codemode.model_schema.input_schema.propertyDescription(index);
     } else unreachable;
     try std.testing.expect(std.mem.find(u8, script_description, "tools.call(\"tool_name\", {args})") != null);
     try std.testing.expect(std.mem.find(u8, script_description, "still works") == null);

@@ -1317,7 +1317,7 @@ fn resolveSubagentAuthority(
     return subagent_tool_host.captureHostAuthorityWithMcpView(
         alloc,
         .{
-            .tool_set = builtin_tools.advertisement_set,
+            .tool_set = state.cfg.tool_set,
             .mode = .{
                 .active = .{
                     .registry = state.cfg.mode_registry,

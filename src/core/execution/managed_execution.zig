@@ -490,6 +490,11 @@ const Entry = struct {
     /// Serializes joins of `thread`; see `Runtime.joinEntry`.
     join_mutex: std.Io.Mutex = .init,
     published_running: bool = false,
+    /// Set when a delivery was committed while the command was still running.
+    /// The model already has that output, so admission may reclaim this entry
+    /// once it goes terminal even though no terminal delivery will tombstone
+    /// it. Guarded by `mutex`.
+    delivery_committed: bool = false,
     /// The turn whose steering returned this command running, if one did.
     /// An explicit cancel of that turn stops the command
     /// (`Runtime.takeSteeringDetached`).
@@ -1801,6 +1806,7 @@ pub const Runtime = struct {
         const terminal = entry.isTerminal();
         const should_remove = terminal and !entry.published_running;
         if (terminal and entry.published_running) self.clearAuthorityLocked(entry);
+        if (!terminal) entry.delivery_committed = true;
         entry.mutex.unlock(zio);
         if (should_remove) self.markDelete(entry);
     }
@@ -2265,6 +2271,33 @@ pub const Runtime = struct {
         return null;
     }
 
+    /// Turns every entry whose result was already handed over while it was
+    /// still running into a tombstone once its command has ended.
+    ///
+    /// `commitEntryDelivery` sets `delivery_committed` for a commit made on a
+    /// running command, and the entry's own end never tombstones it, so
+    /// without this it would count as live forever and a long session would
+    /// eventually refuse every new command. An entry with an operation on it
+    /// stays: its caller is still reading it.
+    ///
+    /// The caller holds `self.mutex`.
+    fn reclaimDeliveryCommittedLocked(self: *Runtime) void {
+        const zio = io_mod.getIo();
+        for (self.entries) |candidate| {
+            const entry = candidate orelse continue;
+            entry.mutex.lockUncancelable(zio);
+            const reclaim = entry.delivery_committed and
+                entry.isTerminal() and
+                entry.backend_state != .tombstone and
+                entry.active_operations == 0;
+            if (reclaim) {
+                self.clearAuthorityLocked(entry);
+                entry.pending_delete = true;
+            }
+            entry.mutex.unlock(zio);
+        }
+    }
+
     /// Frees slots until admission fits, evicting the oldest delivered result
     /// first. A delivered result is a finished execution whose result fx handed
     /// to the model; keeping every one of those forever is what made a long
@@ -2274,6 +2307,7 @@ pub const Runtime = struct {
     /// still reading: an entry with an operation on it stays.
     /// Returns whether admission fits afterwards.
     fn reclaimForAdmissionLocked(self: *Runtime) bool {
+        self.reclaimDeliveryCommittedLocked();
         while (contract.decideAdmission(
             self.liveCountLocked() + self.pending_admissions,
         ) == .capacity_exhausted or self.emptySlotLocked() == null) {
@@ -4566,4 +4600,50 @@ test "Entry.onProcessStarted resets activity_tracker so a rerun samples the new 
         _ = entry.sampleProcessActivityLocked() orelse return error.TestExpectedEqual;
         try std.testing.expectEqual(second.id.?, entry.activity_tracker.?.root.?.pid);
     }
+}
+
+test "admission reclaims delivery-committed entries that went terminal after commit" {
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+    // The codemode nested-command shape: each entry is committed while still
+    // running and only goes terminal afterwards, so nothing tombstones it.
+    // Admission must reclaim these instead of counting them as live forever.
+    var ids: [contract.max_live_entries][48]u8 = undefined;
+    for (0..contract.max_live_entries) |index| {
+        const id = try std.mem.print(&ids[index], "committed-running-{d}", .{index});
+        var prepared = try runtime.registerTty(alloc, .{
+            .execution_id = id,
+            .command = "long-running",
+            .state = .{ .running = {} },
+            .max_output_bytes = 64,
+            .published_running = true,
+        });
+        defer prepared.deinit(alloc);
+        try runtime.commitDelivery(
+            prepared.snapshot.execution_id,
+            prepared.reservation_id,
+        );
+        // The command finishes after the commit; nobody tombstones it.
+        var finished = try runtime.updateTty(alloc, .{
+            .execution_id = id,
+            .command = "long-running",
+            .state = .{ .completed = .{ .exit_code = 0 } },
+            .max_output_bytes = 64,
+            .published_running = true,
+        });
+        defer finished.deinit(alloc);
+    }
+    var next = try runtime.registerTty(alloc, .{
+        .execution_id = "committed-running-next",
+        .command = "true",
+        .state = .{ .completed = .{ .exit_code = 0 } },
+        .max_output_bytes = 64,
+        .published_running = true,
+    });
+    defer next.deinit(alloc);
+    try runtime.commitDelivery(
+        next.snapshot.execution_id,
+        next.reservation_id,
+    );
 }

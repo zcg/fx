@@ -831,6 +831,8 @@ fn checkEvents(gpa: std.mem.Allocator, events: []const Event, import: bool) Appe
             if (c.outcome == .lost and !import) return error.InvalidArgument;
             if (c.data) |data| try checkChildData(gpa, data);
         },
+        // One script's store writes, as raw JSON applied by the fold (T-13).
+        .codemode_store => |data| try checkJson(gpa, data),
         .input_accepted => |a| {
             if (a.id == 0 or a.text.len == 0) return error.InvalidArgument;
             if (a.text.len > max_value_bytes) return error.TooLarge;

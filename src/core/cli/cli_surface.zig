@@ -2328,6 +2328,7 @@ fn runNonInteractiveWithDeps(
                 .max_history_turns = cfg.max_history_turns,
                 .context_registry = cfg.context_registry,
                 .mode_registry = cfg.mode_registry,
+                .tool_set = cfg.tool_set,
                 .context_limit_overrides = global_args.modifiers.context_limit_overrides,
                 .tool_placement_overrides = global_args.modifiers.tool_placement_overrides,
                 .additional_directories = global_args.modifiers.additional_directories,

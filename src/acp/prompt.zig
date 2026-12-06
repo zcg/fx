@@ -2860,7 +2860,7 @@ pub fn runSubagentChild(
     var child_projection = shell_projection.buildModelToolProjection(
         alloc,
         state.cfg.mode_registry,
-        builtin_tools.advertisement_set,
+        state.cfg.tool_set,
         captured_mode,
         .{
             .permission_mode = admission.permission_mode,

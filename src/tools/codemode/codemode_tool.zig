@@ -335,17 +335,11 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
     sandbox.host.setToolSchemas(tool_schemas);
 
     // T-13: the session's folded store seeds the script. Without a session
-    // capability, or a core that has no store log yet, the store starts empty
-    // and its writes drop (pi :428).
-    const initial_store: ?[]u8 = if (ctx.session_child_capability) |cap| blk: {
-        // A core without the store log has no seed to offer; the script
-        // starts empty instead of failing the call.
-        if (comptime @hasDecl(@TypeOf(cap.*), "codemodeStore")) {
-            break :blk cap.codemodeStore(ctx.allocator) catch return error.OutOfMemory;
-        } else {
-            break :blk null;
-        }
-    } else null;
+    // capability the store starts empty and its writes drop (pi :428).
+    const initial_store = if (ctx.session_child_capability) |cap|
+        cap.codemodeStore(ctx.allocator) catch return error.OutOfMemory
+    else
+        null;
     defer if (initial_store) |bytes| ctx.allocator.free(bytes);
     sandbox.host.store_initial = initial_store;
 
@@ -409,13 +403,11 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
     // codemode_store line through the capability's log hook. A failed
     // append is a tool failure, so the model knows the state was not kept.
     if (ctx.session_child_capability) |cap| {
-        if (comptime @hasDecl(@TypeOf(cap.*), "appendCodemodeStore")) {
-            if (try sandbox.host.storeWritesJson(ctx.allocator)) |writes| {
-                defer ctx.allocator.free(writes);
-                cap.appendCodemodeStore(writes) catch |err| {
-                    return .{ .failure = try ctx.allocator.print("codemode store append failed: {s}", .{@errorName(err)}) };
-                };
-            }
+        if (try sandbox.host.storeWritesJson(ctx.allocator)) |writes| {
+            defer ctx.allocator.free(writes);
+            cap.appendCodemodeStore(writes) catch |err| {
+                return .{ .failure = try ctx.allocator.print("codemode store append failed: {s}", .{@errorName(err)}) };
+            };
         }
     }
 
@@ -1275,7 +1267,7 @@ const StoreTestRuntime = struct {
 
     fn context(self: *StoreTestRuntime) tool_runtime.Context {
         return .{
-            .workspace_root = "/tmp",
+            .workspace_root = ".",
             .ignored_list_entries = &.{},
             .max_list_entries = 100,
             .max_read_file_bytes = 64 * 1024,

@@ -2666,6 +2666,17 @@ test "Windows killProcess terminates the spawned handle" {
     _ = try child.wait(std.testing.io);
 }
 
+/// Resumes a child started with `.start_suspended`. A no-op elsewhere.
+///
+/// A Windows command is placed in its job while it is still suspended, so no
+/// process it starts can escape the job in the window between spawn and
+/// assignment.
+pub fn resumeThread(thread: std.posix.fd_t) void {
+    if (comptime builtin.target.os.tag == .windows) {
+        _ = windows_process.ResumeThread(thread);
+    }
+}
+
 /// `PROCESS_TERMINATE`, the access `TerminateProcess` requires.
 const windows_process_terminate: u32 = 0x0001;
 

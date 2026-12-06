@@ -2625,6 +2625,12 @@ const App = struct {
             // A gate resolved before bootstrap named the real workspace root
             // is re-read once, so a workspace-scoped override applies.
             if (!self.codemode_gate_from_cwd or self.workspace_root.len == 0) return enabled;
+            // The derived-surface and interpreter caches were resolved from
+            // the same cwd-scoped settings, so they go with the gate.
+            if (self.codemode_python_gate) |value| self.alloc.free(@constCast(value));
+            @constCast(self).codemode_python_gate = null;
+            @constCast(self).codemode_python_resolved = false;
+            @constCast(self).codemode_derived_surface_gate = null;
         }
         const from_cwd = self.workspace_root.len == 0;
         const root = if (from_cwd) "." else self.workspace_root;

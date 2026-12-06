@@ -13,6 +13,8 @@ const mode_registry = @import("../modes/mode_registry.zig");
 const prompt_policy = @import("../config/prompt_policy.zig");
 const context_contract = @import("../workspace/context_contract.zig");
 const types = @import("../shared/types.zig");
+const builtin_tools = @import("../../builtins/tools.zig");
+const tool_set_contract = @import("../tooling/tool_set.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -38,6 +40,9 @@ pub const Config = struct {
     max_history_turns: usize,
     context_registry: context_contract.Registry,
     mode_registry: mode_registry.Registry,
+    /// The tools this server offers; `fx acp` passes the gated set so a
+    /// default-on codemode reaches ACP clients too.
+    tool_set: tool_set_contract.ToolSet = builtin_tools.advertisement_set,
     model_override: ?[]const u8 = null,
     /// Raw reasoning-effort override using the kernel's ReasoningEffort.parse
     /// vocabulary. Borrowed; must outlive the server run.

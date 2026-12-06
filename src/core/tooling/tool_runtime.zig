@@ -530,7 +530,11 @@ pub fn executeToolCallAuthorized(
     execution_ctx.current_turn_messages = request.current_turn_messages;
     execution_ctx.output_chunk_lifecycle_id = request.lifecycle_id;
     execution_ctx.output_chunk_presentation_group_id = request.presentation_group_id;
-    execution_ctx.command_timeout_started_ms = request.command_timeout_started_ms;
+    // A nested call carries the caller's script budget in its context. The
+    // request only overrides it when it records a start of its own.
+    if (request.command_timeout_started_ms) |started| {
+        execution_ctx.command_timeout_started_ms = started;
+    }
     execution_ctx.command_replay_capture = request.command_replay_capture;
     execution_ctx.command_replay_unavailable = request.command_replay_unavailable;
 
@@ -2075,6 +2079,12 @@ fn executeRunCommandBackend(
             return .{ .failure = try dispatch_ctx.allocator.dupe(u8, "") };
         },
     };
+    // The bridge's per-nested-call budget rides on the dispatch context,
+    // while this backend keeps the turn's original runtime context. Copy the
+    // sampled budget across so a nested run_command dies at the script's
+    // remaining wall clock instead of its own requested timeout.
+    state.runtime.command_timeout_ms = dispatch_ctx.command_timeout_ms;
+    state.runtime.command_timeout_started_ms = dispatch_ctx.command_timeout_started_ms;
     const execution = toolRunCommand(
         state.runtime,
         dispatch_ctx.allocator,
