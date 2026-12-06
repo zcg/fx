@@ -607,7 +607,7 @@ fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) !?Record {
     defer current.file.close(io_mod.getIo());
 
     const stat = current.stat;
-    if (stat.kind != .file or stat.nlink != 1 or stat.permissions.toMode() & 0o077 != 0) {
+    if (stat.kind != .file or stat.nlink != 1 or io_mod.exposesGroupOrOther(stat.permissions)) {
         debug_trace.logf("auth", "Google session load failed step=permissions err=InsecureAuthFile", .{});
         return error.InsecureAuthFile;
     }

@@ -531,7 +531,26 @@ pub const Owner = struct {
         return running < self.max_running;
     }
 
-    pub fn start(self: *Owner, child_id: []const u8) StartError!StartResult {
+    /// Starts child `child_id`'s slot. `unstarted` is how many of the parent's
+    /// messages its work carries that no turn has begun on: the one message of
+    /// the call that made it where the app hosts the turn (`hostsTurns`), or the
+    /// waiting ones a next work takes.
+    pub fn start(self: *Owner, child_id: []const u8, unstarted: usize) StartError!StartResult {
+        return self.startSlot(child_id, unstarted, false);
+    }
+
+    /// Starts child `child_id`'s slot in continue mode for a work that resumes
+    /// its yielded turn with no unstarted parent message.
+    pub fn startContinue(self: *Owner, child_id: []const u8) StartError!StartResult {
+        return self.startSlot(child_id, 0, true);
+    }
+
+    fn startSlot(
+        self: *Owner,
+        child_id: []const u8,
+        unstarted: usize,
+        continues_yielded: bool,
+    ) StartError!StartResult {
         // A single-threaded build, such as the WebAssembly terminal, has no
         // slot threads, and its subagent tool is off, so no child is started.
         if (comptime builtin.single_threaded) return error.ThreadSpawnFailed;

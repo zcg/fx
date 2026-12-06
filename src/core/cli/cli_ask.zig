@@ -810,6 +810,10 @@ const AskContext = struct {
     /// The level the reviewer asks its model for; `.auto` leaves it to the
     /// model.
     reviewer_effort: types.ReasoningEffort = .auto,
+    /// The run's turn settings: the startup's, then the run's flags and a
+    /// resumed session's preferences. Their lists are borrowed from the
+    /// startup state for the duration of the run.
+    turn_settings: worker_runtime.AgentTurnSettings = .{},
     agent_step_limit: usize = 0,
     /// How many subagents this run may start at once (0 to 16), and how deep
     /// its tree may go: a host at the last level starts none.
@@ -1420,6 +1424,7 @@ const AskContext = struct {
             .endpoint = self.cfg.gateway_chat_url,
             .reviewer_model = self.reviewer_model,
             .reviewer_effort = self.reviewer_effort,
+            .gateway_routing = .on(self.provider, self.turn_settings.provider_order, self.turn_settings.provider_strict),
             .cancel_flag = self.cancelFlag(),
         });
     }
@@ -4928,9 +4933,24 @@ fn readOwnedStdinLine(_: ?*anyopaque, alloc: Allocator) anyerror![]u8 {
 
 fn readOwnedLine(alloc: Allocator, file: std.Io.File) anyerror![]u8 {
     var read_buffer: [64 * 1024]u8 = undefined;
-    var reader = io_mod.stdinFile().reader(io_mod.getIo(), &read_buffer);
-    const line = try reader.interface.takeDelimiter('\n') orelse return error.EndOfStream;
-    return alloc.dupe(u8, line);
+    var reader = file.reader(io_mod.getIo(), &read_buffer);
+    const line = reader.interface.takeDelimiter('\n') catch |err| {
+        if (terminal_hangup.lineReadGone(file.handle, err, reader.err)) return error.TerminalHungUp;
+        return err;
+    };
+    const text = line orelse {
+        if (terminal_hangup.terminalInputGone(file.handle)) return error.TerminalHungUp;
+        return error.EndOfStream;
+    };
+    return alloc.dupe(u8, text);
+}
+
+fn askLineFromResult(line_result: anyerror![]u8) anyerror!?[]u8 {
+    const line = line_result catch |err| {
+        if (err == error.TerminalHungUp) return err;
+        return null;
+    };
+    return line;
 }
 
 fn askAwakeMillis() i64 {
@@ -5271,6 +5291,25 @@ fn readPromptFromStdinSourceWithLimit(
     const owned = try alloc.dupe(u8, trimmed);
     alloc.free(input);
     return owned;
+}
+
+fn readPromptFromReader(
+    alloc: Allocator,
+    reader: *std.Io.Reader,
+    resource_byte_limit: usize,
+) ![]u8 {
+    const detection_limit = std.math.add(usize, resource_byte_limit, 1) catch
+        return error.PromptResourceLimitExceeded;
+    const input = reader.allocRemaining(alloc, .limited(detection_limit)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StreamTooLong => return error.PromptResourceLimitExceeded,
+        else => return error.PromptInputReadFailed,
+    };
+    if (input.len > resource_byte_limit) {
+        alloc.free(input);
+        return error.PromptResourceLimitExceeded;
+    }
+    return input;
 }
 
 fn readPromptFromStdin(alloc: Allocator, resource_byte_limit: usize) ![]u8 {
@@ -5616,7 +5655,7 @@ fn realStdinIsTty(_: ?*anyopaque) bool {
 
 fn realStdinHungUp(_: ?*anyopaque) bool {
     if (comptime host_target.is_wasm) return false;
-    return terminal_hangup.terminalHungUp(std.posix.STDIN_FILENO);
+    return terminal_hangup.terminalHungUp(io_mod.stdinHandle());
 }
 
 fn realStdoutIsTty(_: ?*anyopaque) bool {
@@ -5636,7 +5675,7 @@ fn classifyRealOutputError(fd: std.posix.fd_t, err: anyerror, fallback: anyerror
 fn writeRealStdout(_: ?*anyopaque, text: []const u8) !void {
     io_mod.writeFd(io_mod.stdoutHandle(), text) catch |err| {
         debug_trace.logf("core", "ask output write failed err={s}", .{@errorName(err)});
-        return classifyRealOutputError(std.posix.STDOUT_FILENO, err, error.OutputWriteFailed);
+        return classifyRealOutputError(io_mod.stdoutHandle(), err, error.OutputWriteFailed);
     };
 }
 

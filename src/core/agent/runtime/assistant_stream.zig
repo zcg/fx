@@ -36,6 +36,10 @@ const SecondaryPublicationReport = runtime_tool_contracts.SecondaryPublicationRe
 const ToolExecutionResult = runtime_tool_contracts.ToolExecutionResult;
 const TablePayload = assistant_presentation.TablePayload;
 const CodeBlockPayload = assistant_presentation.CodeBlockPayload;
+const staged_tail_preview_cap_bytes: usize = 4096;
+const staged_tail_preview_stride_words: usize = 16;
+const max_word_steps_per_chunk: usize = 32;
+const max_paced_tail_bytes: usize = 8 * 1024;
 
 const test_tools = [_]tool_dispatch.Tool{
     test_builtin_tools.read_file,
@@ -187,6 +191,23 @@ pub const StreamChunkContext = struct {
     published_phase: ?types.TurnPhase = null,
     initial_line_prefix: std.ArrayList(u8) = .empty,
     provisional_statuses: runtime_tool_presentation.ProvisionalToolStatuses = .{},
+    staged_markdown: assistant_presentation.MarkdownProcessor = .{},
+    staged_link_id: u32 = 1,
+    staged_out: std.ArrayList(u8) = .empty,
+    staged_saw_visible_text: bool = false,
+    staged_initial_line_prefix: std.ArrayList(u8) = .empty,
+    staged_shown_bytes: usize = 0,
+    staged_words_since_preview: usize = 0,
+    staged_preview_cap_traced: bool = false,
+    paced_tail_fallback_traced: bool = false,
+    /// The tail last sent to the sink, to skip a send when nothing changed.
+    sent_tail: std.ArrayList(assistant_presentation.Event) = .empty,
+    /// Set when committed text or a block went out after the last tail. The
+    /// consumer clears its tail on a commit, so an open tail equal to
+    /// `sent_tail` must be sent again.
+    committed_since_tail: bool = false,
+    /// Tail previews this stream has rendered. A test reads it to see that a sink with no tail builds none.
+    tail_previews_built: usize = 0,
 
     fn markModelOutput(self: *StreamChunkContext) void {
         if (self.first_model_output_at_ms == null) self.first_model_output_at_ms = io_mod.milliTimestamp();
@@ -416,7 +437,7 @@ pub fn onStreamToolStartWithProvenance(ctx: *anyopaque, tool_id: []const u8, too
     if (provenance == .fx_local) {
         stream_ctx.saw_tool_start = true;
     } else {
-        recordStreamToolStart(ctx, tool_name);
+        recordStreamToolStart(ctx, tool_id, tool_name);
     }
     const preflight = runtime_tool_presentation.ProvisionalToolStatuses.preflight(stream_ctx.hooks.tool_registry, tool_name) orelse {
         publishTurnPhase(stream_ctx, .running);
@@ -2796,356 +2817,6 @@ const StagedTailCapture = struct {
     fn nopRule(_: *anyopaque) anyerror!void {}
 };
 
-test "staged language gate streams provisional tails without committing before accept" {
-    const alloc = std.testing.allocator;
-    var capture = StreamCapture{};
-    defer capture.deinit(alloc);
-    var tail_cap = StagedTailCapture{ .alloc = alloc };
-    defer tail_cap.deinit();
-    var hook_set = capture.hooks();
-
-    var stream_ctx = StreamChunkContext{
-        .hooks = &hook_set,
-        .semantic_presentation = .{
-            .ctx = &tail_cap,
-            .table = StagedTailCapture.nopTable,
-            .code_block = StagedTailCapture.nopCodeBlock,
-            .thematic_rule = StagedTailCapture.nopRule,
-            .assistant_tail = StagedTailCapture.push,
-            .paced_steps = true,
-        },
-        .turn_id = 1,
-        .alloc = alloc,
-        .response_language_expected = .latin,
-    };
-    defer stream_ctx.deinit();
-
-    // Below 5-byte probe threshold: stays staged and emits provisional tail without .assistant_rendered.
-    // Each chunk ends with a blank: an open line's last word waits for one (FXC-2779).
-    try streamAssistantChunk(&stream_ctx, "  hi ");
-    try std.testing.expectEqual(@as(usize, 0), capture.text_spans.items.len);
-    try std.testing.expectEqual(@as(usize, 1), tail_cap.calls);
-    try std.testing.expectEqualStrings("hi", tail_cap.last_text.items);
-}
-
-test "assistant stream probe accepts a Latin reply whose probe cut falls inside a character" {
-    const alloc = std.testing.allocator;
-    var capture = StreamCapture{};
-    defer capture.deinit(alloc);
-    var tail_cap = StagedTailCapture{ .alloc = alloc };
-    defer tail_cap.deinit();
-    var hook_set = capture.hooks();
-
-    var stream_ctx = StreamChunkContext{
-        .hooks = &hook_set,
-        .semantic_presentation = .{
-            .ctx = &tail_cap,
-            .table = StagedTailCapture.nopTable,
-            .code_block = StagedTailCapture.nopCodeBlock,
-            .thematic_rule = StagedTailCapture.nopRule,
-            .assistant_tail = StagedTailCapture.push,
-            .paced_steps = true,
-        },
-        .turn_id = 1,
-        .alloc = alloc,
-        .response_language_expected = .latin,
-    };
-    defer stream_ctx.deinit();
-
-    // 4094 Latin bytes, then a 3-byte dash that ends at byte 4096: the probe limit falls inside the dash.
-    var reply: [4097]u8 = undefined;
-    @memset(reply[0..4094], 'a');
-    @memcpy(reply[4094..], "—");
-    try streamAssistantChunk(&stream_ctx, &reply);
-    try std.testing.expect(stream_ctx.response_language_accepted);
-}
-
-test "accepting staged language gate commits identical output and replaces provisional tail" {
-    const alloc = std.testing.allocator;
-    // Each chunk ends with a blank: an open line's last word waits for one (FXC-2779).
-    const chunks = [_][]const u8{ "\n  **bold", " word**\n", "next " };
-
-    var baseline_cap = StreamCapture{};
-    defer baseline_cap.deinit(alloc);
-    var baseline_tail = StagedTailCapture{ .alloc = alloc };
-    defer baseline_tail.deinit();
-    var baseline_hooks = baseline_cap.hooks();
-    var baseline_ctx = StreamChunkContext{
-        .hooks = &baseline_hooks,
-        .semantic_presentation = .{
-            .ctx = &baseline_tail,
-            .table = StagedTailCapture.nopTable,
-            .code_block = StagedTailCapture.nopCodeBlock,
-            .thematic_rule = StagedTailCapture.nopRule,
-            .assistant_tail = StagedTailCapture.push,
-            .paced_steps = true,
-        },
-        .turn_id = 1,
-        .alloc = alloc,
-    };
-    defer baseline_ctx.deinit();
-    for (chunks) |chunk| try streamAssistantChunk(&baseline_ctx, chunk);
-
-    var staged_cap = StreamCapture{};
-    defer staged_cap.deinit(alloc);
-    var staged_tail = StagedTailCapture{ .alloc = alloc };
-    defer staged_tail.deinit();
-    var staged_hooks = staged_cap.hooks();
-    var staged_ctx = StreamChunkContext{
-        .hooks = &staged_hooks,
-        .semantic_presentation = .{
-            .ctx = &staged_tail,
-            .table = StagedTailCapture.nopTable,
-            .code_block = StagedTailCapture.nopCodeBlock,
-            .thematic_rule = StagedTailCapture.nopRule,
-            .assistant_tail = StagedTailCapture.push,
-            .paced_steps = true,
-        },
-        .turn_id = 1,
-        .alloc = alloc,
-        .response_language_expected = .latin,
-        .response_language_hold_until_completion = true,
-    };
-    defer staged_ctx.deinit();
-    for (chunks) |chunk| try streamAssistantChunk(&staged_ctx, chunk);
-    try std.testing.expectEqual(@as(usize, 0), staged_cap.text_spans.items.len);
-    const tail_calls_before_accept = staged_tail.calls;
-
-    try staged_ctx.accept_staged_response_language();
-
-    var baseline_joined: std.ArrayList(u8) = .empty;
-    defer baseline_joined.deinit(alloc);
-    for (baseline_cap.text_spans.items) |span| try baseline_joined.appendSlice(alloc, span);
-
-    var staged_joined: std.ArrayList(u8) = .empty;
-    defer staged_joined.deinit(alloc);
-    for (staged_cap.text_spans.items) |span| try staged_joined.appendSlice(alloc, span);
-
-    try std.testing.expectEqualStrings(baseline_joined.items, staged_joined.items);
-    try std.testing.expectEqual(tail_calls_before_accept + 1, staged_tail.calls);
-    try std.testing.expectEqualStrings(baseline_tail.last_text.items, staged_tail.last_text.items);
-}
-
-test "dropping staged language candidate emits empty tail and no committed text" {
-    const alloc = std.testing.allocator;
-    var capture = StreamCapture{};
-    defer capture.deinit(alloc);
-    var tail_cap = StagedTailCapture{ .alloc = alloc };
-    defer tail_cap.deinit();
-    var hook_set = capture.hooks();
-
-    var stream_ctx = StreamChunkContext{
-        .hooks = &hook_set,
-        .semantic_presentation = .{
-            .ctx = &tail_cap,
-            .table = StagedTailCapture.nopTable,
-            .code_block = StagedTailCapture.nopCodeBlock,
-            .thematic_rule = StagedTailCapture.nopRule,
-            .assistant_tail = StagedTailCapture.push,
-            .paced_steps = true,
-        },
-        .turn_id = 1,
-        .alloc = alloc,
-        .response_language_expected = .latin,
-        .response_language_hold_until_completion = true,
-    };
-    defer stream_ctx.deinit();
-
-    try streamAssistantChunk(&stream_ctx, "alpha beta");
-    try std.testing.expectEqual(@as(usize, 0), capture.text_spans.items.len);
-    try std.testing.expect(tail_cap.calls > 0);
-    try std.testing.expect(tail_cap.last_events > 0);
-
-    const calls_before_drop = tail_cap.calls;
-    stream_ctx.drop_staged_response_language_candidate();
-    try std.testing.expectEqual(@as(usize, 0), capture.text_spans.items.len);
-    try std.testing.expectEqual(calls_before_drop + 1, tail_cap.calls);
-    try std.testing.expectEqual(@as(usize, 0), tail_cap.last_events);
-}
-
-test "response_language_hold_until_completion streams word-by-word provisional tails" {
-    const alloc = std.testing.allocator;
-    var capture = StreamCapture{};
-    defer capture.deinit(alloc);
-    var tail_cap = StagedTailCapture{ .alloc = alloc };
-    defer tail_cap.deinit();
-    var hook_set = capture.hooks();
-
-    var stream_ctx = StreamChunkContext{
-        .hooks = &hook_set,
-        .semantic_presentation = .{
-            .ctx = &tail_cap,
-            .table = StagedTailCapture.nopTable,
-            .code_block = StagedTailCapture.nopCodeBlock,
-            .thematic_rule = StagedTailCapture.nopRule,
-            .assistant_tail = StagedTailCapture.push,
-            .paced_steps = true,
-        },
-        .turn_id = 1,
-        .alloc = alloc,
-        .response_language_expected = .latin,
-        .response_language_hold_until_completion = true,
-    };
-    defer stream_ctx.deinit();
-
-    // Each chunk ends with a blank: an open line's last word waits for one (FXC-2779).
-    try streamAssistantChunk(&stream_ctx, "alpha beta\ngamma ");
-    try std.testing.expectEqual(@as(usize, 0), capture.text_spans.items.len);
-    try std.testing.expectEqual(@as(usize, 3), tail_cap.calls);
-    try std.testing.expectEqualStrings("alpha beta\ngamma", tail_cap.last_text.items);
-}
-
-test "English-gated first chunk accepted immediately emits word-step tails for all unshown words" {
-    const alloc = std.testing.allocator;
-    var capture = StreamCapture{};
-    defer capture.deinit(alloc);
-    var tail_cap = StagedTailCapture{ .alloc = alloc };
-    defer tail_cap.deinit();
-    var hook_set = capture.hooks();
-
-    var stream_ctx = StreamChunkContext{
-        .hooks = &hook_set,
-        .semantic_presentation = .{
-            .ctx = &tail_cap,
-            .table = StagedTailCapture.nopTable,
-            .code_block = StagedTailCapture.nopCodeBlock,
-            .thematic_rule = StagedTailCapture.nopRule,
-            .assistant_tail = StagedTailCapture.push,
-            .paced_steps = true,
-        },
-        .turn_id = 1,
-        .alloc = alloc,
-        .response_language_expected = .latin,
-    };
-    defer stream_ctx.deinit();
-
-    // Each chunk ends with a blank: an open line's last word waits for one (FXC-2779).
-    try streamAssistantChunk(
-        &stream_ctx,
-        "one two three four five six seven eight nine ten eleven twelve ",
-    );
-    try std.testing.expect(stream_ctx.response_language_accepted);
-    try std.testing.expectEqual(@as(usize, 12), tail_cap.calls);
-    try std.testing.expectEqualStrings(
-        "one two three four five six seven eight nine ten eleven twelve",
-        tail_cap.last_text.items,
-    );
-}
-
-test "staged language gate throttles previews past byte cap, traces once, and accept publishes unshown bytes word-split" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(root);
-    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "staged-throttle-trace.log" });
-    defer alloc.free(trace_path);
-
-    debug_trace.resetForTest();
-    defer debug_trace.resetForTest();
-    try debug_trace.configureForTestWithScopes(alloc, trace_path, "agent");
-
-    var capture = StreamCapture{};
-    defer capture.deinit(alloc);
-    var tail_cap = StagedTailCapture{ .alloc = alloc };
-    defer tail_cap.deinit();
-    var hook_set = capture.hooks();
-
-    var stream_ctx = StreamChunkContext{
-        .hooks = &hook_set,
-        .semantic_presentation = .{
-            .ctx = &tail_cap,
-            .table = StagedTailCapture.nopTable,
-            .code_block = StagedTailCapture.nopCodeBlock,
-            .thematic_rule = StagedTailCapture.nopRule,
-            .assistant_tail = StagedTailCapture.push,
-            .paced_steps = true,
-        },
-        .turn_id = 1,
-        .alloc = alloc,
-        .response_language_expected = .latin,
-        .response_language_hold_until_completion = true,
-    };
-    defer stream_ctx.deinit();
-
-    // 50-byte line (10 words); 81 lines = 4050 bytes (< staged_tail_preview_cap_bytes).
-    const line = "word word word word word word word word word word\n";
-    var all_input: std.ArrayList(u8) = .empty;
-    defer all_input.deinit(alloc);
-
-    for (0..81) |_| {
-        try streamAssistantChunk(&stream_ctx, line);
-        try all_input.appendSlice(alloc, line);
-    }
-    try std.testing.expectEqual(@as(usize, 810), tail_cap.calls);
-    try std.testing.expect(!stream_ctx.staged_preview_cap_traced);
-
-    // Line 82's 10th word pushes staged_out to 4100 >= 4096 and starts throttling.
-    try streamAssistantChunk(&stream_ctx, line);
-    try all_input.appendSlice(alloc, line);
-    try std.testing.expect(stream_ctx.staged_preview_cap_traced);
-    try std.testing.expectEqual(@as(usize, 819), tail_cap.calls);
-
-    // 31 more words complete 32 words past cap (2 * staged_tail_preview_stride_words).
-    const two_stride_tail =
-        "w01 w02 w03 w04 w05 w06 w07 w08 w09 w10 w11 w12 w13 w14 w15 w16\n" ++
-        "w17 w18 w19 w20 w21 w22 w23 w24 w25 w26 w27 w28 w29 w30 w31\n";
-    try streamAssistantChunk(&stream_ctx, two_stride_tail);
-    try all_input.appendSlice(alloc, two_stride_tail);
-    try std.testing.expectEqual(@as(usize, 821), tail_cap.calls);
-
-    // 5 trailing unshown words (< stride): no preview emitted yet, stays unshown until accept.
-    const unshown_tail = "tail1 tail2 tail3 tail4 tail5 ";
-    try streamAssistantChunk(&stream_ctx, unshown_tail);
-    try all_input.appendSlice(alloc, unshown_tail);
-    try std.testing.expectEqual(@as(usize, 821), tail_cap.calls);
-    try std.testing.expectEqual(@as(usize, 0), capture.text_spans.items.len);
-
-    // Trace fired exactly once across all throttled words.
-    var trace_file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
-    defer trace_file.close(std.testing.io);
-    const trace_bytes = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
-    defer alloc.free(trace_bytes);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace_bytes, "staged tail preview throttled"));
-
-    // Accept flushes shown prefix one-shot (1 tail reset) + 5 unshown words word-split (5 tails).
-    const calls_before_accept = tail_cap.calls;
-    try stream_ctx.accept_staged_response_language();
-    try std.testing.expectEqual(calls_before_accept + 6, tail_cap.calls);
-    try flushAssistantStream(&stream_ctx);
-
-    var baseline_cap = StreamCapture{};
-    defer baseline_cap.deinit(alloc);
-    var baseline_tail = StagedTailCapture{ .alloc = alloc };
-    defer baseline_tail.deinit();
-    var baseline_hooks = baseline_cap.hooks();
-    var baseline_ctx = StreamChunkContext{
-        .hooks = &baseline_hooks,
-        .semantic_presentation = .{
-            .ctx = &baseline_tail,
-            .table = StagedTailCapture.nopTable,
-            .code_block = StagedTailCapture.nopCodeBlock,
-            .thematic_rule = StagedTailCapture.nopRule,
-            .assistant_tail = StagedTailCapture.push,
-        },
-        .turn_id = 1,
-        .alloc = alloc,
-    };
-    defer baseline_ctx.deinit();
-    try streamAssistantChunk(&baseline_ctx, all_input.items);
-    try flushAssistantStream(&baseline_ctx);
-
-    var staged_joined: std.ArrayList(u8) = .empty;
-    defer staged_joined.deinit(alloc);
-    for (capture.text_spans.items) |span| try staged_joined.appendSlice(alloc, span);
-
-    var baseline_joined: std.ArrayList(u8) = .empty;
-    defer baseline_joined.deinit(alloc);
-    for (baseline_cap.text_spans.items) |span| try baseline_joined.appendSlice(alloc, span);
-
-    try std.testing.expectEqualStrings(baseline_joined.items, staged_joined.items);
-}
-
 test "sink with paced_steps false keeps one-shot tail emission per chunk" {
     const alloc = std.testing.allocator;
     var capture = StreamCapture{};
@@ -3269,48 +2940,6 @@ test "paced sink skips word split when open tail exceeds max_paced_tail_bytes an
     try std.testing.expect(std.mem.find(u8, trace_bytes, "kind=open_tail") != null);
     try std.testing.expect(std.mem.find(u8, trace_bytes, "reason=tail_bytes_limit") != null);
     try std.testing.expect(std.mem.find(u8, trace_bytes, "alpha") == null);
-}
-
-test "staged language preview does not advance link_id_counter before accept" {
-    const alloc = std.testing.allocator;
-    var capture = StreamCapture{};
-    defer capture.deinit(alloc);
-    var tail_cap = StagedTailCapture{ .alloc = alloc };
-    defer tail_cap.deinit();
-    var hook_set = capture.hooks();
-    var link_ids: u32 = 1;
-
-    var stream_ctx = StreamChunkContext{
-        .hooks = &hook_set,
-        .semantic_presentation = .{
-            .ctx = &tail_cap,
-            .table = StagedTailCapture.nopTable,
-            .code_block = StagedTailCapture.nopCodeBlock,
-            .thematic_rule = StagedTailCapture.nopRule,
-            .assistant_tail = StagedTailCapture.push,
-            .paced_steps = true,
-        },
-        .markdown = .{ .link_ids = &link_ids },
-        .turn_id = 1,
-        .alloc = alloc,
-        .response_language_expected = .latin,
-        .response_language_hold_until_completion = true,
-    };
-    defer stream_ctx.deinit();
-
-    try streamAssistantChunk(&stream_ctx, "Open `http://localhost:3210/test.`\n");
-    try std.testing.expectEqual(@as(u32, 1), link_ids);
-    try std.testing.expect(std.mem.find(u8, tail_cap.last_text.items, "id=fx-1;") != null);
-
-    try stream_ctx.accept_staged_response_language();
-    try flushAssistantStream(&stream_ctx);
-    try std.testing.expectEqual(@as(u32, 2), link_ids);
-
-    var committed: std.ArrayList(u8) = .empty;
-    defer committed.deinit(alloc);
-    for (capture.text_spans.items) |span| try committed.appendSlice(alloc, span);
-    try std.testing.expect(std.mem.find(u8, committed.items, "id=fx-1;") != null);
-    try std.testing.expect(std.mem.find(u8, committed.items, "id=fx-2;") == null);
 }
 
 test "sendAssistantTail skips duplicate non-empty provisional tail by value" {

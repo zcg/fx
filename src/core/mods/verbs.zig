@@ -111,7 +111,7 @@ fn stdinTtyOrHungUp(fd: std.posix.fd_t) error{TerminalHungUp}!bool {
 }
 
 fn defaultIsTty(_: ?*anyopaque) error{TerminalHungUp}!bool {
-    return stdinTtyOrHungUp(std.posix.STDIN_FILENO);
+    return stdinTtyOrHungUp(io_mod.stdinHandle());
 }
 
 fn defaultConfirm(_: ?*anyopaque, err_writer: *Writer, verb: PromptVerb, mod_name: []const u8) anyerror!bool {

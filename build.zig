@@ -59,10 +59,10 @@ pub fn build(b: *std.Build) void {
     // default because most of them model POSIX behavior. A run there reports
     // what passes on Windows and skips the rest.
     const windows_tests = b.option(bool, "windows-tests", "Build and run the unit suites on Windows too") orelse false;
-    // A substring a test's name must contain, so one suite can be run on its
-    // own. Zig applies it while building the test binary, which keeps a run to
-    // the tests a change touched.
-    const test_filter = b.option([]const u8, "test-filter", "Run only the tests whose name contains this text");
+    // CI splits fx's own unit tests into shards by name; scripts/unit_test_shards.py
+    // gives each shard its filters. Zig applies them at compile time, so a
+    // shard compiles only its own tests.
+    const test_filters = b.option([]const []const u8, "test-filter", "Only build and run unit tests whose names contain one of these") orelse &.{};
 
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "git_commit", git_commit);
@@ -112,6 +112,7 @@ pub fn build(b: *std.Build) void {
     exe.root_module.addImport("build_options", build_options.createModule());
     exe.root_module.addImport("fuzz_corpus", fuzz_corpus);
     exe.root_module.addImport("fuzz_seed", fuzz_seed);
+    attachColdBlobs(b, exe.root_module);
     // The image preview decodes pasted photographs with the codec each system
     // ships: GDI+ at runtime on Windows, ImageIO as a system framework on
     // macOS. No image library is carried or linked beyond those.
@@ -189,7 +190,7 @@ pub fn build(b: *std.Build) void {
     if (posix_suites) {
         const exe_tests = b.addTest(.{
             .root_module = exe.root_module,
-            .filters = if (test_filter) |filter| &.{filter} else &.{},
+            .filters = test_filters,
         });
         // Some of fx's modules declare the JavaScript host's `extern "fx"`
         // functions, which name a library `fx`. An executable leaves them
@@ -208,14 +209,14 @@ pub fn build(b: *std.Build) void {
         // The session manager's own tests, as fx compiles it (no hooks).
         const session_manager_tests = b.addTest(.{
             .root_module = session_manager,
-            .filters = if (test_filter) |filter| &.{filter} else &.{},
+            .filters = test_filters,
         });
 
         const run_session_manager_tests = b.addRunArtifact(session_manager_tests);
         // And with its fault and trace hooks, whose tests fx's build leaves out.
         const session_manager_hook_tests = b.addTest(.{
             .root_module = sessionManagerModule(b, target, optimize, null, true, fuzz_corpora),
-            .filters = if (test_filter) |filter| &.{filter} else &.{},
+            .filters = test_filters,
         });
         session_manager_hook_tests.root_module.sanitize_thread = sanitize_thread;
         if (sanitize_thread and target.result.os.tag == .linux and
@@ -306,6 +307,40 @@ pub fn build(b: *std.Build) void {
     const install_bench = b.addInstallArtifact(file_index_bench, .{});
     const bench_step = b.step("bench-file-index", "Build file_index search benchmark");
     bench_step.dependOn(&install_bench.step);
+
+    // The lab maps its progress file with std.posix.mmap, which Windows does
+    // not have, so its executable and tests exist only where the POSIX suites do.
+    if (target.result.os.tag != .windows) {
+        // --- flight recorder lab (test-only executable) ---
+        const flight_recorder_lab = b.addExecutable(.{
+            .name = "flight-recorder-lab",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/core/flight_recorder/lab.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        const install_flight_recorder_lab = b.addInstallArtifact(flight_recorder_lab, .{});
+        const flight_recorder_lab_step = b.step(
+            "flight-recorder-lab",
+            "Build the flight recorder test lab executable",
+        );
+        flight_recorder_lab_step.dependOn(&install_flight_recorder_lab.step);
+
+        const flight_recorder_lab_tests = b.addTest(.{
+            .root_module = flight_recorder_lab.root_module,
+        });
+        const run_flight_recorder_lab_tests = b.addRunArtifact(flight_recorder_lab_tests);
+        test_step.dependOn(&run_flight_recorder_lab_tests.step);
+        const test_flight_recorder_lab_step = b.step(
+            "test-flight-recorder-lab",
+            "Run the flight recorder lab tests",
+        );
+        test_flight_recorder_lab_step.dependOn(&run_flight_recorder_lab_tests.step);
+    }
+
+    attachColdBlobs(b, benchmark_exports_mod);
 
     // Does a detached thread complete an HTTP GET through the process Io? The
     // catalog warmup does exactly this, and the TUI's provider switch waits on

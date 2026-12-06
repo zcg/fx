@@ -5502,11 +5502,11 @@ fn pushSystemNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     };
 }
 
-/// The text that ends a turn on an error, such as a provider's error event or
-/// a reply in the wrong language. The prompt then answers with a JSON-RPC
-/// error, so this text is the only reason the turn ended, and ACP v1 says an
-/// agent must not rely on a notice for that. It stays an agent message for
-/// every client (`tests/tla/acp/AcpNotices.tla` NoTurnEndingNotice).
+/// The text that ends a turn on an error, such as a provider's error event.
+/// The prompt then answers with a JSON-RPC error, so this text is the only
+/// reason the turn ended, and ACP v1 says an agent must not rely on a notice
+/// for that. It stays an agent message for every client
+/// (`tests/tla/acp/AcpNotices.tla` NoTurnEndingNotice).
 fn pushTurnFailureNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     // A failed send (a closed client or no memory) must not end the turn early: the prompt still answers with its error.

@@ -47,7 +47,8 @@ pub fn envTarget(env: Env) ?Target {
 pub fn rexPath(alloc: std.mem.Allocator, rex_bin_dir: []const u8, workspace_root: []const u8) ?[]const u8 {
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
-    const real = checkedRexPath(scratch.allocator(), rex_bin_dir, workspace_root, std.c.getuid()) catch |err| {
+    const uid: std.c.uid_t = if (comptime @import("builtin").target.os.tag == .windows) 0 else std.c.getuid();
+    const real = checkedRexPath(scratch.allocator(), rex_bin_dir, workspace_root, uid) catch |err| {
         debug_trace.logf(trace_scope, "rex gate closed check=rex path error={s}", .{@errorName(err)});
         return null;
     } orelse return null;
@@ -86,6 +87,12 @@ fn validBlock(block: ?[]const u8) bool {
 
 /// Checks the rex file and returns its real path, which lives in `a`.
 fn checkedRexPath(a: std.mem.Allocator, bin_dir: []const u8, workspace_root: []const u8, uid: std.c.uid_t) !?[]const u8 {
+    if (comptime builtin.target.os.tag == .windows) {
+        // The rex gate is a POSIX contract: it checks a `unix://` socket's
+        // mode and owner, and `stat`'s mode bits are not in the Windows C
+        // runtime. No rex is found there.
+        return refusePath("rex is a POSIX surface");
+    }
     const rex = try std.Io.Dir.path.join(a, &.{ bin_dir, rex_name });
     const stat = (try statNoFollow(a, rex)) orelse return refusePath("rex missing");
     if ((stat.mode & std.c.S.IFMT) != std.c.S.IFREG) return refusePath("rex is not a regular file");
@@ -112,6 +119,12 @@ const PathStat = struct {
 
 /// Stats `path` itself: a symlink in the last part is not followed. Null when the stat fails.
 fn statNoFollow(a: std.mem.Allocator, path: []const u8) !?PathStat {
+    if (comptime builtin.target.os.tag == .windows) {
+        // rex is reached only through a `unix://` socket, which Windows has no
+        // path to, and `fstatat` is not part of the C runtime it links: no
+        // rex is found there, so the gate never opens.
+        return null;
+    }
     const path_z = try a.dupeSentinel(u8, path, 0);
     if (comptime builtin.target.os.tag == .linux) {
         const linux = std.os.linux;

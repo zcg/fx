@@ -20,6 +20,7 @@ const process_group = @import("../shared/process_group.zig");
 const close_latch = @import("../shared/close_latch.zig");
 const net_connect = @import("../shared/net_connect.zig");
 const poll_once = @import("../shared/poll_once.zig");
+const readiness = @import("../shared/readiness.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const signal_storm = @import("../shared/testing_signal_storm.zig");
 const owner = @import("owner.zig");
@@ -193,7 +194,54 @@ pub const Client = struct {
         return @min(current_ms *| 2, max_retry_ms);
     }
 
+    /// `waitReadyPipe` on Windows, where a descriptor is a handle and
+    /// `std.posix.poll` is `WSAPoll`, which takes only sockets: `readiness`
+    /// asks a pipe with `PeekNamedPipe` instead. The handle is always this
+    /// process's own, so it is closed on every outcome.
+    fn waitReadyPipeWindows(c: *Client, pipe: std.Io.File, deadline: i64) ReadyOutcome {
+        defer pipe.close(c.io);
+        while (true) {
+            const left = deadline - c.now();
+            if (left <= 0) {
+                debug_trace.logf("mcp-owner", "event=owner_ready_dropped reason=timeout", .{});
+                return .timeout;
+            }
+            var watches = [_]readiness.Watch{.{ .fd = pipe.handle }};
+            const ready = readiness.pollDescriptors(&watches, .{ .milliseconds = @intCast(@min(left, std.math.maxInt(u32))) }) catch |err| {
+                debug_trace.logf("mcp-owner", "event=owner_ready_dropped reason=poll err={s}", .{@errorName(err)});
+                return .eof;
+            };
+            if (watches[0].events.errored) {
+                debug_trace.logf("mcp-owner", "event=owner_ready_eof reason=errored", .{});
+                return .eof;
+            }
+            if (ready == 0) {
+                debug_trace.logf("mcp-owner", "event=owner_ready_dropped reason=timeout", .{});
+                return .timeout;
+            }
+            if (!watches[0].events.any()) continue;
+            var byte: [1]u8 = undefined;
+            const n = io_mod.readFd(pipe.handle, &byte) catch {
+                debug_trace.logf("mcp-owner", "event=owner_ready_dropped reason=read", .{});
+                return .eof;
+            };
+            if (n == 1) {
+                debug_trace.logf("mcp-owner", "event=owner_ready byte={d}", .{byte[0]});
+                return .ready;
+            }
+            debug_trace.logf("mcp-owner", "event=owner_ready_eof", .{});
+            return .eof;
+        }
+    }
+
     fn waitReadyPipe(c: *Client, pipe: std.Io.File, deadline: i64) ReadyOutcome {
+        if (comptime builtin.target.os.tag == .windows) return waitReadyPipeWindows(c, pipe, deadline);
+        return waitReadyPipePosix(c, pipe, deadline);
+    }
+
+    /// `waitReadyPipe` where `std.posix.poll` exists. The owner's ready signal
+    /// is a byte on a pipe, so the wait is a POSIX poll of that descriptor.
+    fn waitReadyPipePosix(c: *Client, pipe: std.Io.File, deadline: i64) ReadyOutcome {
         var close_pipe = true;
         defer if (close_pipe) pipe.close(c.io);
         while (true) {
@@ -255,7 +303,7 @@ pub const Client = struct {
                 net_connect.setCloexec(fds[1]) catch {};
                 if (hook(c.io, c.fx_home, fds[1])) |pid| {
                     c.spawned.append(c.gpa, pid) catch |err| {
-                        debug_trace.logf("mcp-owner", "owner pid not kept reason={s} pid={d}", .{ @errorName(err), pid });
+                        debug_trace.logf("mcp-owner", "owner pid not kept reason={s} pid={d}", .{ @errorName(err), io_mod.pidNumber(pid) });
                     };
                 }
                 return .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
@@ -275,7 +323,8 @@ pub const Client = struct {
             .stdin = .ignore,
             .stdout = .pipe,
             .stderr = .ignore,
-            .pgid = 0,
+            // A process group is a POSIX id; Windows has none to join.
+            .pgid = if (comptime builtin.target.os.tag == .windows) null else 0,
         }, .mcp_owner) catch |err| {
             debug_trace.logf("mcp-owner", "owner not started err={s}", .{@errorName(err)});
             return null;
@@ -288,9 +337,9 @@ pub const Client = struct {
         // Kept until it exits, so a session that outlives its owner reaps it
         // rather than leaving a zombie in its process table.
         c.spawned.append(c.gpa, pid) catch |err| {
-            debug_trace.logf("mcp-owner", "owner pid not kept reason={s} pid={d}", .{ @errorName(err), pid });
+            debug_trace.logf("mcp-owner", "owner pid not kept reason={s} pid={d}", .{ @errorName(err), io_mod.pidNumber(pid) });
         };
-        debug_trace.logf("mcp-owner", "owner started pid={d}", .{pid});
+        debug_trace.logf("mcp-owner", "owner started pid={d}", .{io_mod.pidNumber(pid)});
         if (child.stdout) |out| {
             // Best effort: the ready pipe is closed right after `waitReadyPipe` returns.
             net_connect.setCloexec(out.handle) catch {};
@@ -333,7 +382,7 @@ pub const Client = struct {
         }
         var client = c;
         c.write_mutex.lockUncancelable(c.io);
-        const sent = client.sendOn(stream, .{ .hello = .{ .pid = @intCast(std.c.getpid()) } });
+        const sent = client.sendOn(stream, .{ .hello = .{ .pid = io_mod.currentProcessIdNumber() } });
         c.write_mutex.unlock(c.io);
         try sent;
         // The welcome names the owner, and its version must match ours.
@@ -371,8 +420,20 @@ pub const Client = struct {
         debug_trace.logf("mcp-owner", "owner connected socket={s}", .{c.socket_path});
     }
 
+    /// `waitReadable` on Windows: `readiness` asks the socket directly, where
+    /// `std.posix.poll` is `WSAPoll` and not part of the Windows build.
+    fn waitReadableWindows(c: *Client, stream: std.Io.net.Stream, deadline: i64) !void {
+        while (true) {
+            const left = deadline - c.now();
+            if (left <= 0) return error.SharingUnavailable;
+            const events = readiness.waitReadable(stream.socket.handle, .{ .milliseconds = @intCast(@min(left, std.math.maxInt(u32))) }) catch return error.SharingUnavailable;
+            if (events.any()) return;
+        }
+    }
+
     /// Waits until the socket has bytes to read or `deadline` passes.
     fn waitReadable(c: *Client, stream: std.Io.net.Stream, deadline: i64) !void {
+        if (comptime builtin.target.os.tag == .windows) return waitReadableWindows(c, stream, deadline);
         while (true) {
             const left = deadline - c.now();
             if (left <= 0) return error.SharingUnavailable;
@@ -554,6 +615,7 @@ fn ownersKeptAfter(fake: *FakeOwnerWaitpid) !std.ArrayList(std.c.pid_t) {
 }
 
 test "an owner wait that a signal interrupted asks again and keeps a running owner" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fake = FakeOwnerWaitpid{ .replies = &.{
         .{ .waited = -1, .err = .INTR },
         .{ .waited = 0, .err = .SUCCESS },
@@ -584,6 +646,7 @@ test "an owner wait that finds no child to wait for drops the owner" {
 }
 
 test "an owner wait that finds the owner still running keeps it" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fake = FakeOwnerWaitpid{ .replies = &.{.{ .waited = 0, .err = .SUCCESS }} };
     var kept = try ownersKeptAfter(&fake);
     defer kept.deinit(testing.allocator);
@@ -607,6 +670,7 @@ const FakeOwnersWaitpid = struct {
 };
 
 test "dropping reaped owners asks each owner once a removal moves it and keeps only the running ones" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const running: child_wait.WaitpidResult = .{ .waited = 0, .err = .SUCCESS };
     const interrupted: child_wait.WaitpidResult = .{ .waited = -1, .err = .INTR };
     var fake = FakeOwnersWaitpid{ .replies = .{
@@ -643,9 +707,9 @@ fn removeTestDir(path: []const u8) void {
 /// A short fx home under `/tmp`: a Unix socket path stops at 103 bytes and a
 /// test's tmpDir real path is longer than that.
 fn shortHome(alloc: Allocator, tag: []const u8) ![]u8 {
-    const path = try alloc.print("/tmp/fx-owner-{s}-{d}", .{ tag, std.c.getpid() });
+    const path = try alloc.print("/tmp/fx-owner-{s}-{d}", .{ tag, io_mod.currentProcessIdNumber() });
     removeTestDir(path);
-    try std.Io.Dir.cwd().createDir(testing.io, path, .fromMode(0o700));
+    try std.Io.Dir.cwd().createDir(testing.io, path, io_mod.permissionsForMode(0o700));
     return path;
 }
 
@@ -757,6 +821,7 @@ fn silentPeer(io: std.Io, path: []const u8) void {
 fn wakeNothing(_: *anyopaque) void {}
 
 test "closing a client whose reader waits for a frame returns at once" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const home = try shortHome(alloc, "close");
     defer {
@@ -793,6 +858,7 @@ test "closing a client whose reader waits for a frame returns at once" {
 }
 
 test "a close's pass ends every connection to the owner, and each client still closes" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const home = try shortHome(alloc, "end");
     defer {
@@ -835,6 +901,7 @@ test "a close's pass ends every connection to the owner, and each client still c
 }
 
 test "a connect after a close's save holds, and opens no connection to the owner" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const home = try shortHome(alloc, "held");
     defer {
@@ -885,6 +952,7 @@ test "a connect after a close's save holds, and opens no connection to the owner
 }
 
 test "a welcome from another wire version is sharing unavailable" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const home = try shortHome(alloc, "version");
     defer {
@@ -908,6 +976,7 @@ test "a welcome from another wire version is sharing unavailable" {
 }
 
 test "a session that stops taking frames caps its queue and stops sharing" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const home = try shortHome(alloc, "cap");
     defer {
@@ -949,6 +1018,7 @@ test "a session that stops taking frames caps its queue and stops sharing" {
 }
 
 test "a peer that never welcomes the client makes it give up by its deadline" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const home = try shortHome(alloc, "silent");
     defer {
@@ -994,6 +1064,7 @@ test "a peer that never welcomes the client makes it give up by its deadline" {
 }
 
 test "an owner the session starts is reaped once it exits, so none stays a zombie" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const home = try shortHome(alloc, "reap");
     defer {
@@ -1037,6 +1108,7 @@ test "an fx home whose socket path is too long cannot share" {
 }
 
 test "a spawned owner connects right after signaling ready with no retry sleep" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const home = try shortHome(alloc, "ready");
     defer {
@@ -1163,6 +1235,7 @@ test "a spawned owner connects right after signaling ready with no retry sleep" 
 }
 
 test "an owner that exits with LockBusy gives EOF and does not wait for the deadline" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const home = try shortHome(alloc, "lockeof");
     defer {
@@ -1306,6 +1379,7 @@ test "an owner that exits with LockBusy gives EOF and does not wait for the dead
 }
 
 test "a round without a fresh spawn probes with growing backoff capped at the deadline" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const home = try shortHome(alloc, "backoff");
     defer {
@@ -1379,6 +1453,7 @@ test "backoff pause doubles from 5 ms and caps at 100 ms" {
 }
 
 test "waitReadyPipe returns eof immediately on POLLNVAL" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const home = try shortHome(alloc, "pollnval");
     defer {
@@ -1416,6 +1491,7 @@ test "waitReadyPipe returns eof immediately on POLLNVAL" {
 }
 
 test "ensureReady returns SharingUnavailable and traces owner_ready_dropped when the ready pipe hits its deadline" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const home = try shortHome(alloc, "readydrop");
     defer {
@@ -1481,6 +1557,7 @@ fn expectStormWaitEnded(started_ms: i64, what: []const u8) !void {
 }
 
 test "the wait for a spawned owner's ready byte keeps its deadline while signals interrupt it" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const home = try shortHome(alloc, "ready-storm");
     defer {
@@ -1506,6 +1583,7 @@ test "the wait for a spawned owner's ready byte keeps its deadline while signals
 }
 
 test "the wait for the owner's welcome keeps its deadline while signals interrupt it" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const home = try shortHome(alloc, "welcome-storm");
     defer {

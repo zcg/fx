@@ -11,7 +11,19 @@
 //! standalone (`RULES.md` R1.7, R3.9).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const manifest = @import("manifest.zig");
+
+/// Owner-only directory permissions. The mod store stays standalone (it may
+/// import only std, builtin, and its siblings), so the platform branch lives
+/// here rather than in `io.zig`: Windows has no mode bits, and `fromMode`
+/// does not compile there.
+pub fn privateDirPermissions() std.Io.File.Permissions {
+    if (comptime modeIsEnforced) return std.Io.File.Permissions.fromMode(@intCast(0o700));
+    return .default_dir;
+}
+
+const modeIsEnforced = builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi;
 
 pub const default_lock_deadline_ms: u64 = 2_000;
 pub const default_max_resolve_attempts: usize = 8;
@@ -105,7 +117,7 @@ pub fn parseLinkTarget(target: []const u8, mod_name: []const u8) ?[token_hex_byt
 /// Opens or creates `<root>/.locks/pins` with private `0o700` permissions,
 /// rejecting symlinks. Caller owns the returned directory handle.
 pub fn openOrCreatePrivatePinsDir(root_dir: std.Io.Dir, io: std.Io) !std.Io.Dir {
-    root_dir.createDir(io, locks_dir_name, .fromMode(0o700)) catch |err| switch (err) {
+    root_dir.createDir(io, locks_dir_name, privateDirPermissions()) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,
     };
@@ -115,7 +127,7 @@ pub fn openOrCreatePrivatePinsDir(root_dir: std.Io.Dir, io: std.Io) !std.Io.Dir 
     });
     defer locks_dir.close(io);
 
-    locks_dir.createDir(io, pins_dir_name, .fromMode(0o700)) catch |err| switch (err) {
+    locks_dir.createDir(io, pins_dir_name, privateDirPermissions()) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,
     };

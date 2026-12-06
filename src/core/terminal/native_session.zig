@@ -2,6 +2,7 @@ const std = @import("std");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const contracts = @import("contracts.zig");
+const env_settings = @import("../config/env_settings.zig");
 const terminal_engine = @import("engine.zig");
 const shell_resolver = @import("shell_resolver.zig");
 const terminal_store = @import("store.zig");
@@ -230,7 +231,7 @@ const LauncherControl = struct {
                     self.bootstrap_path,
                 ) catch {};
                 try writeControlFd(
-                    io_mod.stderrHandle(),
+                    report_fd,
                     .shell_ready,
                     @intCast(self.child_pid),
                 );
@@ -244,7 +245,7 @@ const LauncherControl = struct {
                     self.command_path.?,
                 ) catch {};
                 try writeControlFd(
-                    io_mod.stderrHandle(),
+                    report_fd,
                     .command_started,
                     @intCast(self.child_pid),
                 );

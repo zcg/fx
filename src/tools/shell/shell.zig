@@ -359,7 +359,52 @@ pub fn decode(
         defer ctx.allocator.free(repaired);
         if (try decode_input(ctx, repaired)) |input| return .{ .input = input };
     }
-    return .{ .failure = try request_correction(ctx.allocator, args_json, ctx.session_child_capability != null) };
+    return .{ .failure = try requestCorrectionFor(
+        ctx.allocator,
+        ctx.scratch_allocator,
+        args_json,
+        ctx.session_child_capability != null,
+        runnerFieldOn(ctx),
+    ) };
+}
+
+/// The field that asks for a sandbox placement. Decode reads it through the run
+/// contract, and inference skips it, so the key is named here once.
+const runner_key = "runner";
+
+const runner_value_message = "runner must be \"local\" or \"remote\"";
+
+/// Whether the runner field is on for this surface. WASM never loads a sandbox policy (A4), so the field
+/// is never offered there.
+fn runnerFieldOn(ctx: tool_dispatch.DispatchContext) bool {
+    if (comptime host_target.is_wasm) return false;
+    return ctx.sandbox_policy != null;
+}
+
+fn isRunnerWord(value: std.json.Value) bool {
+    return value == .string and (std.mem.eql(u8, value.string, "local") or std.mem.eql(u8, value.string, "remote"));
+}
+
+/// E1: with the runner field on, a `run` whose `runner` is neither `local` nor
+/// `remote` is refused before anything else is read. Other actions are left to
+/// the field check, which refuses `runner` on them.
+fn runnerValueProblem(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!?[]u8 {
+    if (comptime host_target.is_wasm) return null;
+    if (ctx.sandbox_policy == null) return null;
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
+    defer mem_utils.deinit_arena(arena_state);
+    const arena = arena_state.allocator();
+    const raw = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    if (raw != .object) return null;
+    const action = raw.object.get("action") orelse return null;
+    if (action != .string or !std.mem.eql(u8, action.string, "run")) return null;
+    const value = raw.object.get(runner_key) orelse return null;
+    if (value == .null) return null;
+    if (isRunnerWord(value)) return null;
+    return try ctx.allocator.dupe(u8, runner_value_message);
 }
 
 /// The call rewritten so a command sent in `action` is in `command`, or null

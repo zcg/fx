@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const collections = @import("../shared/collections.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const io_mod = @import("../shared/io.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");

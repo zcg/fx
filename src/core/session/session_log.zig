@@ -15,6 +15,8 @@ const session_replay = @import("session_replay.zig");
 const result_store = @import("result_store.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
 const json_decode = @import("../shared/json_decode.zig");
+const json_depth = @import("../shared/json_depth.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const private_file_permissions = io_mod.permissionsForMode(0o600);
 
 const Allocator = std.mem.Allocator;

@@ -36,7 +36,7 @@ pub const signal_exit_base = 128;
 /// would, and does not return. It runs on the closer thread, after the save,
 /// and is a signal handler too, so a host whose closer cannot start installs
 /// it directly.
-pub const Finish = std.posix.Sigaction.handler_fn;
+pub const Finish = *const fn (std.posix.SIG) callconv(.c) void;
 
 /// Who ends fx: `open` until one claims it, then the close signal the
 /// handler took, or `exit_claimed` once the host's own exit came first.
@@ -51,7 +51,7 @@ const input_closed: i32 = std.math.maxInt(i32);
 /// and so before any host installs `handler`. They are atomic because a
 /// signal can run the handler on a thread that never synchronized with the
 /// start. The closer thread gets its own copies when it spawns.
-var wake_write: std.atomic.Value(std.posix.fd_t) = .init(-1);
+var wake_write: std.atomic.Value(std.posix.fd_t) = .init(if (builtin.target.os.tag == .windows) undefined else -1);
 var host_finish: std.atomic.Value(?Finish) = .init(null);
 
 /// Set by `start` on the host's main thread, and read only there.
@@ -157,6 +157,9 @@ fn stopEveryProcess() void {
 /// `handler`. Returns false when the thread cannot run; the host then ends
 /// by the signal without the save.
 pub fn start(finish: Finish) bool {
+    // No close signal reaches a Windows process, so there is no closer thread
+    // to start; its console handler ends fx instead.
+    if (comptime builtin.target.os.tag == .windows) return false;
     if (started) return true;
     // Close-on-exec, so the commands and servers fx starts do not inherit it.
     const wake = std.Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch return false;
@@ -175,11 +178,20 @@ pub fn start(finish: Finish) bool {
 
 /// The signals that close a process with no terminal of its own, where an
 /// outside SIGINT is a close too (`fx acp`).
-const all_close_signals = [_]std.posix.SIG{ .TERM, .HUP, .INT };
+const all_close_signals = if (builtin.target.os.tag == .windows)
+    [0]std.posix.SIG{}
+else
+    [_]std.posix.SIG{ .TERM, .HUP, .INT };
 
 /// What each signal had before `installAll` took it, so `restore` puts it
 /// back. Null for a signal the install left alone.
-pub const Installed = struct {
+pub const Installed = if (builtin.target.os.tag == .windows) struct {
+    /// Windows installs no signal handler here: the console control handler in
+    /// `app_lifecycle` ends fx, and the process's own end removes it.
+    pub fn restore(self: *Installed) void {
+        _ = self;
+    }
+} else struct {
     old: [all_close_signals.len]?std.posix.Sigaction = @splat(null),
 
     pub fn restore(self: *Installed) void {
@@ -196,6 +208,7 @@ pub const Installed = struct {
 /// fx with it ignored, as `nohup` does SIGHUP, expects fx not to take it.
 /// Without the closer, `finish` takes the signals itself.
 pub fn installAll(finish: Finish) Installed {
+    if (comptime builtin.target.os.tag == .windows) return .{};
     const action: std.posix.Sigaction = .{
         .handler = .{ .handler = if (start(finish)) handler else finish },
         .mask = std.posix.sigemptyset(),
@@ -256,6 +269,14 @@ fn holdBeforeFinish() void {
 /// back any claim on the end of fx, so the next `start` begins again.
 pub fn resetForTest() void {
     if (comptime !builtin.is_test) @compileError("resetForTest is test-only");
+    if (comptime builtin.target.os.tag == .windows) {
+        // No wake pipe was ever made, so only the flags go back.
+        host_finish.store(null, .seq_cst);
+        started = false;
+        end_claim.store(open, .seq_cst);
+        held_claims_for_test.store(0, .seq_cst);
+        return;
+    }
     const write_end = wake_write.swap(-1, .seq_cst);
     if (write_end >= 0) _ = std.c.close(write_end);
     host_finish.store(null, .seq_cst);
@@ -303,6 +324,7 @@ fn resetAll() void {
 // (`zig build test -Dsanitize-thread=true`): a host's state that reaches the
 // closer thread or the handler unordered is a race it reports.
 test "a close signal on a thread that never synchronized with the start reaches the host's finish" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     resetAll();
     defer resetAll();
     // A signal can land on a thread that started before the closer and has
@@ -348,6 +370,7 @@ const Claimer = struct {
 };
 
 test "claimExit and claimClose hold once a close signal was taken, before the closer's save began" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     for ([_]Claimer.Claim{ .exit, .hang_up, .end_of_input }) |claim| {
         resetAll();
         defer resetAll();
@@ -365,6 +388,7 @@ test "claimExit and claimClose hold once a close signal was taken, before the cl
 }
 
 test "a close signal after the host claimed its exit ends fx by that signal at once" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     resetAll();
     defer resetAll();
     try std.testing.expect(start(TestFinish.finish));
@@ -378,6 +402,7 @@ test "a close signal after the host claimed its exit ends fx by that signal at o
 fn testFinish(_: std.posix.SIG) callconv(.c) void {}
 
 test "installAll hands the closer each close signal, leaves one that starts ignored, and restore gives each back" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const at_default: std.posix.Sigaction = .{
         .handler = .{ .handler = std.posix.SIG.DFL },
         .mask = std.posix.sigemptyset(),
@@ -412,6 +437,7 @@ test "installAll hands the closer each close signal, leaves one that starts igno
 }
 
 test "a close signal after a close that fx started itself changes nothing" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     for ([_]?std.posix.SIG{ null, .HUP }) |close| {
         resetAll();
         defer resetAll();

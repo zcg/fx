@@ -75,8 +75,11 @@ pub fn authPickerRowCount(view: auth_runtime.PickerView) u16 {
         }
         return 4;
     }
-    if (view.stage == .root and view.include_skip) return 18;
-    if (isSetupListStage(view.stage)) return @intCast(2 + @max(view.choiceCount(), 1));
+    if (view.stage == .root and view.include_skip) return 20;
+    if (isSetupListStage(view.stage)) {
+        const detail_count = view.selectedDetailLines().len;
+        return @intCast(2 + @max(view.choiceCount(), 1) + if (detail_count > 0) 1 + detail_count else 0);
+    }
     return @intCast(1 + @max(view.choiceCount(), 1));
 }
 

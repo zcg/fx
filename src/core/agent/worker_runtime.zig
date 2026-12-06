@@ -169,6 +169,10 @@ pub const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "yolo_acknowledged", .reason = "a one-time notice, not a setting" },
     .{ .field = "permission_rules", .reason = "the session's permissions; admission carries them" },
     .{ .field = "agent_step_limit", .reason = "a turn setting the host's Config carries until Config's copies of turn settings go (FXC-3069)" },
+    .{ .field = "subagent_agent_step_limit", .reason = "the step bound each subagent job starts with; the host sets it on the child" },
+    .{ .field = "subagent_max_children", .reason = "the host's subagent fan-out limit" },
+    .{ .field = "subagent_max_depth", .reason = "the host's subagent tree depth limit" },
+    .{ .field = "review_effort", .reason = "the level the reviewer's own request asks for; the review carries it" },
     .{ .field = "context_limits", .reason = "a turn setting the host's Config carries until Config's copies of turn settings go (FXC-3069)" },
     .{ .field = "tool_placement", .reason = "which tools the host offers; its tool projection reads it" },
     .{ .field = "context_enabled", .reason = "whether the host gathers project context, a host service" },
@@ -179,6 +183,8 @@ pub const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "fast_mode_source", .reason = "where fast mode came from, for saving preferences" },
     .{ .field = "slash_menu_categories", .reason = "a terminal preference" },
     .{ .field = "collapse_tool_calls", .reason = "a terminal preference" },
+    .{ .field = "show_full_commands", .reason = "a terminal preference" },
+    .{ .field = "startup_scrollback", .reason = "a terminal preference" },
     .{ .field = "auto_upgrade", .reason = "an update preference" },
     .{ .field = "rex_resume_rule", .reason = "a terminal preference" },
     .{ .field = "update_channel", .reason = "an update preference" },
@@ -3817,7 +3823,11 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         self.agent_turn_settings.effort = effort;
-        for (self.queued_prompts.items) |*prompt| prompt.agent_settings.effort = effort;
+        self.agent_turn_settings.effort_if_unlisted = if_unlisted;
+        for (self.queued_prompts.items) |*prompt| {
+            prompt.agent_settings.effort = effort;
+            prompt.agent_settings.effort_if_unlisted = if_unlisted;
+        }
         // A running turn keeps the effort it started with. Its config was
         // copied when the turn began, so changing the level here deliberately
         // does not reach it: one turn reasons at one level, which keeps its

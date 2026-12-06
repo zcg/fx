@@ -17,6 +17,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const io_mod = @import("../shared/io.zig");
+const end_test_controls = @import("end_test_controls.zig");
+const hold_marker = @import("../shared/hold_marker.zig");
 
 const private_file_permissions = io_mod.permissionsForMode(0o600);
 const max_hold_ms = 60_000;
@@ -48,7 +50,7 @@ pub fn holdWrite(child_id: []const u8) void {
     var contents_buf: [256]u8 = undefined;
     const contents = std.mem.print(&contents_buf, "close_write child={s}", .{child_id}) catch return;
     hold_marker.write(marker, contents) catch return;
-    const deadline = io_mod.milliTimestamp() + end_test_controls.max_hold_ms;
+    const deadline = io_mod.milliTimestamp() + max_hold_ms;
     while (!end_test_controls.pathExists(release) and !end_test_controls.pathExists(own_release) and io_mod.milliTimestamp() < deadline) {
         io_mod.sleep(std.time.ns_per_ms);
     }

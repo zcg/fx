@@ -1155,12 +1155,19 @@ fn writeAuthState(r: *Records, app: anytype) !void {
     });
 }
 
-fn writeProcess(r: *Records) !void {
+fn writeProcess(r: *Records, crash_report: bool) !void {
     const pid = io_mod.currentProcessIdNumber();
     try r.beginObject("process");
     try r.number("pid", pid);
     if (countOpenFileDescriptors()) |fd_count| try r.number("open_fds", fd_count);
-    if (processMemorySnapshot(r.arena, io_mod.pidFromNumber(pid)) catch null) |ps_output| try writeProcessMemory(r, ps_output);
+    // A crash report saves while the terminal is still raw, and nothing bounds
+    // `ps`, so it runs no `ps` and records the memory as unavailable, the object
+    // with a `status` that `/trace` gives a section it cannot read.
+    if (crash_report) {
+        try r.writeObject("memory", .{ .status = textVal("unavailable") });
+    } else if (processMemorySnapshot(r.arena, io_mod.pidFromNumber(pid)) catch null) |ps_output| {
+        try writeProcessMemory(r, ps_output);
+    }
     try r.endObject();
 }
 

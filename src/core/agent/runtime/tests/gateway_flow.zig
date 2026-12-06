@@ -15497,10 +15497,10 @@ test "processQueuedPrompt shows a continued answer's text once when the turn end
     try std.testing.expect(std.mem.find(u8, saved, "3 times in a row before it was complete, so fx stopped the turn.") != null);
 }
 
-test "processQueuedPrompt shows a short cut part that waited for the language check before the answer goes on" {
+test "processQueuedPrompt shows a short cut part before the answer goes on" {
     const alloc = std.testing.allocator;
-    // Under five letters, the part is still held for the reply language
-    // check when the limit cuts it.
+    // The limit cuts a part short: it reaches the screen once, and the text
+    // after it joins it.
     const completions = [_]FakeCompletion{
         .{ .chunks = &.{"Beta."}, .content = "Beta.", .finish_reason = .length },
         .{ .chunks = &.{" and more text here."}, .content = " and more text here." },

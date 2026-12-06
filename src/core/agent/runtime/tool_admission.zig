@@ -17,6 +17,7 @@ const test_builtin_tools = if (builtin.is_test)
 else
     struct {};
 const io_mod = @import("../../shared/io.zig");
+const testing_allocator = @import("../../shared/testing_allocator.zig");
 const managed_execution_contract = @import("../../execution/managed_execution_contract.zig");
 
 const runtime_deps = @import("deps.zig");
@@ -38,7 +39,7 @@ const PermissionActionId = [std.crypto.hash.sha2.Sha256.digest_length]u8;
 /// two rather than a hand-picked number below it: running out here would
 /// silently reload the reviewer for actions already judged.
 const max_turn_review_holds: usize = @max(128, managed_execution_contract.max_live_entries);
-const max_turn_unavailable_attempts: usize = max_turn_review_holds;
+const max_turn_unavailable_reviews: usize = max_turn_review_holds;
 const max_consecutive_malformed_argument_batches: usize = 3;
 
 const CachedReviewHold = struct {

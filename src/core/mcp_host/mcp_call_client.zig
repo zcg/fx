@@ -168,6 +168,7 @@ fn readStdinArguments(arena: Allocator, file: std.Io.File) ![]const u8 {
 /// The arguments object of a call: the JSON argument, stdin for `-`, or `{}`
 /// for none. Null after telling the user what is wrong with it.
 fn readArguments(arena: Allocator, err: *Writer, arguments: ?[]const u8) !?[]const u8 {
+    const io = io_mod.getIo();
     const arguments_json = blk: {
         const raw = arguments orelse break :blk "{}";
         if (!std.mem.eql(u8, raw, "-")) break :blk raw;

@@ -116,11 +116,12 @@ test "terminal ended failures are recognized only by their exact code" {
 }
 
 pub fn inspectTerminalActionFieldCorrection(
+    alloc: Allocator,
     output: []const u8,
 ) Allocator.Error!?TerminalActionFieldCorrectionView {
     var parsed = std.json.parseFromSlice(
         std.json.Value,
-        tool_dispatch.presentation_scratch_allocator,
+        alloc,
         output,
         .{},
     ) catch |err| return switch (err) {

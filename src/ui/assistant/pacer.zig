@@ -256,11 +256,7 @@ pub const SgrState = struct {
 
 pub const AssistantPacer = struct {
     pending: std.ArrayList(u8) = .empty,
-    /// How many bytes of `pending` were already emitted. Consumers read from
-    /// here instead of shifting the buffer, so a long reply costs one copy
-    /// when it is drained rather than one per tick
-    /// (docs/audit/2026-11-06-full-review.md section 12.2).
-    deferred_turn: ?FinishedPrompt = null,
+    deferred_presentation: ?DeferredPresentation = null,
     deferred_started_ns: ?i128 = null,
     /// Calls whose Ctrl+O lines wait for the text before them, which is still
     /// pending. Owned; written once that text is shown, before a deferred
@@ -317,24 +313,14 @@ pub const AssistantPacer = struct {
     }
 
     pub fn hasPending(self: *const AssistantPacer) bool {
-        return self.remaining().len > 0 or self.deferred_turn != null or self.held_calls.items.len > 0;
-    }
-
-    /// The bytes not yet emitted.
-    ///
-    /// `consume` removes them from the buffer as they go out, so the buffer
-    /// holds exactly what is left to show. Every caller reads that as "how much
-    /// is pending", including the check that writes a held call line, so the
-    /// two must not drift apart.
-    fn remaining(self: *const AssistantPacer) []const u8 {
-        return self.pending.items;
+        return self.pending.items.len > 0 or self.tail_slots.items.len > 0 or self.deferred_presentation != null or self.held_calls.items.len > 0;
     }
 
     /// Holds a call's Ctrl+O line while the text before it is still pending,
     /// so writing the line never shows that text early. Returns false when
     /// nothing is pending and the caller writes the line now.
     pub fn holdModelCall(self: *AssistantPacer, alloc: Allocator, record: types.ModelCallRecord) !bool {
-        if (self.remaining().len == 0) return false;
+        if (self.pending.items.len == 0 and self.tail_slots.items.len == 0) return false;
         const owned = try types.dupeModelCallRecord(alloc, record);
         self.held_calls.append(alloc, owned) catch |err| {
             types.freeModelCallRecordStrings(alloc, owned);
@@ -483,11 +469,14 @@ pub const AssistantPacer = struct {
         }
     }
 
-    pub fn deferFinish(self: *AssistantPacer, alloc: Allocator, finished: FinishedPrompt) !bool {
-        if (self.remaining().len == 0) return false;
-        if (self.deferred_turn) |old| {
-            types.freeFinishedPrompt(alloc, old);
-            self.deferred_turn = null;
+    pub fn deferFinish(self: *AssistantPacer, presentation: DeferredPresentation) bool {
+        if (self.pending.items.len == 0 and self.tail_slots.items.len == 0) return false;
+        if (self.deferred_presentation != null) {
+            debug_trace.logf(
+                "pacer",
+                "deferred presentation dropped kind=deferred_presentation size=1 reason=superseded",
+                .{},
+            );
         }
         self.deferred_presentation = presentation;
         self.deferred_started_ns = null;
@@ -584,7 +573,35 @@ pub const AssistantPacer = struct {
     }
 
     pub fn tick(self: *AssistantPacer, alloc: Allocator, now_ns: i128, cb: TickCallbacks) !void {
-        if (self.remaining().len == 0) {
+        const raw_tick_elapsed_ns: i128 = if (self.last_tick_ns) |prev| now_ns - prev else reveal_frame_ns;
+        const tick_elapsed_ns: i128 = std.math.clamp(raw_tick_elapsed_ns, reveal_frame_ns, reveal_max_tick_elapsed_ns);
+        defer self.last_tick_ns = now_ns;
+
+        self.stampUnstampedTailSlots(now_ns);
+        const tail_count = self.tail_slots.items.len;
+        const emittable_len_at_entry = if (tail_count == 0 and self.pending.items.len > 0)
+            self.emittablePrefixLen()
+        else
+            0;
+        const word_backlog_at_entry = if (tail_count == 0 and emittable_len_at_entry > 0)
+            countPendingWords(self.pending.items[0..emittable_len_at_entry])
+        else
+            0;
+
+        const arrived: usize = if (tail_count > 0 or self.arrived_tail_steps > 0) blk: {
+            const count = self.arrived_tail_steps;
+            self.arrived_tail_steps = 0;
+            break :blk count;
+        } else if (self.pending.items.len > 0)
+            word_backlog_at_entry -| self.prev_word_backlog
+        else
+            0;
+
+        const rate_for_reveal = self.currentWindowRate(now_ns);
+        try self.recordRateSample(alloc, now_ns, arrived);
+
+        if (self.pending.items.len == 0 and tail_count == 0) {
+            self.prev_word_backlog = 0;
             self.writeHeldModelCalls(alloc, cb);
             self.fireDeferredFinish(now_ns, cb);
             return;
@@ -594,8 +611,95 @@ pub const AssistantPacer = struct {
             self.deferred_started_ns = now_ns;
         }
 
-        if (try self.emitPendingBlock(cb) == .drained or self.deferred_turn != null) {
-            if (self.remaining().len > 0) try self.neutralizeIncompleteTail(cb);
+        if (tail_count == 0 and emittable_len_at_entry == 0) {
+            self.prev_word_backlog = 0;
+            if (self.deferred_presentation != null and self.pending.items.len > 0) {
+                try self.neutralizeIncompleteTail(cb);
+                self.writeHeldModelCalls(alloc, cb);
+                self.fireDeferredFinish(now_ns, cb);
+            }
+            return;
+        }
+
+        const reveal_elapsed_ns: i128 = if (self.last_reveal_ns) |prev| now_ns - prev else reveal_frame_ns;
+        if (reveal_elapsed_ns < reveal_frame_ns) {
+            if (tail_count == 0) self.prev_word_backlog = word_backlog_at_entry;
+            return;
+        }
+
+        const finish_remaining_ns: ?i128 = if (self.deferred_presentation != null)
+            (self.deferred_started_ns.? + reveal_finish_window_ns) - now_ns
+        else
+            null;
+        if (tail_count > 0) {
+            const age_steps = self.expiredTailSlotCount(now_ns);
+            const plan = revealPlan(tail_count, rate_for_reveal, tick_elapsed_ns, finish_remaining_ns, age_steps);
+            const k = @min(tail_count, plan.steps);
+            if (k == 0) return;
+
+            const target_slot = self.tailAt(k - 1);
+            const wanted: usize = if (target_slot.released_target > self.released_bytes)
+                @min(self.pending.items.len, @as(usize, @intCast(target_slot.released_target - self.released_bytes)))
+            else
+                0;
+            var emit_len = emittablePrefixLenInSlice(self.pending.items[0..wanted]);
+            if (emit_len == 0 and wanted > 0) {
+                // A multi-byte UTF-8 or ANSI sequence can straddle `released_target` when
+                // bytes arrive across `setTail`; emit that single unit once complete so tick does not stall.
+                emit_len = firstCompleteUnitLen(self.pending.items);
+            }
+            if (emit_len > 0) {
+                try self.emitLen(cb, emit_len);
+            }
+            if (self.deferred_presentation != null and self.pending.items.len > 0 and self.emittablePrefixLen() == 0) {
+                try self.neutralizeIncompleteTail(cb);
+            }
+
+            var due_count: usize = 0;
+            while (due_count < k and self.tailAt(due_count).released_target <= self.released_bytes) : (due_count += 1) {}
+            if (emit_len > 0 or due_count > 0) {
+                self.last_reveal_ns = now_ns;
+                self.prev_word_backlog = 0;
+            }
+            if (due_count > 0) {
+                const due_slot = self.tailAt(due_count - 1);
+                self.popOldestTails(due_count);
+                try reportDueTailSlot(due_slot, cb);
+            }
+            if (emit_len > 0 or due_count > 0) {
+                debug_trace.logf(
+                    "pacer",
+                    "reveal k={d} backlog={d} rate_steps={d} window_steps={d} finish_steps={d} finishing={d}",
+                    .{ k, tail_count, plan.rate_steps, plan.window_steps, plan.finish_steps, @intFromBool(self.deferred_presentation != null) },
+                );
+            }
+        } else {
+            const plan = revealPlan(word_backlog_at_entry, rate_for_reveal, tick_elapsed_ns, finish_remaining_ns, 0);
+            const k = @min(word_backlog_at_entry, plan.steps);
+            if (k == 0) {
+                self.prev_word_backlog = word_backlog_at_entry;
+                return;
+            }
+
+            const emit_len = prefixBytesForWords(self.pending.items[0..emittable_len_at_entry], k);
+            if (emit_len > 0) {
+                self.last_reveal_ns = now_ns;
+                self.prev_word_backlog = word_backlog_at_entry - k;
+                try self.emitLen(cb, emit_len);
+                debug_trace.logf(
+                    "pacer",
+                    "reveal k={d} backlog={d} rate_steps={d} window_steps={d} finish_steps={d} finishing={d}",
+                    .{ k, word_backlog_at_entry, plan.rate_steps, plan.window_steps, plan.finish_steps, @intFromBool(self.deferred_presentation != null) },
+                );
+            } else {
+                self.prev_word_backlog = word_backlog_at_entry;
+            }
+            if (self.deferred_presentation != null and self.pending.items.len > 0 and self.emittablePrefixLen() == 0) {
+                try self.neutralizeIncompleteTail(cb);
+            }
+        }
+
+        if (self.pending.items.len == 0 and self.tail_slots.items.len == 0) {
             self.writeHeldModelCalls(alloc, cb);
             self.fireDeferredFinish(now_ns, cb);
         }
@@ -607,7 +711,7 @@ pub const AssistantPacer = struct {
         now_ns: i128,
         cb: TickCallbacks,
     ) !void {
-        if (self.remaining().len > 0) {
+        if (self.pending.items.len > 0) {
             switch (try self.emitPendingBlock(cb)) {
                 .drained => {},
                 .blocked => try self.neutralizeIncompleteTail(cb),
@@ -654,13 +758,17 @@ pub const AssistantPacer = struct {
     fn writeHeldModelCalls(self: *AssistantPacer, alloc: Allocator, cb: TickCallbacks) void {
         if (self.held_calls.items.len == 0) return;
         // A call's line is held until the text before it has been shown, and
-        // `consume` removes emitted bytes, so the buffer is empty exactly when
-        // nothing is left to show. Text still here would mean a caller skipped
-        // the emit and the line would appear before its own text; that is a
-        // pacer bug worth reporting rather than one worth ending a session
-        // over, so it is traced instead of asserted.
-        if (self.pending.items.len > 0) {
-            debug_trace.logf("ui_activity", "model call line written with text pending bytes={d}", .{self.pending.items.len});
+        // only emitted bytes leave the buffer, so an empty buffer with no tail
+        // waiting is exactly "nothing left to show". Text still here would mean
+        // a caller skipped the emit and the line would appear before its own
+        // text; that is a pacer bug worth reporting rather than one worth
+        // ending a session over, so it is traced instead of asserted.
+        if (self.pending.items.len > 0 or self.tail_slots.items.len > 0) {
+            debug_trace.logf(
+                "ui_activity",
+                "model call line written with text pending bytes={d} tails={d}",
+                .{ self.pending.items.len, self.tail_slots.items.len },
+            );
         }
         var calls = self.held_calls;
         self.held_calls = .empty;
@@ -686,14 +794,14 @@ pub const AssistantPacer = struct {
 
     fn emitPendingBlock(self: *AssistantPacer, cb: TickCallbacks) !FlushResult {
         try self.emitCompletePrefix(cb);
-        if (self.remaining().len == 0) {
+        if (self.pending.items.len == 0) {
             return .drained;
         }
         return .blocked;
     }
 
     fn neutralizeIncompleteTail(self: *AssistantPacer, cb: TickCallbacks) !void {
-        const tail = self.remaining();
+        const tail = self.pending.items;
         std.debug.assert(tail.len > 0);
         if (tail[0] == 0x1b) {
             const kind: []const u8 = if (tail.len == 1)
@@ -774,10 +882,10 @@ pub const AssistantPacer = struct {
             const opens_len = self.sgr.writeOpens(prefix_buf[reset.len..]);
             try cb.emit_fn(cb.emit_ctx, prefix_buf[0 .. reset.len + opens_len]);
         }
-        const payload = self.remaining()[0..i];
-        try cb.emit_fn(cb.emit_ctx, payload);
-        self.updateSgrFromEmitted(payload);
-        self.consume(i);
+
+        try cb.emit_fn(cb.emit_ctx, self.pending.items[0..len]);
+        self.updateSgrFromEmitted(self.pending.items[0..len]);
+        self.consume(len);
     }
 
     fn emittablePrefixLen(self: *const AssistantPacer) usize {
@@ -786,19 +894,19 @@ pub const AssistantPacer = struct {
 
     fn emittablePrefixLenInSlice(bytes: []const u8) usize {
         var i: usize = 0;
-        while (i < self.remaining().len) {
-            const first = self.remaining()[i];
+        while (i < bytes.len) {
+            const first = bytes[i];
             if (first == 0x1b) {
                 // Keep ANSI sequences atomic and hold incomplete tails for a later tick.
-                const end = display_width.ansiSequenceEnd(self.remaining(), i);
+                const end = display_width.ansiSequenceEnd(bytes, i);
                 if (end > i) {
-                    if (!ansiSequenceComplete(self.remaining(), i, end)) break;
+                    if (!ansiSequenceComplete(bytes, i, end)) break;
                     i = end;
                     continue;
                 }
             }
             const len = std.unicode.utf8ByteSequenceLength(first) catch 1;
-            if (i + len > self.remaining().len) break;
+            if (i + len > bytes.len) break;
             i += len;
         }
         return i;
@@ -889,11 +997,12 @@ pub const AssistantPacer = struct {
     }
 
     fn consume(self: *AssistantPacer, byte_count: usize) void {
-        const left = self.pending.items.len - byte_count;
-        if (left > 0) {
-            @memmove(self.pending.items[0..left], self.pending.items[byte_count..]);
+        self.released_bytes += byte_count;
+        const remaining = self.pending.items.len - byte_count;
+        if (remaining > 0) {
+            @memmove(self.pending.items[0..remaining], self.pending.items[byte_count..]);
         }
-        self.pending.items.len = left;
+        self.pending.items.len = remaining;
     }
 };
 
@@ -1024,14 +1133,14 @@ test "a held call line is written once its text has drained" {
     defer cap.deinit();
 
     // The line waits while text is pending and is written once that text has
-    // gone out. `consume` removes emitted bytes from the buffer, so "nothing
-    // pending" and "empty buffer" are the same statement, which is what the
-    // write relies on.
+    // gone out: emitted bytes leave the buffer, so "nothing pending" and
+    // "empty buffer" are the same statement, which is what the write relies on.
     try pacer.enqueue(alloc, "reply that is complete\n");
     try std.testing.expect(try pacer.holdModelCall(alloc, held_call));
-    try pacer.tick(alloc, 0, cap.callbacks());
+    _ = try drainPacerWithFrameTicks(&pacer, alloc, 0, cap.callbacks());
     try std.testing.expectEqualStrings("reply that is complete\n", cap.emitted.items);
     try std.testing.expectEqual(@as(usize, 1), cap.call_count);
+    try std.testing.expectEqual(cap.emitted.items.len, cap.call_emitted_lens[0]);
     try std.testing.expectEqual(@as(usize, 0), pacer.pending.items.len);
     try std.testing.expect(!pacer.hasPending());
 }

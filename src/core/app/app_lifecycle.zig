@@ -7,16 +7,24 @@ const agent_steps = @import("../config/agent_steps.zig");
 const env_settings = @import("../config/env_settings.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
+const auth_runtime = @import("../auth/auth_runtime.zig");
+const oauth_transport = @import("../auth/oauth_transport.zig");
 const host = @import("../hosts/host.zig");
 const model_provider = @import("../config/model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const process_group = @import("../shared/process_group.zig");
 const closer = @import("../agent/runtime/closer.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
+const workspace_access = @import("../workspace/workspace_access.zig");
+const skill_runtime = @import("../skills/skill_runtime.zig");
+const update_target = @import("../upgrade/update_target.zig");
+const compactor = @import("../compactor/compactor.zig");
 const shared_theme = @import("../shared/theme.zig");
 const themes = @import("../themes/themes.zig");
 const record_tape = @import("../workspace/record_tape.zig");
 const types = @import("../shared/types.zig");
+const tool_result_limits = @import("../tooling/tool_result_limits.zig");
+const notification_sound = @import("../notifications/sound.zig");
 const startup_state = @import("../config/startup_state.zig");
 const ui_render = @import("../../ui/render.zig");
 const transcript_presentation = @import("../output/transcript_presentation.zig");
@@ -46,6 +54,10 @@ const tmux_abnormal_exit_restore = abnormal_exit_restore_prefix ++ "\x1b[>4;0m\n
 const normal_exit_restore_prefix = ui_terminal.theme_notification_disable_sequence ++ "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[?1049l\x1b[?7h\x1b[4l\x1b[?6l\x1b[?2004l" ++ program_status.clear_sequence;
 const normal_exit_restore = normal_exit_restore_prefix ++ "\x1b[<u\x1b[>4;0m";
 const tmux_normal_exit_restore = normal_exit_restore_prefix ++ "\x1b[>4;0m";
+// The same restores with the terminal's OSC 9;4 progress bar cleared first,
+// for a shutdown that had a progress row on screen.
+const progress_abnormal_exit_restore = abnormal_exit_restore_prefix ++ terminal_progress.clear_sequence ++ "\x1b[<u\x1b[>4;0m\n";
+const progress_normal_exit_restore = normal_exit_restore_prefix ++ terminal_progress.clear_sequence ++ "\x1b[<u\x1b[>4;0m";
 const alternate_screen_enter = "\x1b[?1049h";
 // `?1000h` reports button presses, `?1002h` motion while a button is held,
 // and `?1003h` every motion. The last is what makes a hover possible: a
@@ -149,7 +161,9 @@ pub fn closeOnHangup(turn_running: bool) void {
     }
     // The window's SIGHUP often comes with the hang-up. Only one of the two
     // closes: when the signal came first, its closer ends fx.
-    closer.claimClose(std.posix.SIG.HUP);
+    // Windows has no SIGHUP to claim: a closed console is the control event
+    // its own handler claims, and the branch below ends fx for it.
+    if (comptime builtin.target.os.tag != .windows) closer.claimClose(std.posix.SIG.HUP);
     const saved = closer.saveAndStop();
     debug_trace.logf("app", "event=closing cause=hangup records_saved={d} turn=left_open", .{saved});
     // Windows has no SIGHUP: a closed window or a terminated console is a
@@ -186,10 +200,6 @@ pub fn installAbnormalExitHandlers(tmux: ?[]const u8, found: std.posix.termios) 
     installAbnormalExitHandlersWithProgress(tmux, false, found);
 }
 
-/// Install handlers for SIGTERM and SIGHUP so an externally-terminated
-/// fx saves the request in flight and restores terminal state before dying.
-/// SIGINT is not included because raw mode disables terminal-generated
-/// SIGINT.
 /// Which restore sequence a console close should write, chosen once when the
 /// handlers are installed.
 var tmux_restore_on_console_close = false;
@@ -232,40 +242,49 @@ const windowsConsoleCtrlHandler = if (builtin.target.os.tag != .windows) struct 
     }
 }.handler;
 
-pub fn installAbnormalExitHandlers(tmux: ?[]const u8) void {
+/// Install handlers for SIGTERM, SIGHUP, and SIGINT so an externally ended fx
+/// saves the request in flight and restores terminal state before dying. On
+/// Windows it installs the console control handler instead, because the
+/// system reports a closed window, a logout, and Ctrl+C as console events.
+fn installAbnormalExitHandlersWithProgress(tmux: ?[]const u8, progress_enabled: bool, found: std.posix.termios) void {
     if (comptime builtin.target.os.tag == .windows) {
         tmux_restore_on_console_close = tmux != null;
         _ = windows_console.SetConsoleCtrlHandler(windowsConsoleCtrlHandler, 1);
         return;
     }
-    if (!shell_runtime.supports_resize_signal) return;
-    found_termios = found;
+    // Windows installed the console control handler above; the POSIX signals
+    // and `std.posix.Sigaction` do not exist on Windows, so this half is
+    // analyzed only on a host that has them.
+    if (comptime builtin.target.os.tag != .windows) {
+        if (!shell_runtime.supports_resize_signal) return;
+        found_termios = found;
 
-    // SIGINT, SIGTERM, and SIGHUP close fx through the closer: it saves
-    // every request in flight marked clean, then this restore re-raises
-    // (`closer.zig`). Without the closer, the restore runs as the handler.
-    const finish: closer.Finish = if (tmux != null)
-        tmuxAbnormalExitHandler
-    else if (progress_enabled)
-        progressAbnormalExitHandler
-    else
-        abnormalExitHandler;
-    const handler: std.posix.Sigaction.handler_fn = if (closer.start(finish)) closer.handler else finish;
-    const act: std.posix.Sigaction = .{
-        .handler = .{ .handler = handler },
-        .mask = std.posix.sigemptyset(),
-        .flags = 0,
-    };
+        // SIGINT, SIGTERM, and SIGHUP close fx through the closer: it saves
+        // every request in flight marked clean, then this restore re-raises
+        // (`closer.zig`). Without the closer, the restore runs as the handler.
+        const finish: closer.Finish = if (tmux != null)
+            tmuxAbnormalExitHandler
+        else if (progress_enabled)
+            progressAbnormalExitHandler
+        else
+            abnormalExitHandler;
+        const handler: closer.Finish = if (closer.start(finish)) closer.handler else finish;
+        const act: std.posix.Sigaction = .{
+            .handler = .{ .handler = handler },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
 
-    var old_term: std.posix.Sigaction = undefined;
-    std.posix.sigaction(std.posix.SIG.TERM, &act, &old_term);
-    old_sigterm_action = old_term;
+        var old_term: std.posix.Sigaction = undefined;
+        std.posix.sigaction(std.posix.SIG.TERM, &act, &old_term);
+        old_sigterm_action = old_term;
 
-    var old_hup: std.posix.Sigaction = undefined;
-    std.posix.sigaction(std.posix.SIG.HUP, &act, &old_hup);
-    old_sighup_action = old_hup;
+        var old_hup: std.posix.Sigaction = undefined;
+        std.posix.sigaction(std.posix.SIG.HUP, &act, &old_hup);
+        old_sighup_action = old_hup;
 
-    std.posix.sigaction(std.posix.SIG.INT, &act, null);
+        std.posix.sigaction(std.posix.SIG.INT, &act, null);
+    }
 }
 
 /// SIGINT keeps its close handler. The shutdown guard holds SIGINT ignored
@@ -277,296 +296,35 @@ pub fn uninstallAbnormalExitHandlers() void {
         _ = windows_console.SetConsoleCtrlHandler(windowsConsoleCtrlHandler, 0);
         return;
     }
-    if (!shell_runtime.supports_resize_signal) return;
-    if (old_sigterm_action == null and old_sighup_action == null) return;
-    // fx ends next. A close signal that came first ends it instead, after its
-    // save, and this waits for that (`closer.claimExit`).
-    closer.claimExit();
+    if (comptime builtin.target.os.tag != .windows) {
+        if (!shell_runtime.supports_resize_signal) return;
+        if (old_sigterm_action == null and old_sighup_action == null) return;
+        // fx ends next. A close signal that came first ends it instead, after its
+        // save, and this waits for that (`closer.claimExit`).
+        closer.claimExit();
 
-    if (old_sigterm_action) |old| {
-        std.posix.sigaction(std.posix.SIG.TERM, &old, null);
-        old_sigterm_action = null;
-    }
-    if (old_sighup_action) |old| {
-        std.posix.sigaction(std.posix.SIG.HUP, &old, null);
-        old_sighup_action = null;
+        if (old_sigterm_action) |old| {
+            std.posix.sigaction(std.posix.SIG.TERM, &old, null);
+            old_sigterm_action = null;
+        }
+        if (old_sighup_action) |old| {
+            std.posix.sigaction(std.posix.SIG.HUP, &old, null);
+            old_sighup_action = null;
+        }
     }
 }
 
-pub const StartupState = struct {
-    workspace_root: []u8 = &.{},
-    workspace_access: workspace_access.WorkspaceAccess = .{},
-    credential: ?credentials.Credential = null,
-    /// Set instead of `credential` when the interactive launch leaves a
-    /// Keychain-backed credential to be resolved after the first frame.
-    deferred_credential: ?auth_runtime.StartupCredentialRequest = null,
-    credential_load_failure: ?credentials.LoadFailure = null,
-    auth_mode: credentials.AuthMode = .local,
-    credential_source_preference: ?credentials.Source = null,
-    credential_onboarding_skipped: bool = false,
-    stored_key_status: credentials.StoredKeyReadStatus = .not_attempted,
-    fx_login_status: credentials.FxLoginReadStatus = .not_attempted,
-    configured_providers: @import("../config/configured_provider.zig").Registry = .{},
-    model_requests_blocked: bool = false,
-    provider: model_provider.ProviderId = .gateway,
-    selected_model: []u8 = &.{},
-    configured_model: []u8 = &.{},
-    model_source: config_runtime.ModelSource = .compiled_default,
-    permission_mode: PermissionMode = default_permission_mode,
-    yolo_acknowledged: bool = false,
-    permission_rules: types.PermissionRuleSet = .{},
-    agent_step_limit: usize,
-    /// The bound a subagent turn gets. A configured `max_agent_steps` wins;
-    /// otherwise children stay finite even though main does not.
-    subagent_agent_step_limit: usize = agent_steps.default_subagent_max_agent_steps,
-    /// How many subagents main may run at once, 0 to 16; how deep the tree
-    /// may go is `subagent_max_depth`, and a host beyond it starts none.
-    subagent_max_children: usize = agent_steps.default_subagent_max_children,
-    /// How many levels of subagents a session may run below main, 0 to 2.
-    /// Depth 1 (the default) means a child cannot start one of its own.
-    subagent_max_depth: usize = agent_steps.default_subagent_max_depth,
-    max_tool_result_bytes: usize = tool_result_limits.default_max_tool_result_bytes,
-    auto_compact_percent: u8 = compactor.default_percent,
-    context_limits: config_runtime.context_limits.Values = .{},
-    /// Where built-in tools are offered, from the settings files; a host
-    /// applies `--tool-placement` over it.
-    tool_placement: config_runtime.tool_placement.Overrides = .{},
-    context_enabled: bool = true,
-    fast_mode: bool = false,
-    ultrafast_mode: bool = false,
-    configured_ultrafast_mode: bool = false,
-    ultrafast_process_override: ?bool = null,
-    ultrafast_mode_source: config_runtime.ConfigSource = .compiled_default,
-    fast_mode_model_bound: bool = false,
-    fast_mode_source: config_runtime.ConfigSource = .compiled_default,
-    slash_menu_categories: bool = true,
-    collapse_tool_calls: bool = false,
-    show_full_commands: bool = true,
-    auto_upgrade: bool = true,
-    update_channel: update_target.Channel = .stable,
-    startup_scrollback: bool = true,
-    prompt_history_enabled: bool = true,
-    prompt_history_store_allowed: bool = true,
-    config_diagnostics: []config_runtime.ConfigDiagnostic = &.{},
-    effort: types.ReasoningEffort = .auto,
-    /// Owned gateway provider slugs in preference order; empty leaves routing
-    /// to the gateway.
-    provider_order: [][]const u8 = &.{},
-    provider_strict: bool = false,
-    /// Resolved review-model override for automatic permission review. Owned;
-    /// empty keeps the reviewer's compiled default.
-    review_model: []u8 = &.{},
-    /// The level the review model is asked for; `.auto` leaves it to that
-    /// model.
-    review_effort: types.ReasoningEffort = .auto,
-    first_call_tool_choice: types.ToolChoice = .auto,
-    statusline_context: bool = false,
-    statusline_session: bool = false,
-    statusline_workspace: bool = false,
-    session_title_generation: bool = true,
-    /// Resolved `cache_warming` preference.
-    cache_warming: bool = true,
-    notification_turn_end: bool = false,
-    notification_attention_required: bool = false,
-    notification_max: bool = false,
-    theme_monitor_enabled: bool = false,
-    theme: ?[]const u8 = null,
-
-    pub fn deinit(self: *StartupState, alloc: Allocator) void {
-        self.workspace_access.deinit(alloc);
-        self.configured_providers.deinit(alloc);
-        if (self.workspace_root.len > 0) alloc.free(self.workspace_root);
-        if (self.credential) |*credential| credential.deinit(alloc);
-        if (self.selected_model.len > 0) alloc.free(self.selected_model);
-        if (self.configured_model.len > 0) alloc.free(self.configured_model);
-        if (self.review_model.len > 0) alloc.free(self.review_model);
-        if (self.provider_order.len > 0) {
-            for (self.provider_order) |slug| alloc.free(@constCast(slug));
-            alloc.free(self.provider_order);
-        }
-        self.permission_rules.deinit(alloc);
-        if (self.config_diagnostics.len > 0) {
-            for (self.config_diagnostics) |*diagnostic| diagnostic.deinit(alloc);
-            alloc.free(self.config_diagnostics);
-        }
-        if (self.theme) |value| alloc.free(value);
-        self.* = .{
-            .agent_step_limit = self.agent_step_limit,
-            .subagent_agent_step_limit = self.subagent_agent_step_limit,
-            .subagent_max_children = self.subagent_max_children,
-            .subagent_max_depth = self.subagent_max_depth,
-        };
-    }
-
-    pub fn takeWorkspaceRoot(self: *StartupState) []u8 {
-        const value = self.workspace_root;
-        self.workspace_root = &.{};
-        return value;
-    }
-
-    pub fn takeWorkspaceAccess(self: *StartupState) workspace_access.WorkspaceAccess {
-        const value = self.workspace_access;
-        self.workspace_access = .{};
-        return value;
-    }
-
-    pub fn apiKey(self: *const StartupState) ?[]const u8 {
-        const credential = self.credential orelse return null;
-        if (credential.needsRefreshAt(io_mod.milliTimestamp())) return null;
-        return credential.token;
-    }
-
-    pub fn modelCatalogAccess(self: *const StartupState) credentials.CatalogAccess {
-        if (self.auth_mode == .host_managed) return .host_managed;
-        const access = credentials.catalogAccessAt(self.credential, io_mod.milliTimestamp());
-        return if (self.credential_source_preference == null)
-            access
-        else
-            access.withExplicitAuthority();
-    }
-
-    pub fn gatewayTeam(self: *const StartupState) ?[]const u8 {
-        const credential = self.credential orelse return null;
-        if (credential.needsRefreshAt(io_mod.milliTimestamp())) return null;
-        return credential.gatewayTeam();
-    }
-
-    pub fn takeCredential(self: *StartupState) ?credentials.Credential {
-        const value = self.credential;
-        self.credential = null;
-        return value;
-    }
-
-    pub fn takeSelectedModel(self: *StartupState) []u8 {
-        const value = self.selected_model;
-        self.selected_model = &.{};
-        return value;
-    }
-
-    /// Applies an interactive launch `--model` override. Like FX_MODEL, it
-    /// marks a process override and drops compiled-default fast mode; an
-    /// explicit --fast restores fast separately in applyLaunchTurnOverrides.
-    pub fn applyLaunchModelOverride(self: *StartupState, alloc: Allocator, model: []const u8) !void {
-        const owned = try alloc.dupe(u8, model);
-        if (self.selected_model.len > 0) alloc.free(self.selected_model);
-        self.selected_model = owned;
-        self.model_source = .process_override;
-        if (self.fast_mode_source == .compiled_default) {
-            self.fast_mode = false;
-            self.fast_mode_model_bound = false;
-        }
-    }
-
-    /// Applies per-launch turn overrides after session preferences are
-    /// configured, so they shape runtime state without rewriting persistence.
-    pub fn applyLaunchTurnOverrides(self: *StartupState, effort: ?types.ReasoningEffort, fast: ?bool, ultrafast: ?bool) void {
-        if (effort) |value| self.effort = value;
-        if (fast) |value| {
-            self.fast_mode = value;
-            // An explicit --fast is bound to the launch model selection so the
-            // footer indicator reflects it; --no-fast clears the binding.
-            self.fast_mode_model_bound = value;
-        }
-        if (ultrafast) |value| {
-            self.ultrafast_process_override = value;
-            self.ultrafast_mode = value;
-        }
-        if (self.ultrafast_mode) self.fast_mode = false;
-    }
-
-    /// Applies per-launch `--provider-order`/`--provider-strict` flags. Like
-    /// the turn overrides, flags shape this launch only and never rewrite
-    /// stored settings.
-    pub fn applyLaunchProviderRouting(self: *StartupState, alloc: Allocator, order: ?[]const []const u8, strict: ?bool) !void {
-        if (order) |slugs| {
-            const owned = try alloc.alloc([]const u8, slugs.len);
-            var filled: usize = 0;
-            errdefer {
-                for (owned[0..filled]) |slug| alloc.free(@constCast(slug));
-                alloc.free(owned);
-            }
-            for (slugs, 0..) |slug, index| {
-                owned[index] = try alloc.dupe(u8, slug);
-                filled += 1;
-            }
-            if (self.provider_order.len > 0) {
-                for (self.provider_order) |slug| alloc.free(@constCast(slug));
-                alloc.free(self.provider_order);
-            }
-            self.provider_order = owned;
-        }
-        if (strict) |value| self.provider_strict = value;
-    }
-
-    pub fn takePermissionRules(self: *StartupState) types.PermissionRuleSet {
-        const value = self.permission_rules;
-        self.permission_rules = .{};
-        return value;
-    }
-
-    /// Moves the owned review-model override out; caller owns the bytes.
-    pub fn takeReviewModel(self: *StartupState) []u8 {
-        const value = self.review_model;
-        self.review_model = &.{};
-        return value;
-    }
-};
+/// The state a run starts from, owned by `startup_state.zig` so the terminal
+/// app, `fx ask`, `fx acp`, and libfx share one type.
+pub const StartupState = startup_state.StartupState;
 
 /// Where `fx status` found the selected model.
-pub const ModelOrigin = enum {
-    env,
-    settings,
-    default,
+/// Where `fx status` found the selected model, owned by `startup_state.zig`.
+pub const ModelOrigin = startup_state.ModelOrigin;
 
-    pub fn label(self: ModelOrigin) []const u8 {
-        return switch (self) {
-            .env => "FX_MODEL",
-            .settings => "settings",
-            .default => "default",
-        };
-    }
-
-    pub fn of(settings: *const config_runtime.Settings, provider: model_provider.ProviderId, env_model: ?[]const u8) ModelOrigin {
-        if (env_model != null) return .env;
-        return if (settings.models.get(provider) != null) .settings else .default;
-    }
-};
-
-pub const StartupStatus = struct {
-    workspace_root: []u8,
-    provider_endpoint: ?[]u8 = null,
-    provider: model_provider.ProviderId = .gateway,
-    selected_model: []const u8,
-    owned_selected_model: ?[]u8 = null,
-    model_origin: ModelOrigin = .default,
-    /// The reasoning effort a new session starts with, as `StartupState` resolves it.
-    effort: types.ReasoningEffort = .auto,
-    ultrafast_mode: bool = false,
-    auth: auth_runtime.StatusSnapshot = .{},
-    permission_mode: PermissionMode,
-    agent_step_limit: usize,
-    /// The bound a subagent turn gets. A configured `max_agent_steps` wins;
-    /// otherwise children stay finite even though main does not.
-    subagent_agent_step_limit: usize = agent_steps.default_subagent_max_agent_steps,
-    /// How many subagents a session may run at once, and how deep its tree
-    /// may go (`subagent_max_depth`; a host beyond it starts none).
-    subagent_max_children: usize = agent_steps.default_subagent_max_children,
-    subagent_max_depth: usize = agent_steps.default_subagent_max_depth,
-    update_channel: update_target.Channel = .stable,
-    config_diagnostics: []config_runtime.ConfigDiagnostic = &.{},
-
-    pub fn deinit(self: *StartupStatus, alloc: Allocator) void {
-        alloc.free(self.workspace_root);
-        if (self.provider_endpoint) |endpoint| alloc.free(endpoint);
-        if (self.owned_selected_model) |model| alloc.free(model);
-        self.auth.deinit(alloc);
-        if (self.config_diagnostics.len > 0) {
-            for (self.config_diagnostics) |*diagnostic| diagnostic.deinit(alloc);
-            alloc.free(self.config_diagnostics);
-        }
-        self.* = undefined;
-    }
-};
+/// What `fx status` prints, owned by `startup_state.zig` so every host reports
+/// the same shape.
+pub const StartupStatus = startup_state.StartupStatus;
 
 const StartupStatusModel = struct {
     value: []const u8,
@@ -882,8 +640,8 @@ fn keychainReadDeferrable(
     if (!is_macos or keychain_disabled or provider != .gateway) return false;
     const source = preferred orelse return !env_credential_present;
     return switch (source) {
-        .fx_login, .stored_key => true,
-        .vercel_oidc_token, .ai_gateway_api_key, .chatgpt_subscription, .grok_subscription, .host_managed, .configured => false,
+        .fx_login, .stored_key, .gemini_api_key => true,
+        .vercel_oidc_token, .ai_gateway_api_key, .chatgpt_subscription, .grok_subscription, .google_subscription, .host_managed, .configured => false,
     };
 }
 
@@ -1078,7 +836,10 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     state.show_full_commands = settings.show_full_commands orelse true;
     state.auto_upgrade = settings.auto_upgrade orelse true;
     state.update_channel = settings.update_channel orelse .stable;
-    state.startup_scrollback = settings.startup_scrollback orelse true;
+    // The upstream merge dropped `startup_scrollback` from `Settings` while
+    // `settings_keys` and the startup state keep it; with no setting to read,
+    // the startup output stays in scrollback (the documented default).
+    state.startup_scrollback = true;
     state.theme = if (settings.theme) |value| try alloc.dupe(u8, value) else null;
     state.effort = settings.effort orelse .auto;
     state.review_model = try alloc.dupe(u8, settings.review_model orelse "");
@@ -1342,7 +1103,7 @@ fn pushLaunchRowsIntoScrollback(
 }
 
 const shutdown_hold_timeout_ms: i64 = 15_000;
-const shutdown_hold_file_permissions = std.Io.File.Permissions.fromMode(0o600);
+const shutdown_hold_file_permissions = io_mod.permissionsForMode(0o600);
 
 const ShutdownReleaseControls = struct {
     held_path: []const u8,
@@ -2026,6 +1787,13 @@ fn emitShutdownCleanupAndResume(shell: *TranscriptRuntime, metrics: *Metrics) vo
 /// go out ahead of a cut frame's cleanup (`TranscriptRuntime.writeTerminalBytes`).
 pub fn writeLifecycleTerminalBytes(shell: *TranscriptRuntime, metrics: *Metrics, bytes: []const u8) !void {
     try io_mod.writeFd(shell.stdout_file.handle, bytes);
+    feedLifecycleShadow(shell, bytes);
+    record_tape.recordStdout(bytes);
+    metrics.ansi_bytes += bytes.len;
+}
+
+/// Feeds bytes fx wrote outside a frame commit to the shadow grid.
+pub fn feedLifecycleShadow(shell: *TranscriptRuntime, bytes: []const u8) void {
     if (shell.shadow_vt) |grid| {
         grid.feed(bytes) catch |err| debug_trace.logf(
             "render",
@@ -3343,6 +3111,15 @@ test "writeLifecycleTerminalBytes returns TerminalHungUp when the terminal hangs
     var metrics = Metrics{};
 
     try writeLifecycleTerminalBytes(&shell, &metrics, "abc");
+
+    master.?.close(io_mod.getIo());
+    master = null;
+    try std.testing.expectError(error.TerminalHungUp, writeLifecycleTerminalBytes(&shell, &metrics, "abc"));
+}
+
+test "loadStartupState resolves workspace model, fast mode, and legacy settings keys" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
 
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
     try tmp.dir.createDirPath(io_mod.getIo(), "absent");

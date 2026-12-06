@@ -970,6 +970,31 @@ pub const RequestRecovery = struct {
                     self.record = null;
                 }
             },
+            .crash_loop => {
+                self.recovery_shown = false;
+                self.stopped_by_crash_loop = true;
+            },
+            // The retry budget passed (`fx ask`): drop any saved record and
+            // keep `recovery_shown` set so `endWithError` emits `failed` even
+            // when the first failure exceeded the budget.
+            .failed => {
+                if (self.record_live) {
+                    debug_trace.eventf("recovery", "record_dropped", self.trace_ctx, "reason=retry_budget_exhausted cause={s} attempt={d} try={d}", .{
+                        if (self.last_failure) |cause| @tagName(cause) else "none",
+                        self.attempts,
+                        self.latest_try,
+                    });
+                    _ = self.saveLocked(.clear);
+                }
+                self.recovery_shown = true;
+                self.budget_exhausted = true;
+                debug_trace.eventf("recovery", "retry_budget_exhausted", self.trace_ctx, "cause={s} attempt={d} try={d} budget_ms={d}", .{
+                    if (self.last_failure) |cause| @tagName(cause) else "none",
+                    self.attempts,
+                    self.latest_try,
+                    self.retry_budget_ms orelse 0,
+                });
+            },
         };
         return plan.send;
     }

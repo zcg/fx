@@ -1,4 +1,6 @@
 const std = @import("std");
+const experiments = @import("../config/experiments.zig");
+const collections = @import("../shared/collections.zig");
 const posix_symbols = @import("../shared/posix_symbols.zig");
 const builtin = @import("builtin");
 const profile_paths = @import("../shared/profile_paths.zig");
@@ -2397,13 +2399,15 @@ const CatalogRefreshTask = struct {
         var mod_roots = try loadModRoots(self.alloc, &self.pins);
         defer mod_roots.deinit(self.alloc);
         const stamp = modPinsStamp(&self.pins);
-        switch (try refreshKnownCatalog(
+        const known_refresh = refreshKnownCatalog(
             self.alloc,
             self.workspace_root,
             self.home,
             self.skills_dir,
             self.root_policy,
             self.base_catalog,
+            mod_roots.items,
+            stamp,
         ) catch |err| {
             // The caller only learns "failed", so the cause has to land
             // somewhere readable or a broken skills directory shows up as a
@@ -2429,13 +2433,14 @@ const CatalogRefreshTask = struct {
         }
     }
 
-    fn discover(self: *CatalogRefreshTask, mod_roots: []const ModSkillRoot, stamp: ?u64) !void {
-        var discovery = try loadVisibleSkillsWithMods(
+    fn discover(self: *CatalogRefreshTask, mod_roots: []const ModSkillRoot, mod_stamp: ?u64) !void {
+        const discovery = loadVisibleSkillsWithMods(
             self.alloc,
             self.workspace_root,
             self.home,
             self.skills_dir,
             self.root_policy,
+            mod_roots,
         ) catch |err| {
             debug_trace.logf("skills", "catalog refresh failed step=discovery err={s}", .{@errorName(err)});
             self.failure = err;
@@ -2448,6 +2453,8 @@ const CatalogRefreshTask = struct {
             self.home,
             self.skills_dir,
             self.root_policy,
+            mod_roots,
+            mod_stamp,
         ) catch |err| {
             debug_trace.logf("skills", "catalog refresh failed step=roots err={s}", .{@errorName(err)});
             var owned = discovery;
@@ -4935,6 +4942,26 @@ fn createTempSymlinkOrSkip(tmp: *std.testing.TmpDir, target_path: []const u8, li
         if (err == error.AccessDenied or err == error.FileSystem) return error.SkipZigTest;
         return err;
     };
+}
+
+fn tmpDirOutsideRepositoryOrSkip(alloc: Allocator) !std.testing.TmpDir {
+    const base = io_mod.realpathAlloc(alloc, io_mod.getenv("TMPDIR") orelse "/tmp") catch return error.SkipZigTest;
+    defer alloc.free(base);
+    var current: ?[]const u8 = base;
+    while (current) |dir| : (current = std.Io.Dir.path.dirname(dir)) {
+        const marker = try std.Io.Dir.path.join(alloc, &.{ dir, ".git" });
+        defer alloc.free(marker);
+        _ = std.Io.Dir.cwd().statFile(io_mod.getIo(), marker, .{ .follow_symlinks = false }) catch continue;
+        return error.SkipZigTest;
+    }
+    var parent_dir = try std.Io.Dir.cwd().openDir(io_mod.getIo(), base, .{});
+    errdefer parent_dir.close(io_mod.getIo());
+    var random_bytes: [12]u8 = undefined;
+    io_mod.getIo().random(&random_bytes);
+    var sub_path: @FieldType(std.testing.TmpDir, "sub_path") = undefined;
+    _ = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, '=').encode(&sub_path, &random_bytes);
+    const dir = try parent_dir.createDirPathOpen(io_mod.getIo(), &sub_path, .{});
+    return .{ .dir = dir, .parent_dir = parent_dir, .sub_path = sub_path };
 }
 
 fn createTempFifoOrSkip(alloc: Allocator, tmp: *std.testing.TmpDir, sub_path: []const u8) !void {

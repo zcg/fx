@@ -359,7 +359,15 @@ pub const Tracker = struct {
     }
 
     pub fn refresh(self: *Tracker, root_pid: std.posix.pid_t) !void {
-        const root_snapshot: ?ProcessSnapshot = captureSnapshotOptional(self.alloc, root_pid) catch |err| return err;
+        return self.refreshWith(root_pid, SystemSignalEffects);
+    }
+
+    fn refreshWith(
+        self: *Tracker,
+        root_pid: std.posix.pid_t,
+        comptime Effects: type,
+    ) !void {
+        const root_snapshot = try self.scanSnapshotWith(root_pid, Effects);
         var traverse_root = false;
         if (root_snapshot) |snapshot| {
             if (self.root) |root| {
@@ -2747,6 +2755,70 @@ fn windowsProcessIsAlive(pid: std.posix.pid_t) bool {
     return code == windows.still_active;
 }
 
+const ParsedLinuxStat = struct {
+    parent_pid: std.posix.pid_t,
+    start_ticks: u64,
+    zombie: bool,
+    utime_ticks: u64,
+    stime_ticks: u64,
+    cutime_ticks: u64 = 0,
+    cstime_ticks: u64 = 0,
+};
+
+fn linuxStatCpuTimeNs(parsed: ParsedLinuxStat, ticks_per_sec: u64) u64 {
+    return linuxClockTicksToNs(
+        parsed.utime_ticks +| parsed.stime_ticks +| parsed.cutime_ticks +| parsed.cstime_ticks,
+        ticks_per_sec,
+    );
+}
+
+fn parseLinuxStat(stat: []const u8) error{ProcessIdentityUnavailable}!ParsedLinuxStat {
+    const close_paren = std.mem.findScalarLast(u8, stat, ')') orelse
+        return error.ProcessIdentityUnavailable;
+    var fields = std.mem.tokenizeScalar(u8, stat[close_paren + 1 ..], ' ');
+    var field_number: usize = 3;
+    var parent_pid: ?std.posix.pid_t = null;
+    var zombie = false;
+    var utime_ticks: u64 = 0;
+    var stime_ticks: u64 = 0;
+    var cutime_ticks: u64 = 0;
+    var cstime_ticks: u64 = 0;
+    while (fields.next()) |field| : (field_number += 1) {
+        if (field_number == 3) zombie = field.len == 1 and field[0] == 'Z';
+        if (field_number == 4) {
+            parent_pid = std.fmt.parseInt(std.posix.pid_t, field, 10) catch
+                return error.ProcessIdentityUnavailable;
+        }
+        if (field_number == 14) {
+            utime_ticks = std.fmt.parseUnsigned(u64, field, 10) catch 0;
+        }
+        if (field_number == 15) {
+            stime_ticks = std.fmt.parseUnsigned(u64, field, 10) catch 0;
+        }
+        if (field_number == 16) {
+            cutime_ticks = std.fmt.parseUnsigned(u64, field, 10) catch 0;
+        }
+        if (field_number == 17) {
+            cstime_ticks = std.fmt.parseUnsigned(u64, field, 10) catch 0;
+        }
+        if (field_number == 22) {
+            const start_ticks = std.fmt.parseUnsigned(u64, field, 10) catch
+                return error.ProcessIdentityUnavailable;
+            return .{
+                .parent_pid = parent_pid orelse
+                    return error.ProcessIdentityUnavailable,
+                .start_ticks = start_ticks,
+                .zombie = zombie,
+                .utime_ticks = utime_ticks,
+                .stime_ticks = stime_ticks,
+                .cutime_ticks = cutime_ticks,
+                .cstime_ticks = cstime_ticks,
+            };
+        }
+    }
+    return error.ProcessIdentityUnavailable;
+}
+
 fn captureLinuxSnapshot(alloc: Allocator, pid: std.posix.pid_t) !ProcessSnapshot {
     if (comptime builtin.target.os.tag != .linux) return error.ProcessTreeUnsupported;
     const path = try alloc.print("/proc/{d}/stat", .{pid});
@@ -3129,6 +3201,30 @@ fn readLinuxProcFile(file: std.Io.File, buffer: []u8) !usize {
         }
     }
 }
+fn captureMacOSLineageSnapshotWith(
+    comptime Libproc: type,
+    pid: std.posix.pid_t,
+    root_started_at_us: ?u64,
+) !?ProcessSnapshot {
+    // Check start time first (one syscall) so processes older than the root skip further probes.
+    var info: Darwin.ProcBsdInfo = undefined;
+    try readPidInfo(Libproc, pid, Darwin.proc_pid_bsd_info, std.mem.asBytes(&info));
+    const started_at_us = darwinStartTimeUs(
+        info.pbi_start_tvsec,
+        info.pbi_start_tvusec,
+    );
+    if (!couldBelongByStart(root_started_at_us, started_at_us)) return null;
+    var unique: Darwin.ProcUniqueIdentifierInfo = undefined;
+    try readPidInfo(Libproc, pid, Darwin.proc_pid_unique_identifier_info, std.mem.asBytes(&unique));
+    return .{
+        .identity = .{ .macos_unique_id = unique.p_uniqueid },
+        .parent_pid = @intCast(info.pbi_ppid),
+        .parent_unique_id = unique.p_puniqueid,
+        .started_at_us = started_at_us,
+        .zombie = info.pbi_status == Darwin.process_status_zombie,
+    };
+}
+
 /// Whether `pid` names a process that is still running.
 ///
 /// POSIX reads the process table. Windows has no `/proc` and no `kill(pid, 0)`

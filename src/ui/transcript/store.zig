@@ -2026,15 +2026,26 @@ fn cloneEntries(
 
 pub fn cloneEntryForSnapshot(alloc: Allocator, entry: TranscriptEntry) !TranscriptEntry {
     return switch (entry) {
-        .raw_bytes => |raw| .{ .raw_bytes = .{
-            .id = raw.id,
-            .created_at_ms = raw.created_at_ms,
-            .inline_hidden = raw.inline_hidden,
-            .bytes = try alloc.dupe(u8, raw.bytes),
-            .class = raw.class,
-            .lifecycle_pinned = raw.lifecycle_pinned,
-            .cleared_display = raw.cleared_display,
-        } },
+        .raw_bytes => |raw| blk: {
+            const bytes = try alloc.dupe(u8, raw.bytes);
+            errdefer alloc.free(bytes);
+            const turn_recap: transcript_blocks.TurnRecap = switch (raw.turn_recap) {
+                .uncomputed => .uncomputed,
+                .empty => .empty,
+                .text => |recap| .{ .text = try alloc.dupe(u8, recap) },
+            };
+            break :blk .{ .raw_bytes = .{
+                .id = raw.id,
+                .created_at_ms = raw.created_at_ms,
+                .inline_hidden = raw.inline_hidden,
+                .bytes = bytes,
+                .class = raw.class,
+                .lifecycle_pinned = raw.lifecycle_pinned,
+                .tail_trimmed = raw.tail_trimmed,
+                .turn_recap = turn_recap,
+                .cleared_display = raw.cleared_display,
+            } };
+        },
         .semantic_notice => |notice| blk: {
             const owned = try types.dupeSemanticNotice(alloc, .{
                 .topic = notice.topic,

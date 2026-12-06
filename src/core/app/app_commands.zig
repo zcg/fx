@@ -6,6 +6,9 @@ const activity_status = @import("../output/activity_status.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
+const app_agent_runtime = @import("app_agent_runtime.zig");
+const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
+const app_hook_job_runtime = @import("app_hook_job_runtime.zig");
 const app_render_runtime = @import("app_render_runtime.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const app_bootstrap_runtime = @import("app_bootstrap_runtime.zig");
@@ -56,8 +59,12 @@ const types = @import("../shared/types.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const ui_render = @import("../../ui/render.zig");
-const app_render_runtime = @import("app_render_runtime.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
+// The on/off helpers the settings menu, the statusline, and the typed commands
+// share (setting_change.zig, and app_agent_runtime.zig for holding a setting).
+const onOffText = setting_change.onOffText;
+const previousOnOff = setting_change.previousOnOff;
+const holdOnOffSetting = app_agent_runtime.holdOnOffSetting;
 const test_builtin_skills = if (@import("builtin").is_test)
     @import("../../builtins/skills.zig")
 else
@@ -2842,7 +2849,9 @@ fn applySettingFromGate(app: anytype, change: setting_change.SettingChange) !voi
             change.effort orelse return error.MissingEffort,
             change.feedback,
         ),
-        .permission_mode, .model => unreachable,
+        // These apply without a hook gate: the synchronous path above
+        // handles them and nothing queues a change for them.
+        .permission_mode, .model, .max_subagents, .show_full_commands => unreachable,
     }
 }
 

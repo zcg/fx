@@ -258,31 +258,44 @@ pub const Storage = struct {
     pub fn openFile(s: Storage, dir: Dir, name: []const u8, access: Access) Error!File {
         try s.alive();
         assertComponent(name);
-        if (comptime builtin.target.os.tag == .windows) {
+        if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
             // A missing name is reported by the open below, with the same
             // translation, so the link check only has to answer for a name that
             // is there.
-            if (isReparsePoint(s.io, dir, name) catch false) return error.Refused;
+            if (comptime builtin.target.os.tag == .windows) {
+                if (isReparsePoint(s.io, dir, name) catch false) return error.Refused;
+            }
+            const handle = dir.handle.openFile(s.io, name, .{
+                .mode = switch (access) {
+                    .read_only => .read_only,
+                    .read_write => .read_write,
+                },
+                .allow_directory = false,
+                .follow_symlinks = false,
+                .resolve_beneath = true,
+            }) catch |err| return translate(err);
+            return .{ .handle = handle };
+        } else {
+            var flags: std.posix.O = .{
+                .ACCMODE = switch (access) {
+                    .read_only => .RDONLY,
+                    .read_write => .RDWR,
+                },
+                .NOFOLLOW = true,
+                .NONBLOCK = true,
+            };
+            if (@hasField(std.posix.O, "CLOEXEC")) flags.CLOEXEC = true;
+            if (@hasField(std.posix.O, "NOCTTY")) flags.NOCTTY = true;
+            if (@hasField(std.posix.O, "LARGEFILE")) flags.LARGEFILE = true;
+            if (@hasField(std.posix.O, "RESOLVE_BENEATH")) flags.RESOLVE_BENEATH = true;
+            const fd = try openAt(dir.handle.handle, name, flags);
+            const handle: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+            errdefer handle.close(s.io);
+            const st = handle.stat(s.io) catch |err| return translate(err);
+            if (st.kind != .file) return error.Refused;
+            try clearNonblocking(fd);
+            return .{ .handle = .{ .handle = fd, .flags = .{ .nonblocking = false } } };
         }
-        const handle = dir.handle.openFile(s.io, name, .{
-            .mode = switch (access) {
-                .read_only => .read_only,
-                .read_write => .read_write,
-            },
-            .NOFOLLOW = true,
-            .NONBLOCK = true,
-        };
-        if (@hasField(std.posix.O, "CLOEXEC")) flags.CLOEXEC = true;
-        if (@hasField(std.posix.O, "NOCTTY")) flags.NOCTTY = true;
-        if (@hasField(std.posix.O, "LARGEFILE")) flags.LARGEFILE = true;
-        if (@hasField(std.posix.O, "RESOLVE_BENEATH")) flags.RESOLVE_BENEATH = true;
-        const fd = try openAt(dir.handle.handle, name, flags);
-        const handle: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
-        errdefer handle.close(s.io);
-        const st = handle.stat(s.io) catch |err| return translate(err);
-        if (st.kind != .file) return error.Refused;
-        try clearNonblocking(fd);
-        return .{ .handle = .{ .handle = fd, .flags = .{ .nonblocking = false } } };
     }
 
     pub fn closeFile(s: Storage, file: File) void {
@@ -316,7 +329,7 @@ pub const Storage = struct {
                 .directory => .directory,
                 else => .other,
             },
-            .mode = st.permissions.toMode() & 0o777,
+            .mode = modeOf(st.permissions),
             .mtime_ms = st.mtime.toMilliseconds(),
         };
     }
@@ -831,6 +844,64 @@ fn translate(err: anyerror) Error {
         error.Canceled => error.Canceled,
         else => error.Io,
     };
+}
+
+/// Opens `name` inside `dir_fd` with the exact flags given, retrying an
+/// interrupt. Only reached on a target with POSIX `openat`; the Windows and WASI
+/// open in `openFile` never calls it.
+fn openAt(dir_fd: std.posix.fd_t, name: []const u8, flags: std.posix.O) Error!std.posix.fd_t {
+    const path = std.posix.toPosixPath(name) catch return error.Io;
+    while (true) {
+        if (comptime builtin.target.os.tag == .linux) {
+            const rc = std.os.linux.openat(dir_fd, &path, flags, 0);
+            switch (std.os.linux.errno(rc)) {
+                .SUCCESS => return @intCast(rc),
+                .INTR => continue,
+                else => |err| return openErrno(err),
+            }
+        } else {
+            const rc = std.c.openat(dir_fd, &path, flags, @as(c_uint, 0));
+            if (rc != -1) return rc;
+            const err = std.c.errno(rc);
+            if (err == .INTR) continue;
+            return openErrno(err);
+        }
+    }
+}
+
+fn openErrno(err: anytype) Error {
+    if (comptime builtin.target.os.tag.isDarwin()) {
+        if (@backingInt(err) == 102) return error.Refused;
+    }
+    return switch (err) {
+        .NOENT, .SRCH => error.NotFound,
+        .EXIST => error.AlreadyExists,
+        .LOOP, .ISDIR, .NOTDIR, .ACCES, .PERM, .INVAL, .ILSEQ, .NXIO, .NODEV => error.Refused,
+        .NOSPC => error.NoSpace,
+        .ROFS => error.ReadOnly,
+        .FBIG, .OVERFLOW => error.TooBig,
+        else => error.Io,
+    };
+}
+
+fn clearNonblocking(fd: std.posix.fd_t) Error!void {
+    const nonblock = @as(usize, 1) << @bitOffsetOf(std.posix.O, "NONBLOCK");
+    const current: usize = while (true) {
+        const rc = std.posix.system.fcntl(fd, std.posix.F.GETFL, @as(usize, 0));
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => break @intCast(rc),
+            .INTR => continue,
+            else => return error.Io,
+        }
+    };
+    while (true) {
+        const rc = std.posix.system.fcntl(fd, std.posix.F.SETFL, current & ~nonblock);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => return,
+            .INTR => continue,
+            else => return error.Io,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

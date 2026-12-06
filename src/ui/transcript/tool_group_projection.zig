@@ -5929,8 +5929,18 @@ fn shellCallNeverRan(scratch: std.mem.Allocator, record: *const ToolDetailRecord
     if (record.outcome != .failed or !isShellCommandCall(scratch, record)) return false;
     if (record.invalid_field_count > 0) return true;
     const result = record.result orelse return false;
-    const correction = tool_result_errors.inspectTerminalActionFieldCorrection(result) catch return false;
-    return correction != null;
+    const correction = tool_result_errors.inspectTerminalActionFieldCorrection(scratch, result) catch return false;
+    const view = correction orelse return false;
+    view.deinit(scratch);
+    return true;
+}
+
+/// Adds a call's notice lines to its row, once for the call, in the call's order
+/// (`ToolDetailRecord.notice`).
+fn addCallNotices(scratch: std.mem.Allocator, row: *StoryRow, detail: ?*const ToolDetailRecord) !void {
+    const notice = (detail orelse return).notice orelse return;
+    var lines = std.mem.splitScalar(u8, notice, '\n');
+    while (lines.next()) |line| try row.notices.append(scratch, line);
 }
 
 /// Why a shell call never ran, as the refusal words it, such as "action must
@@ -5941,6 +5951,7 @@ fn neverRanReason(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !
     const result = record.result orelse return null;
     const correction = tool_result_errors.inspectTerminalActionFieldCorrection(scratch, result) catch return null;
     const view = correction orelse return null;
+    defer view.deinit(scratch);
     const count = view.invalid_field_count;
     if (count == 0) return null;
     const first = if (view.fields.len > 0) std.mem.trim(u8, view.fields[0], " \t\r\n") else "";
@@ -6040,7 +6051,7 @@ pub fn extractProjectionFlagsFromResult(alloc: std.mem.Allocator, detail: *ToolD
     defer arena_state.deinit();
     const scratch = arena_state.allocator();
     if (detail.outcome == .failed and isShellCommandCall(scratch, detail)) {
-        if (tool_result_errors.inspectTerminalActionFieldCorrection(res) catch null) |correction| {
+        if (tool_result_errors.inspectTerminalActionFieldCorrection(scratch, res) catch null) |correction| {
             detail.invalid_field_count = @intCast(@min(correction.invalid_field_count, std.math.maxInt(u16)));
         }
     }
@@ -7052,11 +7063,13 @@ fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Summary
         edit
     else if (agent_phrase) |agent|
         agent
+    else if (try mcpRowPhrase(scratch, full_phrase, row)) |mcp|
+        mcp
     else if (style.show_full_commands)
         try fullSingleCommandPhrase(scratch, full_phrase, row.detail, cols) orelse
-            try shortenCommandPhrase(scratch, full_phrase, row.detail, style.text_style) orelse
+            try shortenCommandPhrase(scratch, full_phrase, row.detail, row.launch_command, style.text_style) orelse
             try highlightCommandPhrase(scratch, full_phrase, row.detail, style.text_style) orelse full_phrase
-    else if (try shortenCommandPhrase(scratch, full_phrase, row.detail, style.text_style)) |short|
+    else if (try shortenCommandPhrase(scratch, full_phrase, row.detail, row.launch_command, style.text_style)) |short|
         short
     else
         try shownStatusPhrase(scratch, full_phrase, row.detail, style.text_style);

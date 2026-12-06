@@ -11,6 +11,7 @@ const google_session = @import("google_session.zig");
 const host = @import("../hosts/host.zig");
 const host_target = @import("../hosts/target.zig");
 const io_mod = @import("../shared/io.zig");
+const readiness = @import("../shared/readiness.zig");
 const jwt_claims = @import("jwt_claims.zig");
 const leased_lock = @import("../shared/leased_lock.zig");
 const login_flow = @import("login_flow.zig");
@@ -589,7 +590,7 @@ pub fn runLoginWithOptions(
     options: SignInOptions,
 ) ![]u8 {
     // A hung-up terminal ends the sign-in before any request or address (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
-    try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+    try login_flow.failIfTerminalHungUp(io_mod.stdinHandle(), io_mod.stdoutHandle());
     var runtime: login_flow.SignInRuntime = .{};
     defer {
         // A Ctrl+C or a hang-up after the grant leaves its tokens to the next
@@ -607,7 +608,7 @@ pub fn runLoginWithOptions(
     try writeStdout(authorization_url);
     try writeStdout("\n\nWaiting for browser authorization...\n");
     try writeStdout("Paste the full callback URL and press enter if the browser cannot reach 127.0.0.1.\n");
-    if (terminal_hangup.terminalHungUp(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
+    if (terminal_hangup.terminalHungUp(io_mod.stdinHandle())) return error.TerminalHungUp;
     if (io_mod.getenv("FX_NO_OPEN_BROWSER") == null) {
         _ = url_opener.open(alloc, authorization_url) catch false;
     }
@@ -639,7 +640,7 @@ pub fn runLoginWithOptions(
             // The callback listener and the pasted URL have no event to wait on
             // together, so the wait polls both; 50 ms is fast enough to feel instant.
             .none => {
-                try login_flow.failIfTerminalHungUp(if (stdin_url.closed) std.posix.STDIN_FILENO else null, std.posix.STDOUT_FILENO);
+                try login_flow.failIfTerminalHungUp(if (stdin_url.closed) io_mod.stdinHandle() else null, io_mod.stdoutHandle());
                 try io_mod.getIo().sleep(.fromMilliseconds(50), .awake);
             },
             .succeeded => |completion| {
@@ -662,10 +663,11 @@ const StdinManualUrlReader = struct {
     closed: bool = false,
 
     fn poll(self: *StdinManualUrlReader) !?[]const u8 {
-        return self.pollFromFd(std.posix.STDIN_FILENO);
+        return self.pollFromFd(io_mod.stdinHandle());
     }
 
     fn pollFromFd(self: *StdinManualUrlReader, fd: std.posix.fd_t) !?[]const u8 {
+        if (comptime builtin.target.os.tag == .windows) return self.pollFromHandle(fd);
         if (self.closed) return null;
         var fds = [_]std.posix.pollfd{.{
             .fd = fd,
@@ -688,6 +690,31 @@ const StdinManualUrlReader = struct {
             self.closed = true;
             return if (self.len == 0) null else self.buffer[0..self.len];
         }
+        return self.take(&chunk, read_len);
+    }
+
+    /// `pollFromFd` on Windows, where a console is a handle rather than a
+    /// descriptor `poll` takes: the handle is asked whether it holds input,
+    /// then read through the platform edge.
+    fn pollFromHandle(self: *StdinManualUrlReader, handle: std.posix.fd_t) !?[]const u8 {
+        if (self.closed) return null;
+        if (!readiness.hasInput(handle)) return null;
+
+        var chunk: [512]u8 = undefined;
+        defer std.crypto.secureZero(u8, &chunk);
+        const read_len = io_mod.readFd(handle, &chunk) catch |err| {
+            if (terminal_hangup.terminalGone(handle, err)) return error.TerminalHungUp;
+            return err;
+        };
+        if (read_len == 0) {
+            self.closed = true;
+            return if (self.len == 0) null else self.buffer[0..self.len];
+        }
+        return self.take(&chunk, read_len);
+    }
+
+    /// Takes the first line, or as much of it as `chunk` holds, into the buffer.
+    fn take(self: *StdinManualUrlReader, chunk: []const u8, read_len: usize) !?[]const u8 {
         const line_end = std.mem.findScalar(u8, chunk[0..read_len], '\n') orelse read_len;
         if (line_end > self.buffer.len - self.len) return error.GoogleCallbackUrlTooLong;
         @memcpy(self.buffer[self.len..][0..line_end], chunk[0..line_end]);
@@ -1619,7 +1646,7 @@ fn dupeRequiredString(alloc: Allocator, object: std.json.ObjectMap, key: []const
 fn writeStdout(text: []const u8) !void {
     std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text) catch |err| {
         if (err == error.BrokenPipe) return error.OutputReaderGone;
-        if (terminal_hangup.terminalGone(std.posix.STDOUT_FILENO, err)) return error.TerminalHungUp;
+        if (terminal_hangup.terminalGone(io_mod.stdoutHandle(), err)) return error.TerminalHungUp;
         return err;
     };
 }

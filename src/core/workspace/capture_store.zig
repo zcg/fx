@@ -770,7 +770,7 @@ const Run = struct {
         var buf: [64]u8 = undefined;
         const text = std.mem.print(&buf, "{d} {d}\n", .{ progress.done, progress.batch }) catch return;
         const temporary = self.arena.print("{s}.tmp-{d}", .{ self.progress_file, io_mod.nanoTimestamp() }) catch return;
-        std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = temporary, .data = text, .flags = .{ .permissions = .fromMode(0o600) } }) catch |err| {
+        std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = temporary, .data = text, .flags = .{ .permissions = io_mod.permissionsForMode(0o600) } }) catch |err| {
             keepCancel(self.io, err);
             removeTemporaryProgress(self.io, temporary);
             debug_trace.logf("workspace", "event=workspace_capture_index_progress_unsaved err={s}", .{@errorName(err)});
@@ -1022,7 +1022,7 @@ fn ensurePrivateDir(io: std.Io, path: []const u8) !void {
     // which fchmod rejects with EBADF (as `settings_store` opens its home).
     var dir = try std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true, .follow_symlinks = false });
     defer dir.close(io);
-    try dir.setPermissions(io, .fromMode(0o700));
+    try dir.setPermissions(io, io_mod.permissionsForMode(0o700));
 }
 
 fn withFailure(base: Outcome, status: Status, reason: policy.Reason) Outcome {
@@ -1851,7 +1851,7 @@ fn storeFailed(io: std.Io, step: []const u8, path: []const u8, err: anyerror) sa
 }
 
 fn writeAlternates(io: std.Io, path: []const u8, line: []const u8) !void {
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = line, .flags = .{ .permissions = .fromMode(0o600) } });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = line, .flags = .{ .permissions = io_mod.permissionsForMode(0o600) } });
 }
 
 /// Deletes stores a crash left half built and stores set aside without HEAD.
@@ -2437,7 +2437,7 @@ const TestRepos = struct {
     }
 
     fn chmod(self: TestRepos, sub_path: []const u8, mode: std.posix.mode_t) !void {
-        try std.Io.Dir.cwd().setFilePermissions(testing.io, try self.path(sub_path), .fromMode(mode), .{});
+        try std.Io.Dir.cwd().setFilePermissions(testing.io, try self.path(sub_path), io_mod.permissionsForMode(@intCast(mode)), .{});
     }
 
     fn remove(self: TestRepos, sub_path: []const u8) !void {
@@ -3256,8 +3256,8 @@ test "capture store: the object copy stops at the deadline, and a failed copy le
     // A copy that fails moves no ref, and the capture claims no tree.
     if (std.c.getuid() == 0) return;
     const pack_dir = try std.Io.Dir.path.join(repos.arena, &.{ store.git_dir, "objects", "pack" });
-    try std.Io.Dir.cwd().setFilePermissions(testing.io, pack_dir, .fromMode(0o500), .{});
-    defer std.Io.Dir.cwd().setFilePermissions(testing.io, pack_dir, .fromMode(0o700), .{}) catch {};
+    try std.Io.Dir.cwd().setFilePermissions(testing.io, pack_dir, io_mod.permissionsForMode(0o500), .{});
+    defer std.Io.Dir.cwd().setFilePermissions(testing.io, pack_dir, io_mod.permissionsForMode(0o700), .{}) catch {};
     // Staged, so only the user's objects hold it and the copy must write a
     // pack; what the store already holds in its packs is not copied again.
     try repos.write("repo/later.txt", "later\n");
@@ -3266,7 +3266,7 @@ test "capture store: the object copy stops at the deadline, and a failed copy le
     try expectNotStored(failed);
     try testing.expectEqual(policy.Reason.io_error, failed.reason.?);
     try testing.expectEqualStrings(first.commit.?, (try repos.storeRef(repo, try repos.sessionRef(repo, "s"))).?);
-    try std.Io.Dir.cwd().setFilePermissions(testing.io, pack_dir, .fromMode(0o700), .{});
+    try std.Io.Dir.cwd().setFilePermissions(testing.io, pack_dir, io_mod.permissionsForMode(0o700), .{});
     _ = try expectComplete(try repos.captureRepo(repo, "s"));
 }
 
@@ -3447,7 +3447,7 @@ test "capture store: repository filters, fsmonitor and hooks never run during a 
     try repos.makeShapes("trap");
     try repos.dirtyShapes("trap");
     try TestRepos.writeAbsolute(repos.sentinel, try repos.arena.print("#!/bin/sh\necho ran >> '{s}'\ncat\n", .{repos.sentinel_log}));
-    try std.Io.Dir.cwd().setFilePermissions(testing.io, repos.sentinel, .fromMode(0o755), .{});
+    try std.Io.Dir.cwd().setFilePermissions(testing.io, repos.sentinel, io_mod.permissionsForMode(0o755), .{});
     try repos.write("trap/.gitattributes", "*.txt filter=evil\n");
     _ = try repos.gitIn("trap", &.{ "config", "filter.evil.clean", repos.sentinel });
     _ = try repos.gitIn("trap", &.{ "config", "filter.evil.process", repos.sentinel });
@@ -5439,7 +5439,7 @@ test "capture store: a pack index is searched on disk and in memory alike, and a
     };
     const idx_path = try std.Io.Dir.path.join(repos.arena, &.{ pack_dir, idx_name.? });
     const bytes = try TestRepos.readAbsolute(repos.arena, idx_path);
-    try std.Io.Dir.cwd().setFilePermissions(testing.io, idx_path, .fromMode(0o644), .{});
+    try std.Io.Dir.cwd().setFilePermissions(testing.io, idx_path, io_mod.permissionsForMode(0o644), .{});
     try TestRepos.writeAbsolute(idx_path, bytes[0 .. bytes.len / 2]);
     var truncated = try OwnPacks.load(repos.arena, testing.allocator, testing.io, try repos.path("repo/.git"), .sha1);
     defer truncated.deinit(testing.io);
@@ -5843,7 +5843,7 @@ fn unblock(path: []const u8) void {
 fn setFolderMode(path: []const u8, mode: std.posix.mode_t) !void {
     var parent = try std.Io.Dir.openDirAbsolute(testing.io, std.Io.Dir.path.dirname(path).?, .{});
     defer parent.close(testing.io);
-    try parent.setFilePermissions(testing.io, std.Io.Dir.path.basename(path), .fromMode(mode), .{});
+    try parent.setFilePermissions(testing.io, std.Io.Dir.path.basename(path), io_mod.permissionsForMode(@intCast(mode)), .{});
 }
 
 fn markerPath(repos: TestRepos, repo: Repository) ![]const u8 {
@@ -6103,8 +6103,8 @@ test "capture retention: a store that cannot be pruned stops eviction after the 
     const pack = try std.Io.Dir.path.join(repos.arena, &.{ try repos.store(repo), "objects", "pack" });
     var pack_dir = try std.Io.Dir.openDirAbsolute(testing.io, pack, .{ .iterate = true });
     defer pack_dir.close(testing.io);
-    try pack_dir.setPermissions(testing.io, .fromMode(0o500));
-    defer pack_dir.setPermissions(testing.io, .fromMode(0o700)) catch {};
+    try pack_dir.setPermissions(testing.io, io_mod.permissionsForMode(0o500));
+    defer pack_dir.setPermissions(testing.io, io_mod.permissionsForMode(0o700)) catch {};
     const probe = try std.Io.Dir.path.join(repos.arena, &.{ pack, "probe" });
     if (std.Io.Dir.createFileAbsolute(testing.io, probe, .{})) |file| {
         // A user that ignores permissions, such as root, can still write.

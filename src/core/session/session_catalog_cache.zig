@@ -8,6 +8,7 @@
 //! A missing, corrupt, or older-version index is ignored, and every session
 //! is classified from its directory, which remains the only authority.
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const posix_symbols = @import("../shared/posix_symbols.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");

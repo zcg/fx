@@ -5282,6 +5282,23 @@ pub fn wrapAssistantText(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
 
 const default_command_output_block_cap: usize = 1024 * 1024;
 const full_transcript_snapshot_clone_max_bytes: usize = 8 * 1024 * 1024;
+/// The most history bytes one frame writes into scrollback while rows are
+/// owed above the live view, so a key waits for at most one such frame
+/// (`tests/tla/flow_ledger/FlowLedger.tla` FrameBudget).
+pub const history_bytes_per_frame: usize = 128 * 1024;
+/// The smallest per-frame history budget `FX_TEST_HISTORY_SLICE_BYTES` may set.
+pub const min_test_history_bytes_per_frame: usize = 256;
+const history_slice_bytes_env = "FX_TEST_HISTORY_SLICE_BYTES";
+
+/// Returns `history_bytes_per_frame`, or `value` parsed as base-10 bytes
+/// and clamped to `[min_test_history_bytes_per_frame, history_bytes_per_frame]`.
+/// Unset or non-integer values keep the default.
+pub fn historySliceBytesFromValue(value: ?[]const u8) usize {
+    const text = value orelse return history_bytes_per_frame;
+    const parsed = std.fmt.parseInt(usize, text, 10) catch return history_bytes_per_frame;
+    return std.math.clamp(parsed, min_test_history_bytes_per_frame, history_bytes_per_frame);
+}
+
 /// How many restored rows one frame may push into terminal scrollback while
 /// a resume is publishing. The batch bounds one frame's paint, so the loop
 /// stays responsive; the value still decides how long entering a long
@@ -5524,6 +5541,9 @@ test "render diagnostic commit skips unchanged same-row paints" {
 /// shows it owns the cursor, viewport, commit anchor, and paint state.
 pub const TranscriptNotebook = struct {
     transcript: std.ArrayList(u8) = .empty,
+    /// Complete historical flow and its immutable line index, retained until
+    /// the first successful terminal publication.
+    pending_resume_source: ?TranscriptPreparationSource = null,
     folded_command_blocks: std.ArrayList(FoldedCommandBlock) = .empty,
     command_output_blocks: std.ArrayList(CommandOutputBlock) = .empty,
     full_transcript_content_revision: u64 = 0,
@@ -5659,6 +5679,8 @@ const transcript_screen_fields = [_][:0]const u8{
     "transcript_archive_land_index",
     "collapse_tool_calls",
     "show_full_commands",
+    "file_link_root",
+    "saved_calls_root",
     "painting",
     "history_slice_bytes",
     "footer_viewport",
@@ -5708,7 +5730,7 @@ pub const TranscriptSlot = blk: {
     for (transcript_slot_fields, 0..) |name, i| {
         const index = for (info.field_names, 0..) |field_name, j| {
             if (std.mem.eql(u8, field_name, name)) break j;
-        } else unreachable;
+        } else @compileError("transcript_slot_fields names a field TranscriptRuntime does not declare");
         slot_types[i] = info.field_types[index];
         slot_attrs[i] = .{ .default_value_ptr = info.field_attrs[index].default_value_ptr };
     }
@@ -5725,6 +5747,14 @@ pub const StagedAssistantTail = struct {
 };
 
 pub const TranscriptRuntime = struct {
+    /// Assistant tails the pacer has not reached yet, oldest first, and where
+    /// their events were allocated (`stageAssistantTail`). Each agent keeps its
+    /// own, so the screen shows the tail of the agent on it.
+    staged_assistant_tails: std.ArrayList(StagedAssistantTail) = .empty,
+    staged_assistant_tails_alloc: ?Allocator = null,
+    staged_assistant_tail_id: u64 = 0,
+    /// The unfinished assistant text and blocks, drawn after the committed rows.
+    assistant_tail: std.ArrayList(render_engine.transcript_blocks.TranscriptEntry) = .empty,
     /// Where the screen is drawn.
     ///
     /// It cannot default to `io_mod.stdoutFile()`: on Windows that handle comes
@@ -5879,6 +5909,17 @@ pub const TranscriptRuntime = struct {
     /// Whether a shell row names the command it ran. Off, a multi-step or
     /// long command reads as its program names, such as "Ran npm, grep".
     show_full_commands: bool = true,
+    /// The folder the session's tools resolve a relative path in, which a
+    /// live call's relative resolved path (`ToolDetailRecord.resolved_path`)
+    /// is in. The app owns it and keeps it while the transcript lives; null
+    /// when it has none.
+    file_link_root: ?[]const u8 = null,
+    /// The folder a saved call's relative resolved path is in while a resumed
+    /// session replays: the workspace, when every turn ran in it. Null when
+    /// the turns may have run in another workspace, whose paths would name
+    /// other files here, so the record keeps the path relative and its row
+    /// has no link. The app owns it and sets it only for the replay.
+    saved_calls_root: ?[]const u8 = null,
     painting: bool = false,
     /// Renderer-local cache state set by transcript mutations. The same
     /// mutation must request `.transcript`; this flag never authorizes a
@@ -6283,6 +6324,8 @@ pub const TranscriptRuntime = struct {
         self.command_output_render = source.command_output_render;
         self.collapse_tool_calls = source.collapse_tool_calls;
         self.show_full_commands = source.show_full_commands;
+        self.file_link_root = source.file_link_root;
+        self.saved_calls_root = source.saved_calls_root;
         self.full_transcript = source.full_transcript;
         self.transcript_band_dirty = source.transcript_band_dirty;
         self.cleared_display_entries = source.cleared_display_entries;
@@ -8474,10 +8517,11 @@ pub const TranscriptRuntime = struct {
     /// and removes the entries it drops.
     pub fn syncTranscriptWindow(self: *TranscriptRuntime, alloc: Allocator) !void {
         const window = if (self.transcript_window) |*value| value else return;
-        var drops: std.ArrayList(u32) = .empty;
-        defer drops.deinit(alloc);
-        try window.sync(alloc, self.notebook.entries.items, &drops);
-        try self.applyTranscriptWindowDrops(alloc, window, drops.items);
+        // The window lists its drops in its own pending list, so a later failure
+        // loses none and the next sync tries them again.
+        const held = window.pending_drops.items.len;
+        try window.sync(alloc, self.notebook.entries.items, &window.pending_drops);
+        try self.applyTranscriptWindowDrops(alloc, window, window.pending_drops.items.len > held, "sync");
         try self.enforceTranscriptWindowRetention(alloc);
     }
 
@@ -13268,6 +13312,10 @@ pub const TranscriptRuntime = struct {
                 return .complete;
             },
             .partial => |partial| partial,
+            // A Windows console write is still in flight: none of the paint went
+            // out, so the next paint starts from its first byte as a busy
+            // terminal's does.
+            .stalled => @as(@FieldType(render_engine.terminal_diff.FrameSinkWriteResult, "partial"), .{ .accepted_bytes = 0, .err = error.WouldBlock }),
         };
         if (partial.err != error.WouldBlock) return partial.err;
         if (partial.accepted_bytes > 0) {
@@ -13331,15 +13379,23 @@ pub const TranscriptRuntime = struct {
         self: *TranscriptRuntime,
         metrics: *Metrics,
     ) void {
-        switch (transcript_io.writeFrameBytesDirect(self, metrics, "\x07")) {
-            .complete => {},
-            .partial => |partial| debug_trace.logf(
-                "notifications",
-                "terminal bell write failed accepted_bytes={d} err={s}",
-                .{ partial.accepted_bytes, @errorName(partial.err) },
-            ),
-            .stalled => unreachable, // direct writes never use the frame writer
+        // A Windows frame writer submits frames with sequence numbers, so a bell
+        // that went that way would be counted as a frame commit. It goes
+        // straight to the console instead; every other platform queues it like
+        // any report (`writeControlReport`).
+        if (comptime @import("builtin").target.os.tag == .windows) {
+            switch (transcript_io.writeFrameBytesDirect(self, metrics, "\x07")) {
+                .complete => {},
+                .partial => |partial| debug_trace.logf(
+                    "notifications",
+                    "terminal bell write failed accepted_bytes={d} err={s}",
+                    .{ partial.accepted_bytes, @errorName(partial.err) },
+                ),
+                .stalled => unreachable, // direct writes never use the frame writer
+            }
+            return;
         }
+        self.writeControlReport(metrics, .event, "\x07", "notifications", "terminal bell");
     }
 
     /// Writes an OSC 7501 report between frames, like the notification bell.
@@ -13348,15 +13404,59 @@ pub const TranscriptRuntime = struct {
         metrics: *Metrics,
         report: []const u8,
     ) void {
-        switch (transcript_io.writeFrameBytesDirect(self, metrics, report)) {
-            .complete => {},
-            .partial => |partial| debug_trace.logf(
-                "program_status",
-                "report write failed accepted_bytes={d} err={s}",
-                .{ partial.accepted_bytes, @errorName(partial.err) },
-            ),
-            .stalled => unreachable, // direct writes never use the frame writer
+        if (comptime @import("builtin").target.os.tag == .windows) {
+            switch (transcript_io.writeFrameBytesDirect(self, metrics, report)) {
+                .complete => {},
+                .partial => |partial| debug_trace.logf(
+                    "program_status",
+                    "report write failed accepted_bytes={d} err={s}",
+                    .{ partial.accepted_bytes, @errorName(partial.err) },
+                ),
+                .stalled => unreachable, // direct writes never use the frame writer
+            }
+            return;
         }
+        self.writeControlReport(metrics, .event, report, "program_status", "report");
+    }
+
+    /// Writes a report between frames, whole, after the bytes the terminal
+    /// still owes. A busy terminal takes it later; a report that does not fit
+    /// in the queue is not written at all, and the trace says so.
+    fn writeControlReport(
+        self: *TranscriptRuntime,
+        metrics: *Metrics,
+        kind: transcript_io.OwedKind,
+        report: []const u8,
+        comptime scope: []const u8,
+        comptime label: []const u8,
+    ) void {
+        const result = transcript_io.writeControlBytes(self, metrics, kind, report) catch |err| {
+            debug_trace.logf(scope, label ++ " write failed bytes={d} err={s}", .{ report.len, @errorName(err) });
+            return;
+        };
+        switch (result) {
+            .written => {},
+            .owed => debug_trace.logf(scope, label ++ " owed bytes={d} owed_total={d} owed_progress={d}", .{ report.len, self.terminal_owed.len, self.terminal_owed.count(.terminal_progress) }),
+            .dropped => debug_trace.logf(scope, label ++ " dropped bytes={d} owed_total={d}: the queue is full", .{ report.len, self.terminal_owed.len }),
+        }
+    }
+
+    /// Writes an OSC 9;4 progress report between frames, like OSC 7501.
+    pub fn writeTerminalProgress(
+        self: *TranscriptRuntime,
+        metrics: *Metrics,
+        report: []const u8,
+    ) void {
+        self.writeControlReport(metrics, .terminal_progress, report, "terminal", "progress");
+    }
+
+    /// Writes an OSC 7577 report between frames, like the notification bell.
+    pub fn writeProgramResume(
+        self: *TranscriptRuntime,
+        metrics: *Metrics,
+        report: []const u8,
+    ) void {
+        self.writeControlReport(metrics, .event, report, "program_resume", "report");
     }
 
     fn writeFrameSink(ctx: *anyopaque, metrics: *Metrics, bytes: []const u8) render_engine.terminal_diff.FrameSinkWriteResult {

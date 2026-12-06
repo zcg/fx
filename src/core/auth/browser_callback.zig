@@ -1,8 +1,12 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const cold_blob = @import("../shared/cold_blob.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const readiness = @import("../shared/readiness.zig");
+const signal_storm = @import("../shared/testing_signal_storm.zig");
+const secret = @import("secret.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 
 const Allocator = std.mem.Allocator;
 

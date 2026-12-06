@@ -1711,6 +1711,27 @@ pub fn awakeMilliTimestamp() i64 {
     return @intCast(@divFloor(ts.nanoseconds, 1_000_000));
 }
 
+/// How long a closer waits for a lock before it skips what it holds, so fx's
+/// close path always reaches its exit (`session_adapter.closeOpenTurns`,
+/// `request_recovery.closeActive`).
+pub const close_wait_ms: u64 = 1_000;
+
+/// Tries `mutex` until `ms` milliseconds have passed on the awake clock, polling
+/// about every 5 ms, and reports whether it got the lock. The bound is that
+/// clock, not a count of polls: a sleep that runs long only makes the next
+/// check come later, and a sleep that fails only makes the next try come sooner.
+pub fn lockWithin(mutex: *std.Io.Mutex, ms: u64) bool {
+    const started_ms = awakeMilliTimestamp();
+    const budget_ms: i64 = @intCast(ms);
+    while (!mutex.tryLock()) {
+        if (awakeMilliTimestamp() - started_ms >= budget_ms) return false;
+        // Dropped on purpose: the clock check above ends the wait, so a failed
+        // sleep cannot stretch it (RULES R3.1).
+        getIo().sleep(.fromNanoseconds(5 * std.time.ns_per_ms), .awake) catch {};
+    }
+    return true;
+}
+
 /// Nanoseconds on the awake clock. A wall-clock step (NTP, a manual change)
 /// must not stretch or shorten a busy wait, so the writer measures its wait
 /// against this monotonic source.

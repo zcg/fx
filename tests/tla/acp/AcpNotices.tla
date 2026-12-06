@@ -21,14 +21,13 @@
 (* diff previews. The rest reaches a notices client as one notice per      *)
 (* message and a plain client as the agent messages it gets today.         *)
 (*                                                                         *)
-(* A turn ends for one of five causes, and each cause has a text: an HTTP  *)
-(* failure, a provider error event, a response-language failure, the step  *)
-(* limit, and a second empty reply. Which callback carries a cause's text  *)
-(* is KindFor. The turn-failure notice is the callback of the two causes   *)
-(* whose other hosts show a system notice (the TUI styles it, fx ask       *)
-(* prefixes [notice]) and only ACP needs as a message. A text that ends a  *)
-(* turn is flagged, and no flagged text may be a notice                    *)
-(* (NoTurnEndingNotice).                                                   *)
+(* A turn ends for one of four causes, and each cause has a text: an HTTP  *)
+(* failure, a provider error event, the step limit, and a second empty     *)
+(* reply. Which callback carries a cause's text is KindFor. The            *)
+(* turn-failure notice is the callback of the cause whose other hosts show *)
+(* a system notice (the TUI styles it, fx ask prefixes [notice]) and only  *)
+(* ACP needs as a message. A text that ends a turn is flagged, and no      *)
+(* flagged text may be a notice (NoTurnEndingNotice).                      *)
 (*                                                                         *)
 (* Each sent text also carries the message it lands in. A notice still     *)
 (* ends the assistant's message, as the same text did when it was a        *)
@@ -46,7 +45,7 @@ CONSTANTS
     Mode,     \* "fixed"; "before", fx before this rule; a head; or a planted bug
     MaxSteps  \* emissions per turn
 
-Modes == {"fixed", "before", "head_provider_error", "head_language",
+Modes == {"fixed", "before", "head_provider_error",
           "failure_notice", "saved_reply_notice", "fragment_notice",
           "plain_notice", "no_rotate", "libfx_context_text", "libfx_hides_session"}
 
@@ -55,18 +54,16 @@ Kinds == {"assistant", "operational", "restarted", "turn_failure",
           "diff", "context", "session"}
 
 \* Why a turn ends, and the marker of a text that is no turn's ending.
-Causes == {"http", "provider_error", "language", "step_limit", "second_empty"}
+Causes == {"http", "provider_error", "step_limit", "second_empty"}
 NoCause == "none"
 
-\* The callback that carries the text of a cause. The heads are fx before
-\* the turn-failure notice: its two system-notice exits still use "system".
+\* The callback that carries the text of a cause. The head is fx before
+\* the turn-failure notice: its system-notice exit still uses "system".
 KindFor(c) ==
     CASE c = "http" -> "http_failure"
       [] c \in {"step_limit", "second_empty"} -> "turn_failure"
       [] c = "provider_error" ->
             IF Mode = "head_provider_error" THEN "system" ELSE "turn_failure_notice"
-      [] c = "language" ->
-            IF Mode = "head_language" THEN "system" ELSE "turn_failure_notice"
 
 \* Kinds the runtime can send as whitespace alone.
 Blankable == {"assistant", "operational", "restarted", "turn_failure", "saved_reply"}

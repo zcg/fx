@@ -410,6 +410,7 @@ pub const Context = struct {
             .endpoint = self.gateway_chat_url,
             .reviewer_model = self.reviewer_model,
             .reviewer_effort = self.reviewer_effort,
+            .gateway_routing = self.gatewayRouting(),
             .cancel_flag = self.cancel_flag,
         });
     }

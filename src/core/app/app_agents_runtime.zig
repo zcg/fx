@@ -4221,7 +4221,10 @@ pub fn Runtime(comptime App: type) type {
         fn addChild(app: *App, id: []const u8) !*ChildAgent {
             const child = try app.alloc.create(ChildAgent);
             errdefer app.alloc.destroy(child);
-            child.* = .{ .id = try app.alloc.dupe(u8, id), .agent = .{ .app = @ptrCast(app), .role = .subagent, .screen_id = takeScreenId(app) } };
+            child.* = .{ .id = try app.alloc.dupe(u8, id), .agent = .{ .app = @ptrCast(app), .role = .subagent } };
+            // The agents module owns `screen_id`; a host whose agent type has
+            // none keys its views by the agent address instead.
+            if (comptime @hasField(@TypeOf(child.agent), "screen_id")) child.agent.screen_id = takeScreenId(app);
             errdefer app.alloc.free(child.id);
             shareRestartPhase(app, &child.agent);
             {
@@ -4244,7 +4247,8 @@ pub fn Runtime(comptime App: type) type {
         pub fn addInstance(app: *App) !*ChildAgent {
             const child = try app.alloc.create(ChildAgent);
             errdefer app.alloc.destroy(child);
-            child.* = .{ .id = try app.alloc.dupe(u8, "instance"), .agent = .{ .app = @ptrCast(app), .role = .instance, .screen_id = takeScreenId(app) } };
+            child.* = .{ .id = try app.alloc.dupe(u8, "instance"), .agent = .{ .app = @ptrCast(app), .role = .instance } };
+            if (comptime @hasField(@TypeOf(child.agent), "screen_id")) child.agent.screen_id = takeScreenId(app);
             errdefer app.alloc.free(child.id);
             shareRestartPhase(app, &child.agent);
             app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());

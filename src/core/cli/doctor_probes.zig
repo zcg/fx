@@ -237,11 +237,13 @@ pub const ProcessProbe = struct {
             // Windows has no process groups to join, so the field stays unset
             // there and the job object the spawn assigns does the same work.
             .pgid = if (comptime builtin.target.os.tag == .windows) null else 0,
-        }) catch |err| {
+        }, .{}) catch |err| {
             self.spawn_error = err;
             self.done.store(true, .release);
             return;
         };
+        self.child = spawned.child;
+        self.slot = spawned.slot;
         self.pid = if (comptime builtin.target.os.tag == .windows)
             @intCast(@intFromPtr(self.child.id.?))
         else

@@ -365,7 +365,11 @@ test "settings menu renders each setting on one row at wide and narrow widths" {
         .snapshot = test_snapshot,
     };
     const wide_rows = menuRowCount(projection, 100, 40);
-    try std.testing.expectEqual(@as(u16, 18), wide_rows);
+    // Every setting takes one body row under the two-row header. Derive the
+    // snapshot from the catalog so a setting added there cannot silently make
+    // this test assert a stale number.
+    const expected_rows: u16 = 2 + @as(u16, @intCast(projection.filteredItemCount()));
+    try std.testing.expectEqual(expected_rows, wide_rows);
 
     var header = try composeSettingsMenuRow(alloc, projection, 0, 100, wide_rows);
     defer header.deinit(alloc);
@@ -386,7 +390,7 @@ test "settings menu renders each setting on one row at wide and narrow widths" {
     try std.testing.expect(std.mem.find(u8, compact_item.items, "on") != null);
 
     const narrow_rows = menuRowCount(projection, 24, 40);
-    try std.testing.expectEqual(@as(u16, 18), narrow_rows);
+    try std.testing.expectEqual(expected_rows, narrow_rows);
     var narrow_item = try composeSettingsMenuRow(alloc, projection, 2, 24, narrow_rows);
     defer narrow_item.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, narrow_item.items, "Status line") != null);
@@ -574,7 +578,13 @@ test "settings menu renders category tabs and a flat full list through the VT" {
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
     try grid.rowTextTrimmed(1, &text);
-    try std.testing.expect(std.mem.find(u8, text.items, "Settings 16") != null);
+    var settings_count_buf: [32]u8 = undefined;
+    const settings_title = std.mem.print(
+        &settings_count_buf,
+        "Settings {d}",
+        .{projection.filteredItemCount()},
+    ) catch "Settings";
+    try std.testing.expect(std.mem.find(u8, text.items, settings_title) != null);
     try std.testing.expect(std.mem.find(u8, text.items, "[All]") != null);
     try std.testing.expect(std.mem.find(u8, text.items, "Interface") != null);
     text.clearRetainingCapacity();
@@ -589,5 +599,6 @@ test "settings menu renders category tabs and a flat full list through the VT" {
     try grid.rowTextTrimmed(16, &text);
     // The last row the budget shows is a setting with a value on it; which
     // setting lands there follows the catalog's order, not this test.
-    try std.testing.expect(std.mem.find(u8, text.items, "Startup scrollback") != null);
+    const last_visible = projection.itemAt(13) orelse return error.MissingSettingsItem;
+    try std.testing.expect(std.mem.find(u8, text.items, last_visible.label) != null);
 }

@@ -14,6 +14,7 @@ const std = @import("std");
 const team_readiness = @import("../team_readiness/team_readiness.zig");
 const agents = @import("../agents/agents.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
+const configured_provider = @import("../config/configured_provider.zig");
 const provider_presets = @import("../auth/provider_presets.zig");
 const credentials = @import("../auth/credentials.zig");
 const mod_manifest = @import("../mods/manifest.zig");
@@ -432,8 +433,14 @@ pub fn Runtime(comptime App: type) type {
                         app.input_runtime.inputResetState().clearCurrent(app.alloc);
                         app.shell.render_requests.request(.footer);
                         return true;
-                    },
-                    .configured => |definition_index| return try submitConfiguredProvider(app, definition_index),
+                    }
+                    // Nothing is applied yet: the provider is only a heading
+                    // until the method, and then the team, are chosen too.
+                    const slug = provider_catalog.find(provider).slug;
+                    try setComposerText(app, "{s}{s} ", .{ query.prefix, slug });
+                    try app.input_runtime.picker.beginProviderPickerFlow(app.alloc, slug, "", .method);
+                    app.shell.render_requests.request(.footer);
+                    return true;
                 },
                 .method => {
                     const method = provider_picker_catalog.parseMethod(selected) orelse return false;
@@ -465,6 +472,7 @@ pub fn Runtime(comptime App: type) type {
                                 .model_count = 0,
                                 .label = "Vercel AI Gateway",
                             },
+                            .google => provider_presets.find("google").?,
                             .codex => provider_presets.find("openai").?,
                             .grok => provider_presets.find("xai").?,
                             .configured => unreachable,
@@ -805,6 +813,17 @@ pub fn Runtime(comptime App: type) type {
         ) ?usize {
             if (column.count == 0) return null;
             return typedIndex(app, query, column) orelse currentIndex(app, query.stage) % column.count;
+        }
+
+        /// The label the typed text names, or the highlighted row's. A commit
+        /// hands it to the auth runtime; null leaves Enter to the router.
+        fn selectedLabel(
+            app: *App,
+            query: picker_state.ProviderPickerQuery,
+            column: *const ColumnBuffer,
+        ) ?[]const u8 {
+            const index = selectedIndex(app, query, column) orelse return null;
+            return column.labels[index];
         }
 
         /// The row the typed text names, which Space and Enter both act on: the

@@ -5,11 +5,17 @@
 //! no lock, and writes no trace.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const process_group = @import("../shared/process_group.zig");
 
 /// The signals a CLI surface that runs hooks handles: a terminal's Ctrl-C, a `kill`, and a hang-up. Callers
 /// pass a subset of this list to `installExitSignals` and `restoreExitSignals`, so the list is defined once.
-pub const surface_signals = [_]std.posix.SIG{ .TERM, .HUP, .INT };
+pub const surface_signals = if (builtin.target.os.tag == .windows)
+    // Windows has no POSIX signals to install: its console control handler
+    // (`app_lifecycle`) ends fx instead.
+    [0]std.posix.SIG{}
+else
+    [_]std.posix.SIG{ .TERM, .HUP, .INT };
 
 /// What each signal in `surface_signals` had before `installExitSignals` replaced it. `null` means the
 /// install left the signal alone, so the restore leaves it alone too.
@@ -26,6 +32,11 @@ fn slotOf(sig: std.posix.SIG) usize {
 /// its default on to its group itself, but this handler replaces the default, so it stops those groups too,
 /// as the TUI's abnormal-exit handler does. `fx ask`'s closer ends with it after its save (`closer.zig`).
 pub fn exitBySignal(sig: std.posix.SIG) callconv(.c) void {
+    if (comptime builtin.target.os.tag == .windows) {
+        // No signal brought fx here, so there is none to re-raise: end with the
+        // status a shell gives a process SIGHUP ended.
+        std.process.exit(128 + 1);
+    }
     process_group.killLive();
     const default_action: std.posix.Sigaction = .{
         .handler = .{ .handler = std.posix.SIG.DFL },
@@ -42,6 +53,7 @@ pub fn exitBySignal(sig: std.posix.SIG) callconv(.c) void {
 /// Call it once, on the main thread, before the surface starts a hook. Pair it with `restoreExitSignals` on
 /// the same list.
 pub fn installExitSignals(signals: []const std.posix.SIG) void {
+    if (comptime builtin.target.os.tag == .windows) return;
     const action: std.posix.Sigaction = .{
         .handler = .{ .handler = exitBySignal },
         .mask = std.posix.sigemptyset(),
@@ -64,6 +76,7 @@ pub fn installExitSignals(signals: []const std.posix.SIG) void {
 /// Gives back the dispositions that `installExitSignals` replaced, for the same list. A signal the install
 /// left alone is left alone. Call it only after an install.
 pub fn restoreExitSignals(signals: []const std.posix.SIG) void {
+    if (comptime builtin.target.os.tag == .windows) return;
     for (signals) |sig| {
         const slot = slotOf(sig);
         const old = previous[slot] orelse continue;
@@ -73,6 +86,7 @@ pub fn restoreExitSignals(signals: []const std.posix.SIG) void {
 }
 
 test "installExitSignals leaves a signal that starts ignored, and restoreExitSignals keeps it ignored" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const ignore_action: std.posix.Sigaction = .{
         .handler = .{ .handler = std.posix.SIG.IGN },
         .mask = std.posix.sigemptyset(),
@@ -94,6 +108,7 @@ test "installExitSignals leaves a signal that starts ignored, and restoreExitSig
 }
 
 test "installExitSignals replaces a default signal, and restoreExitSignals gives the default back" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const default_action: std.posix.Sigaction = .{
         .handler = .{ .handler = std.posix.SIG.DFL },
         .mask = std.posix.sigemptyset(),

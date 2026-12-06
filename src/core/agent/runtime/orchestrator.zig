@@ -1390,16 +1390,6 @@ test "boundary messages are framed by who wrote them, whatever the turn" {
     for (suffix.items) |message| try std.testing.expect(!message.permission_feedback);
 }
 
-test "response language context conflicts reads a CJK context message whole past the probe limit" {
-    const alloc = std.testing.allocator;
-    // 1366 Han characters are 4098 bytes, so a cut at 4096 bytes falls inside one.
-    const han_message = try alloc.alloc(u8, 1366 * 3);
-    defer alloc.free(han_message);
-    for (0..1366) |index| @memcpy(han_message[index * 3 ..][0..3], "中");
-    const messages = [_]ChatMessage{.{ .role = .assistant, .content = han_message }};
-    try std.testing.expect(response_language_context_conflicts(.latin, &messages));
-}
-
 test "legacy exec argument projection releases temporary allocations" {
     const Probe = struct {
         fn run(alloc: Allocator) !void {
@@ -4885,7 +4875,7 @@ fn build_provider_prompt_for_runtime(
     durable_history: []const ChatMessage,
     current_user_message: ChatMessage,
     within_turn_suffix: []const ChatMessage,
-    compaction_handoff: ?[]const u8,
+    compaction_handoff: ?ChatMessage,
     compaction_history_tail: []const ChatMessage,
     compacted_suffix_len: usize,
 ) !ProviderPromptProjection {
@@ -4922,7 +4912,7 @@ test "compacted request keeps the pending user prompt after the handoff" {
             .{ .role = .assistant, .content = "compacted suffix" },
             .{ .role = .tool, .content = "new suffix" },
         },
-        "handoff",
+        .{ .role = .assistant, .content = "handoff" },
         &.{.{ .role = .assistant, .content = "retained tail" }},
         1,
     );
@@ -10725,8 +10715,8 @@ fn processQueuedPromptLoop(
         step_scope.recovery_has_unexecuted_tool_start = &recovery_has_unexecuted_tool_start;
         // This step's model request, recovered by `src/core/recovery/`: it
         // decides when to resend after a transient failure, and the status
-        // line says so. Prefill, language, image-size, and overflow retries
-        // stay fx's own and resend inside the same module send.
+        // line says so. Prefill, image-size, and overflow retries stay fx's
+        // own and resend inside the same module send.
         var request_recovery = runtime_request_recovery.RequestRecovery.init(deps, config.cancel_flag, step_ctx);
         request_recovery.continue_flag = config.recovery_continue_flag;
         request_recovery.sign_in_closed_flag = config.recovery_sign_in_closed_flag;
@@ -11534,14 +11524,6 @@ fn processQueuedPromptLoop(
                             }
                         }
                         if (try step_cancel.steerInStep(&stream_ctx)) {
-                            // The steering is new context for the response language.
-                            stream_ctx.response_language_hold_until_completion = responseLanguageHoldUntilCompletion(
-                                response_language_expectation,
-                                stable_prefix,
-                                ephemeral_overlay.items,
-                                history_messages.items,
-                                within_turn_suffix.items,
-                            );
                             // The rebuilt request's checkpoint saves the
                             // send's record (`reopenForRebuild`).
                             try request_recovery.reopenForRebuild();
@@ -13025,10 +13007,6 @@ fn processQueuedPromptLoop(
             output_limit_cuts = 0;
         } else {
             output_limit_cuts += 1;
-            // A cut reply skips the language check a finished one gets, so
-            // text held for that check shows now, before the notice; a short
-            // part would otherwise never show.
-            try stream_ctx.accept_staged_response_language();
         }
         if (output_limit_action) |action| if (action != .end_turn) {
             const calls = cut_reply.?;
@@ -13293,10 +13271,19 @@ fn processQueuedPromptLoop(
                 const nudge = !empty_reply_nudged and
                     recovery_steps < max_recovery_steps and
                     agent_steps.allowsStep(config.agent_step_limit, step + 1);
-                debug_trace.eventf("agent", if (nudge) "empty_reply_nudge" else "empty_reply_failed", step_ctx, "provider_finish_reason={s} after_nudge={s}", .{
-                    provider_reason,
-                    if (empty_reply_nudged) "true" else "false",
-                });
+                // The event name is a comptime parameter of `debug_trace.eventf`,
+                // so the two outcomes log through separate calls.
+                if (nudge) {
+                    debug_trace.eventf("agent", "empty_reply_nudge", step_ctx, "provider_finish_reason={s} after_nudge={s}", .{
+                        provider_reason,
+                        "false",
+                    });
+                } else {
+                    debug_trace.eventf("agent", "empty_reply_failed", step_ctx, "provider_finish_reason={s} after_nudge={s}", .{
+                        provider_reason,
+                        if (empty_reply_nudged) "true" else "false",
+                    });
+                }
                 if (nudge) {
                     empty_reply_nudged = true;
                     recovery_steps += 1;
@@ -16458,7 +16445,7 @@ fn finishFailedTurnWithNotice(
             summary_accumulator,
             assistant_text,
             outcome,
-            null,
+            disposition,
             finish_trace,
             trace_outcome,
             null,
@@ -16478,7 +16465,7 @@ fn finishFailedTurnWithNotice(
     } };
     types.setHistoryTurnSummary(&turn, completed_summary);
     try deps.propagate_history_turn(deps.ctx, turn);
-    try finalization.finish(outcome, null, .{
+    try finalization.finish(outcome, disposition, .{
         .turn = try types.dupeHistoryTurn(std.heap.c_allocator, turn),
         .summary = completed_summary,
     });

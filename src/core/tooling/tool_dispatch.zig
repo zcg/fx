@@ -231,6 +231,11 @@ pub const DispatchError = std.json.ParseError(std.json.Scanner) || error{
     PathOutsideWorkspace,
     WorkspaceUnavailable,
     Cancelled,
+    /// The terminal behind the turn hung up, so no one is left to read the
+    /// result and the turn ends instead of reporting a refusal. A tool that
+    /// notices the hang-up mid-call returns this; the agent loop lets it
+    /// through rather than turning it into model-visible text.
+    TerminalHungUp,
     /// A tool's own execution runtime was missing when it was called. This is
     /// a wiring fault, never something the model can fix by changing its
     /// arguments, so it must not be reported as a tool refusal.

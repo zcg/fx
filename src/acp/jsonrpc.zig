@@ -468,7 +468,7 @@ pub const Reader = struct {
 
     pub fn init() Reader {
         if (comptime host_target.is_wasm) return .{ .read_fn = readStdin };
-        return .{ .read_fn = readStdin, .fd = std.posix.STDIN_FILENO };
+        return .{ .read_fn = readStdin, .fd = io_mod.stdinHandle() };
     }
 
     pub fn deinit(self: *Reader) void {

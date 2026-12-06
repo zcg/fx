@@ -23,6 +23,7 @@ const durable_model = @import("../shared/durable_model.zig");
 const settings_keys = @import("settings_keys.zig");
 const session_store_paths = @import("../session/session_store_paths.zig");
 const theme_mod = @import("../shared/theme.zig");
+const themes = @import("../themes/themes.zig");
 
 const Allocator = std.mem.Allocator;
 const max_settings_bytes: usize = 64 * 1024;
@@ -907,7 +908,7 @@ pub const Store = struct {
             primary_mode = if (comptime io_mod.modeIsEnforced) (try file.stat(zio)).permissions.toMode() & 0o777 else 0;
             self.tightened.settings = true;
         }
-        if (self.mode == .read_only and io_mod.othersCanWrite(.fromMode(primary_mode))) {
+        if (self.mode == .read_only and io_mod.othersCanWrite(io_mod.permissionsForMode(primary_mode))) {
             return error.PrivateStatePermissionsUnsupported;
         }
         if (verified_stat.size > max_settings_bytes) return .oversized;
@@ -924,6 +925,14 @@ pub const Store = struct {
         self.createSequencedCopy(alloc, "corrupt", bytes, corrupt_keep_count) catch |err| {
             debug_trace.logf("config", "settings corrupt copy skipped err={s}", .{@errorName(err)});
         };
+    }
+
+    fn durableModeWritableByGroupOrOther(mode: std.posix.mode_t) bool {
+        return mode & 0o022 != 0;
+    }
+
+    fn withoutGroupOrOtherWrite(mode: std.posix.mode_t) std.posix.mode_t {
+        return mode & ~@as(std.posix.mode_t, 0o022);
     }
 
     fn createSequencedCopy(
@@ -1777,7 +1786,7 @@ fn cleanupLegacyWorkspacePreferences(
 
 /// The settings paths a patch from `fx config set` or `unset` writes that the
 /// `/settings` cleanup above doesn't already cover.
-fn configWrittenPaths(patch: UserSettingsPatch) [11]?[]const u8 {
+fn configWrittenPaths(patch: UserSettingsPatch) [16]?[]const u8 {
     return .{
         if (patch.theme != null) "theme" else null,
         if (patch.sandbox_team != null) "sandbox_team" else null,

@@ -57,6 +57,11 @@ const debug_trace = @import("debug_trace.zig");
 const io_mod = @import("io.zig");
 const close_latch = @import("close_latch.zig");
 
+/// Windows has no POSIX signals and names a process by a handle, not a number.
+/// The door still lists and refuses starts there, but nothing is signalled: the
+/// job objects in `command_runner` and `mcp/io` end each tree.
+const is_windows = builtin.target.os.tag == .windows;
+
 /// The `std.process.RunOptions` fields that fx's callers set.
 pub const Options = struct {
     argv: []const []const u8,
@@ -85,7 +90,8 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, options: Options) std.process.Run
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
-        .pgid = 0,
+        // A process group is a POSIX id; Windows has none to join.
+        .pgid = if (is_windows) null else 0,
     }, .{}) catch |err| return switch (err) {
         error.TooManyChildren => error.SystemResources,
         else => |e| e,
@@ -161,7 +167,7 @@ pub const Stop = enum(u3) {
 };
 
 /// The signal a foreground supervisor takes as its force request.
-pub const supervisor_stop_signal = std.posix.SIG.USR1;
+pub const supervisor_stop_signal = if (is_windows) void else std.posix.SIG.USR1;
 
 /// Who started a child, for `killOwned`: a hooks runtime, or 0 for fx itself.
 pub const Owner = u32;
@@ -207,6 +213,13 @@ pub const SpawnError = std.process.SpawnError || error{
 /// after the save, or once a signal's stop began, is stopped at once; its
 /// caller reaps it as any other.
 pub fn spawn(io: std.Io, options: std.process.SpawnOptions, how: How) SpawnError!Spawned {
+    if (comptime is_windows) {
+        try takeStart();
+        defer endStart();
+        // Listed with a free slot: a Windows child is ended by its job, so the
+        // list only has to keep the start door honest.
+        return .{ .child = try std.process.spawn(io, options), .slot = .{ .index = 0, .value = 0 } };
+    }
     return if (comptime can_start) spawnListed(io, options, how) else error.OperationUnsupported;
 }
 
@@ -353,6 +366,7 @@ pub fn runChild(gpa: std.mem.Allocator, io: std.Io, options: std.process.RunOpti
 /// closes its pipe, and a connection closes with fx. Async-signal-safe:
 /// atomic loads and kill(2).
 pub fn killLive() void {
+    if (comptime is_windows) return;
     for (&entries) |*entry| stopEntry(entry.load(.seq_cst));
 }
 
@@ -360,6 +374,7 @@ pub fn killLive() void {
 /// as `killLive`.
 pub fn killOwned(owner: Owner) void {
     std.debug.assert(owner != 0);
+    if (comptime is_windows) return;
     for (&entries) |*entry| {
         const value = entry.load(.seq_cst);
         if (value != 0 and value != reserved and ownerOf(value) == owner) stopEntry(value);
@@ -372,6 +387,7 @@ pub fn killOwned(owner: Owner) void {
 /// (`tests/tla/recovery/HeadlessClose.tla` CancelScope). Signal-safe as
 /// `killLive`.
 pub fn killTurnChildren() void {
+    if (comptime is_windows) return;
     for (&entries) |*entry| {
         const value = entry.load(.seq_cst);
         if (value != 0 and value != reserved and ownerOf(value) != 0) stopEntry(value);
@@ -409,6 +425,12 @@ pub const Pass = struct {
 /// already holds them from its save (`HeadlessClose.tla` CloseStop,
 /// StopsByKind, ChildrenStopped). Not for signal context.
 pub fn stopEvery(wait_ms: u32, pass: Pass) usize {
+    if (comptime is_windows) {
+        // No signal reaches a child here, so only the terminals stop, by their
+        // own stop, and the caller never waits on a list nothing ends.
+        if (pass.terminals) if (terminal_stop.load(.acquire)) |stop| stop();
+        return 0;
+    }
     var waited_ms: u32 = 0;
     while (startsInFlight() != 0 and waited_ms < wait_ms) : (waited_ms += stop_poll_ms) pause();
     killLive();
@@ -482,6 +504,10 @@ pub fn abandonConnection() void {
 /// once: the close's pass may have passed it. Null when every entry is
 /// taken; the caller then closes the connection.
 pub fn listConnection(fd: std.posix.fd_t) ?Slot {
+    if (comptime is_windows) {
+        endStart();
+        return null;
+    }
     defer endStart();
     const index = reserve() orelse {
         debug_trace.logf("process_group", "refused kind=connection reason=every list entry is taken", .{});
@@ -550,6 +576,7 @@ pub fn listedCount() usize {
 /// `OwnerStop`, `OwnerEnd`). Not for signal context, since it waits.
 pub fn stopAll() void {
     _ = door.fetchOr(door_stopping, .seq_cst);
+    if (comptime is_windows) return;
     killLive();
     var waited_ms: u32 = 0;
     while ((in_flight.load(.seq_cst) != 0 or startsInFlight() != 0) and waited_ms < stop_wait_ms) : (waited_ms += stop_poll_ms) {
@@ -611,6 +638,7 @@ fn actionOf(handler: ?std.posix.Sigaction.handler_fn) std.posix.Sigaction {
 }
 
 fn stopBegun() bool {
+    if (comptime is_windows) return door.load(.seq_cst) & door_stopping != 0;
     return door.load(.seq_cst) & door_stopping != 0 or pending.load(.seq_cst) != 0;
 }
 
@@ -619,6 +647,13 @@ fn stopBegun() bool {
 /// (`ProcessGroup.tla` `IgnoredStaysIgnored`). No run starts once fx is
 /// ending.
 fn enter(io: std.Io) error{Canceled}!void {
+    if (comptime is_windows) {
+        // No signal to take and no exit hook to set: a Windows child is ended
+        // by its job when fx's handles close.
+        if (stopBegun()) return error.Canceled;
+        _ = in_flight.fetchAdd(1, .seq_cst);
+        return;
+    }
     forward_mutex.lockUncancelable(io);
     defer forward_mutex.unlock(io);
     if (stopBegun()) return error.Canceled;
@@ -643,6 +678,10 @@ fn enter(io: std.Io) error{Canceled}!void {
 /// (`ProcessGroup.tla` `ForeignKept`), then ends fx by the signal the
 /// forwarder took, if any (`Ends`).
 fn leave(io: std.Io) void {
+    if (comptime is_windows) {
+        _ = in_flight.fetchSub(1, .seq_cst);
+        return;
+    }
     forward_mutex.lockUncancelable(io);
     defer forward_mutex.unlock(io);
     if (in_flight.fetchSub(1, .seq_cst) != 1) return;
@@ -690,6 +729,7 @@ fn stopAllAtExit() callconv(.c) void {
 extern "c" fn atexit(function: *const fn () callconv(.c) void) c_int;
 
 fn killGroup(pid: std.posix.pid_t) void {
+    if (comptime is_windows) return;
     // No such process: the group is already empty.
     std.posix.kill(-pid, .KILL) catch {};
 }
@@ -805,6 +845,7 @@ fn recordListing(pid: std.posix.pid_t) void {
 }
 
 test "a run lists its group and takes a default ending signal while it runs, then gives both back" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const default = actionOf(std.posix.SIG.DFL);
     var saved_int: std.posix.Sigaction = undefined;
     std.posix.sigaction(.INT, &default, &saved_int);
@@ -836,6 +877,7 @@ test "a run lists its group and takes a default ending signal while it runs, the
 }
 
 test "stopAll kills a listed group, waits for its run to leave, and keeps later runs from starting" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const Stopper = struct {
         fn run(abort: *std.atomic.Value(bool)) void {
             // Waits for the run to list its group; the test's 10 s limit ends a
@@ -889,6 +931,7 @@ test "stopAll kills a listed group, waits for its run to leave, and keeps later 
 }
 
 test "the time limit counts from the start of the run, not again after each read" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const started = io_mod.milliTimestamp();
     const outcome = run(std.testing.allocator, std.testing.io, .{
         .argv = &.{ "/bin/sh", "-c", "while :; do printf .; sleep 0.1; done" },
@@ -918,6 +961,7 @@ fn expectKilled(io: std.Io, child: *std.process.Child) !void {
 }
 
 test "a child in fx's own process group is stopped by its pid, never by group" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
     // Spawned with no group of its own, as std.process.run spawns: it runs in
     // the test's own process group.
@@ -937,6 +981,7 @@ test "a child in fx's own process group is stopped by its pid, never by group" {
 }
 
 test "a supervisor is listed for its force request" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
     var supervisor = try spawn(io, sleeperOptions(null), .{ .supervisor = true });
     defer release(supervisor.slot);
@@ -952,6 +997,7 @@ fn expectEndedBy(io: std.Io, child: *std.process.Child, expected: std.posix.SIG)
 }
 
 test "a start once fx's end began spawns nothing" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     defer resetStopForTest();
     stopAll();
     try std.testing.expectError(error.Canceled, spawn(std.testing.io, sleeperOptions(0), .{}));
@@ -963,6 +1009,7 @@ fn closeAtSlot() void {
 }
 
 test "a child listed after a close's save is stopped at once, and release unlists it" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
     close_latch.resetForTest();
     defer close_latch.resetForTest();
@@ -985,6 +1032,7 @@ fn holdAtSlot() void {
 }
 
 test "a close's pass counts a start that took its slot, which then cannot outlive it" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
     slot_taken.store(false, .seq_cst);
     slot_go.store(false, .seq_cst);
@@ -1013,6 +1061,7 @@ test "a close's pass counts a start that took its slot, which then cannot outliv
 }
 
 test "a cancel stops what the turns own and leaves fx's own children" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
     var own = try spawn(io, sleeperOptions(0), .{});
     defer release(own.slot);
@@ -1033,6 +1082,7 @@ fn countTerminalStop() void {
 }
 
 test "no signal from fx reaches a terminal's launcher, and the pass runs the terminal's own stop" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
     terminal_stops.store(0, .seq_cst);
     setTerminalStop(countTerminalStop);
@@ -1069,6 +1119,7 @@ fn socketPair() ![2]std.posix.fd_t {
 }
 
 test "a close's pass shuts every listed connection, and signal context leaves them" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const pair = try socketPair();
     defer for (pair) |fd| {
         _ = std.c.close(fd);
@@ -1084,6 +1135,7 @@ test "a close's pass shuts every listed connection, and signal context leaves th
 }
 
 test "a connection listed after a close's save is shut at once" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     close_latch.resetForTest();
     defer close_latch.resetForTest();
     const pair = try socketPair();
@@ -1098,6 +1150,7 @@ test "a connection listed after a close's save is shut at once" {
 }
 
 test "no child starts once a close saved" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
     close_latch.resetForTest();
     defer close_latch.resetForTest();
@@ -1138,6 +1191,7 @@ test "no child starts once a close saved" {
 }
 
 test "a full list refuses a start before it spawns" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     var filled: [capacity]Slot = undefined;
     const count = fillForTest(&filled);
     defer for (filled[0..count]) |slot| release(slot);

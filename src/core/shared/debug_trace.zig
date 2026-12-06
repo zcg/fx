@@ -17,10 +17,11 @@ const State = struct {
     file_path: ?[]u8 = null,
 };
 
-/// The cap a trace file is held to. It is a `var` so a test can lower it
-/// and prove the cap holds without writing megabytes; production never
-/// changes it.
-var log_max_bytes: u64 = 2 * 1024 * 1024;
+/// The cap a trace file starts with. `log_max_bytes` is what the running
+/// process is held to: it is a `var` so a test can lower it and prove the cap
+/// holds without writing megabytes, and production never changes it.
+const default_log_max_bytes: u64 = 2 * 1024 * 1024;
+var log_max_bytes: u64 = default_log_max_bytes;
 const max_trace_line_bytes: usize = 64 * 1024;
 
 pub const Options = struct {
@@ -978,32 +979,7 @@ pub fn configureForTestWithScopes(alloc: Allocator, path: []const u8, scope_filt
 pub fn configure(options: Options) !void {
     if (comptime !trace_compiled_in) return;
     const zio = io_mod.getIo();
-    state_mutex.lockUncancelable(zio);
-    defer state_mutex.unlock(zio);
-
-    if (state.configured) return;
-    state.configured = true;
-    state.stderr_enabled = options.stderr_enabled;
-
-    if (options.file_path) |path| {
-        try ensureParentDir(path);
-        rotateIfTooLarge(path, log_max_bytes);
-        var file = try std.Io.Dir.createFileAbsolute(zio, path, .{ .truncate = false });
-        file.close(zio);
-        state.file_path = std.heap.c_allocator.dupe(u8, path) catch null;
-    }
-    if (options.scope_filter) |filter| {
-        const trimmed = std.mem.trim(u8, filter, " \t\r\n");
-        if (trimmed.len > 0) state.scope_filter = try std.heap.c_allocator.dupe(u8, trimmed);
-    }
-
-    state.enabled = state.stderr_enabled or state.file_path != null;
-}
-
-fn rotateIfTooLarge(path: []const u8, max_bytes: u64) void {
-    const zio = io_mod.getIo();
-    var file = std.Io.Dir.openFileAbsolute(zio, path, .{}) catch return;
-    var should_truncate = false;
+    var refused: ?anyerror = null;
     {
         state_mutex.lockUncancelable(zio);
         defer state_mutex.unlock(zio);
@@ -1039,7 +1015,7 @@ fn prepareTraceFile(zio: std.Io, path: []const u8) !void {
     try ensureParentDir(path);
     var file = try io_mod.openRegularFileForAppendAbsolute(path, .follow);
     defer file.close(zio);
-    rotateIfTooLargeFile(zio, file, default_log_max_bytes);
+    rotateIfTooLargeFile(zio, file, log_max_bytes);
 }
 
 /// Truncates the open trace file once it passes `max_bytes`. The size is read and
@@ -1096,13 +1072,22 @@ const size_check_every_lines: u32 = 256;
 var lines_since_size_check: u32 = 0;
 
 fn appendLineToFile(zio: std.Io, path: []const u8, line: []const u8) void {
+    // The open and the write are cancelation points that would drop the line on
+    // `error.Canceled` and use up the cancel meant for the calling task; blocked,
+    // the cancel waits for the task's next cancelation point.
+    const before = zio.swapCancelProtection(.blocked);
+    defer _ = zio.swapCancelProtection(before);
+    // A regular-file append open refuses a FIFO or a device, so a trace file
+    // replaced by one at runtime never blocks every thread that logs.
+    var file = io_mod.openRegularFileForAppendAbsolute(path, .follow) catch return;
+    defer file.close(zio);
+    file.lock(zio, .exclusive) catch return;
+    defer file.unlock(zio);
     const first = !trace_file_started;
     trace_file_started = true;
-    var file = std.Io.Dir.createFileAbsolute(zio, path, .{
-        .truncate = first,
-        .lock = .exclusive,
-    }) catch return;
-    defer file.close(zio);
+    // A fresh run truncates the old file instead of appending to it, so a
+    // developer looking at the log always sees only the current run.
+    if (first) file.setLength(zio, 0) catch return;
     // A trace that only ever measured at startup grew without limit for as
     // long as the process ran: a single render-heavy session produced a
     // 145 MB file. The cap is enforced here, while the file is open and its

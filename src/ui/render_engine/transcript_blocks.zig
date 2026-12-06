@@ -401,6 +401,12 @@ pub const TranscriptEntry = union(enum) {
         bytes: []const u8,
         class: RawEntryClass = .unknown_raw,
         lifecycle_pinned: bool = false,
+        /// The block this row belonged to trimmed its tail into history, so
+        /// the entry carries no bytes and Ctrl+O page filtering skips it.
+        tail_trimmed: bool = false,
+        /// A summary of the turn the row completes. Owned by the entry when
+        /// `.text`; the next turn may replace it in place.
+        turn_recap: TurnRecap = .uncomputed,
         /// A display clear hid this entry's conversation but kept this row on
         /// screen while its producer was still rewriting it. When the pin is
         /// released the row hides with the rest of that cleared conversation.

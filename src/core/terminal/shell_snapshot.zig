@@ -21,6 +21,7 @@ const collections = @import("../shared/collections.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const packed_words = @import("../shared/packed_words.zig");
 const readiness = @import("../shared/readiness.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const shell_resolver = @import("shell_resolver.zig");

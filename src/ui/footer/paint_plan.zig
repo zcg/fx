@@ -1,5 +1,6 @@
 const std = @import("std");
 const io_mod = @import("../../core/shared/io.zig");
+const display_width = @import("../../core/shared/display_width.zig");
 const image_strip = @import("image_strip.zig");
 const terminal_image = @import("../../core/shared/terminal_image.zig");
 const question_state = @import("../../core/agent/question_prompt.zig");
@@ -1252,6 +1253,22 @@ const ImageThumbnailSource = struct {
         return bytes;
     }
 };
+
+fn composeAndPushUsageMenuRows(
+    alloc: Allocator,
+    frame: *footer_viewport.ComposedFooterFrame,
+    plan: PaintPlan,
+    picker_start: u16,
+    picker_rows: u16,
+    cols: u16,
+    usage_menu: usage_presentation.Projection,
+) !void {
+    var menu_row_index: u16 = 0;
+    while (menu_row_index < picker_rows) : (menu_row_index += 1) {
+        var menu_row = try usage_presentation.composeRow(alloc, usage_menu, menu_row_index, picker_rows, cols);
+        try pushFooterBandRow(alloc, frame, plan, picker_start + menu_row_index, &menu_row);
+    }
+}
 
 fn pushFooterBandRow(
     alloc: Allocator,

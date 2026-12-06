@@ -4,10 +4,13 @@ const build_options = @import("build_options");
 const io_mod = @import("../shared/io.zig");
 const term_mode = @import("../shared/term_mode.zig");
 const terminal_env = @import("../shared/terminal_env.zig");
+const app_lifecycle = @import("../app/app_lifecycle.zig");
 const startup_state = @import("../config/startup_state.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const chatgpt_oauth = @import("../auth/chatgpt_oauth.zig");
 const google_oauth = @import("../auth/google_oauth.zig");
+const catalog_failure_text = @import("../gateway/catalog_failure_text.zig");
+const google_gemini_models = @import("../../gateway/google_gemini_models.zig");
 const grok_oauth = @import("../auth/grok_oauth.zig");
 const acp_runner = @import("acp_runner.zig");
 const cli_ask = @import("cli_ask.zig");
@@ -56,6 +59,8 @@ const pending_revocation = @import("../auth/pending_revocation.zig");
 const oauth = @import("../auth/oauth.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const provider_catalog = @import("../auth/provider_catalog.zig");
+const provider_picker_catalog = @import("../auth/provider_picker_catalog.zig");
+const gemini_api_key = @import("../auth/gemini_api_key.zig");
 const secret_mod = @import("../auth/secret.zig");
 const secret = @import("../auth/secret.zig");
 const output_contracts = @import("../output/output_contracts.zig");
@@ -368,7 +373,9 @@ fn loginProvider(alloc: Allocator, deps: RunDeps, args: LoginArgs) !?model_provi
 fn pickLoginProviderDefault(_: ?*anyopaque, alloc: Allocator) !LoginProviderChoice {
     if (builtin.is_test) return .no_terminal;
     var slugs: [provider_picker_catalog.max_provider_options][]const u8 = undefined;
-    const count = provider_picker_catalog.providerOptions(&slugs);
+    // The sign-in picker offers the built-in providers and the presets: a
+    // configured connection is switched to with `fx provider`, not signed in.
+    const count = provider_picker_catalog.providerOptions(slugs[0..], &.{});
     const picked = login_flow.pickRow(alloc, "Select a provider to sign in to:\n", slugs[0..count], 0) catch |err| switch (err) {
         error.NotATerminal => return .no_terminal,
         else => return err,
@@ -559,12 +566,12 @@ fn writeBadAgentValue(alloc: Allocator, deps: RunDeps, command: []const u8, bad:
 const WriteFn = *const fn (?*anyopaque, []const u8) anyerror!void;
 const LoadStartupStateFn = *const fn (Allocator, oauth_transport.Provider, host.SecretStore, []const u8, usize) anyerror!startup_state.StartupState;
 const LoadStartupStateWithoutCredentialsFn = *const fn (Allocator, []const u8, usize) anyerror!startup_state.StartupState;
-const LoadStartupStatusFn = *const fn (Allocator, host.SecretStore, []const u8, usize) anyerror!startup_state.StartupStatus;
+const LoadStartupStatusFn = *const fn (Allocator, host.SecretStore, []const u8, usize) anyerror!app_lifecycle.StartupStatus;
 const LoadHookSettingsFn = *const fn (Allocator, []const u8) anyerror!config_runtime.DetailedSettings;
 const StatusHooksFn = *const fn (Allocator, bool, ?[]const u8, []const u8) output_contracts.HooksStatus;
 const LoadStartupStateWithAuthModeFn = *const fn (Allocator, oauth_transport.Provider, host.SecretStore, []const u8, usize, credentials.AuthMode) anyerror!startup_state.StartupState;
 const LoadCatalogStartupStateWithAuthModeFn = *const fn (Allocator, host.SecretStore, []const u8, usize, credentials.AuthMode, ?model_provider.ProviderId, ?[]const u8) anyerror!startup_state.StartupState;
-const LoadStartupStatusWithAuthModeFn = *const fn (Allocator, host.SecretStore, []const u8, usize, credentials.AuthMode) anyerror!startup_state.StartupStatus;
+const LoadStartupStatusWithAuthModeFn = *const fn (Allocator, host.SecretStore, []const u8, usize, credentials.AuthMode) anyerror!app_lifecycle.StartupStatus;
 const EnvironMapFn = *const fn (?*anyopaque) ?*const std.process.Environ.Map;
 const ReadMaskedKeyFn = *const fn (?*anyopaque, Allocator, WriteFn, ?*anyopaque) anyerror![]u8;
 const SetupTerminalAvailableFn = *const fn (?*anyopaque) error{TerminalHungUp}!bool;
@@ -589,6 +596,9 @@ const RunDeps = struct {
     load_startup_state_with_auth_mode: LoadStartupStateWithAuthModeFn = app_lifecycle.loadStartupStateWithAuthMode,
     load_catalog_startup_state_with_auth_mode: LoadCatalogStartupStateWithAuthModeFn = app_lifecycle.loadCatalogStartupStateWithAuthMode,
     load_startup_status_with_auth_mode: LoadStartupStatusWithAuthModeFn = app_lifecycle.loadStartupStatusWithAuthMode,
+    status_hooks: *const fn (Allocator, bool, ?[]const u8, []const u8) output_contracts.HooksStatus = statusHooksNotChecked,
+    load_hook_settings: *const fn (Allocator, []const u8) anyerror!config_runtime.DetailedSettings = config_runtime.loadMergedSettingsDetailed,
+    summarize_hooks: *const fn (Allocator, bool, []const u8, []const u8) anyerror!output_contracts.HooksSummary = summarizeHooksNone,
     environ_map: EnvironMapFn = environMapDefault,
     read_masked_key: ReadMaskedKeyFn = readMaskedKeyDefault,
     setup_terminal_available: SetupTerminalAvailableFn = setupTerminalAvailableDefault,
@@ -1253,6 +1263,105 @@ const OwnOutput = struct {
     }
 };
 
+/// Ends a command that keeps a terminal busy, such as the sign-in wait of
+/// `fx login`, the sign-in refresh and the list or lookup of `fx models`,
+/// `fx credits`, and `fx usage`, the team list and checks of `fx teams`, and
+/// the checks of `fx doctor`. When the terminal hangs up, it sets `cancel`,
+/// which the requests watch, so the command exits 129 quietly instead of
+/// waiting out a request that hangs (`tests/tla/cli_hangup/CliHangup.tla`
+/// `GoneIsQuiet`). It checks stdout, as a sign-in wait does: a stdin that
+/// hung up while the output still works keeps the command going, as before.
+/// Its task holds a pointer to it, so it stays in place from `start` to
+/// `stop`.
+const StdoutHangupWatch = struct {
+    cancel: std.atomic.Value(bool) = .init(false),
+    hung_up: std.atomic.Value(bool) = .init(false),
+    done: std.Io.Event = .unset,
+    task: ?std.Io.Future(void) = null,
+
+    const check_interval_ms = 50;
+
+    /// Starts the watch on its own task. Without a thread to spare, such as in
+    /// a single-threaded build, nothing watches and the request waits as it
+    /// did before. A terminal that hung up before the start counts at once,
+    /// so the caller sees it before its first request or change.
+    fn start(self: *StdoutHangupWatch) void {
+        if (comptime builtin.single_threaded) return;
+        if (self.sawHangUp()) return;
+        self.task = io_mod.getIo().concurrent(watchStdout, .{self}) catch |err| {
+            debug_trace.logf("core", "stdout hang-up watch not started err={s}", .{@errorName(err)});
+            return;
+        };
+    }
+
+    /// `inner` with `cancel` on each request, for one sign-in refresh. A
+    /// hang-up stops the refresh only until it starts to send: a sent refresh
+    /// has already retired the stored token, so it runs to its end
+    /// (`oauth_transport.Cancellable` `cancel_until_sent`).
+    fn signInTransport(self: *StdoutHangupWatch, inner: oauth_transport.Provider) oauth_transport.Cancellable {
+        return .{ .inner = inner, .cancel_flag = &self.cancel, .cancel_until_sent = true };
+    }
+
+    /// Ends the watch once its request has returned. It does nothing when the
+    /// watch never started.
+    fn stop(self: *StdoutHangupWatch) void {
+        if (self.task) |*task| {
+            self.done.set(io_mod.getIo());
+            task.await(io_mod.getIo());
+            self.task = null;
+        }
+    }
+
+    /// Looks at stdout once. A terminal that hung up is recorded and cancels
+    /// the request; the caller then exits quietly.
+    fn sawHangUp(self: *StdoutHangupWatch) bool {
+        login_flow.failIfTerminalHungUp(null, io_mod.stdoutHandle()) catch {
+            self.hung_up.store(true, .seq_cst);
+            self.cancel.store(true, .seq_cst);
+            return true;
+        };
+        return false;
+    }
+
+    fn watchStdout(self: *StdoutHangupWatch) void {
+        const io = io_mod.getIo();
+        while (true) {
+            if (self.sawHangUp()) return;
+            self.done.waitTimeout(io, .{ .duration = .{
+                .clock = .awake,
+                .raw = .fromMilliseconds(check_interval_ms),
+            } }) catch |err| switch (err) {
+                error.Timeout => continue,
+                error.Canceled => return,
+            };
+            return;
+        }
+    }
+};
+
+/// `auth_runtime.prepareCredential` over `sign_in_transport`, which stops a
+/// refresh that has not started to send when the terminal hangs up. Then fx
+/// exits quietly before any other request (`tests/tla/cli_hangup/CliHangup.tla`
+/// `GoneIsQuiet`), whatever the refresh returned.
+fn prepareCredentialUnlessHungUp(
+    alloc: Allocator,
+    cfg: Config,
+    sign_in_transport: *oauth_transport.Cancellable,
+    hangup_watch: *const StdoutHangupWatch,
+    target: model_provider.ProviderId,
+    preferred_source: ?credentials.Source,
+) !?credentials.Credential {
+    var prepared = auth_runtime.prepareCredential(alloc, sign_in_transport.provider(), cfg.secret_store, target, preferred_source) catch |err| {
+        if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
+        return err;
+    };
+    if (hangup_watch.hung_up.load(.seq_cst)) {
+        if (prepared) |*credential| credential.deinit(alloc);
+        return error.TerminalHungUp;
+    }
+    return prepared;
+}
+
 test "the stdout hang-up watch ends as soon as its request returns, and leaves a live request alone" {
     if (comptime builtin.single_threaded) return error.SkipZigTest;
     // The test runner's stdout is a pipe, never a terminal that hung up.
@@ -1724,6 +1833,9 @@ fn resolveFirstCatalogModel(
         const token: ?[]const u8 = switch (entry.auth) {
             .none => null,
             .bearer => |key| key,
+            // A command-provided credential belongs to a sign-in helper, not
+            // to this model catalog read, so the list starts public.
+            .command => null,
         };
         const value = token orelse break :blk .{ .public_only = .no_credential };
         break :blk .{ .authenticated = .{
@@ -3348,7 +3460,229 @@ fn writePasteFailure(alloc: Allocator, deps: RunDeps, command: []const u8, probl
     try writeStderr(deps, message);
 }
 
-fn setupTerminalAvailableDefault(_: ?*anyopaque) bool {
+fn storeGeminiInteractiveDefault(_: ?*anyopaque) host.SecretStoreWriteError!bool {
+    return gemini_api_key.storeInteractive();
+}
+
+/// Reads a Gemini API key with the same choice as the AI Gateway paste: the
+/// Keychain prompt when it stores the key, otherwise the hidden input here.
+fn runGeminiPasteSetup(alloc: Allocator, deps: RunDeps, command: []const u8) !bool {
+    if (!try deps.setup_terminal_available(deps.setup_ctx)) {
+        try writePasteFailure(alloc, deps, command, "an interactive terminal is required to paste an API key");
+        return false;
+    }
+
+    try writeStderr(deps, "Paste Gemini API key (input hidden): ");
+    const stored_interactively = deps.store_gemini_interactive(deps.setup_ctx) catch |err| {
+        if (isTerminalOrOutputGone(err)) return err;
+        try writeStderr(deps, "\n");
+        try writePasteFailure(alloc, deps, command, "API key was not saved");
+        return false;
+    };
+    if (!stored_interactively) {
+        const key = deps.read_masked_key(
+            deps.setup_ctx,
+            alloc,
+            deps.write_stderr,
+            deps.stderr_ctx,
+        ) catch |err| {
+            if (isTerminalOrOutputGone(err)) return err;
+            try writeStderr(deps, "\n");
+            try writePasteFailure(alloc, deps, command, "API key was not saved");
+            return false;
+        };
+        defer secret.zeroAndFree(alloc, key);
+        try writeStderr(deps, "\n");
+        gemini_api_key.save(alloc, key) catch |err| {
+            if (isTerminalOrOutputGone(err)) return err;
+            try writePasteFailure(alloc, deps, command, "API key was not saved");
+            return false;
+        };
+    }
+
+    const label = if (stored_interactively) gemini_api_key.keychain_label else gemini_api_key.backendLabel();
+    const message = try alloc.print("Saved Gemini API key to {s}.\n", .{label});
+    defer alloc.free(message);
+    try writeStdout(deps, message);
+    return true;
+}
+
+fn runGooglePlanLogin(alloc: Allocator, cfg: Config, deps: RunDeps) !RunResult {
+    const email = runGoogleLoginAttempt(alloc, cfg, deps, false) catch |err| switch (err) {
+        error.GoogleScopeMissing => blk: {
+            try writeStderr(deps, "Google did not grant permission to run Gemini models on your Google AI Ultra plan.\n");
+            if (!try deps.setup_terminal_available(deps.setup_ctx)) {
+                try writeStderr(deps, "Run fx login google to try again.\n");
+                return .handled_failure;
+            }
+            if (!try promptYesNoConsentRetry(deps)) {
+                return .handled_failure;
+            }
+            break :blk runGoogleLoginAttempt(alloc, cfg, deps, true) catch |retry_err| {
+                return try handleGoogleLoginError(alloc, deps, retry_err);
+            };
+        },
+        else => return try handleGoogleLoginError(alloc, deps, err),
+    };
+    defer alloc.free(email);
+
+    var switch_notice: ProviderSwitchLoginNotice = .{};
+    defer switch_notice.deinit(alloc);
+    if (!try activateProviderSelection(
+        alloc,
+        cfg,
+        deps,
+        .google,
+        .provider_login,
+        .google_subscription,
+        null,
+        &switch_notice,
+    )) return .handled_failure;
+    retryKeptSignOuts(alloc, cfg, deps, .google);
+
+    const line = try alloc.print("Google AI Ultra plan connected ({f}).\n", .{text_utils.terminalSafe(email)});
+    defer alloc.free(line);
+    try writeStdout(deps, line);
+    try writeStdout(
+        deps,
+        "Requests follow the Gemini API Unpaid Services Terms: https://ai.google.dev/gemini-api/terms#unpaid-services\n",
+    );
+    try switch_notice.write(deps);
+    return .handled_success;
+}
+
+fn runGoogleLoginAttempt(alloc: Allocator, cfg: Config, _: RunDeps, force_consent: bool) ![]u8 {
+    return google_oauth.runLoginWithOptions(
+        alloc,
+        cfg.gateway_provider.oauth_transport,
+        cfg.url_opener,
+        .{ .force_consent = force_consent },
+    );
+}
+
+fn handleGoogleLoginError(alloc: Allocator, deps: RunDeps, err: anyerror) !RunResult {
+    if (isTerminalOrOutputGone(err)) return err;
+    switch (err) {
+        error.Interrupted => return .{ .handled_exit = 130 },
+        error.GoogleAccessDenied => {
+            try writeStderr(deps, "Sign-in was canceled.\n");
+            return .handled_failure;
+        },
+        error.GoogleClientNotConfigured => {
+            try writeStderr(
+                deps,
+                "fx login google: this build has no Google client secret, so it cannot sign in with Google. Use fx login google --api-key.\n",
+            );
+            return .handled_failure;
+        },
+        error.GoogleScopeMissing => {
+            try writeStderr(
+                deps,
+                "Google did not grant permission to run Gemini models on your Google AI Ultra plan. Run fx login google to try again.\n",
+            );
+            return .handled_failure;
+        },
+        error.InvalidGoogleCallbackUrl => {
+            try writeStderr(
+                deps,
+                "fx login google: paste the full callback URL from your browser (http://127.0.0.1:.../oauth2callback?...)\n",
+            );
+            return .handled_failure;
+        },
+        error.GoogleOAuthStateMismatch => {
+            try writeStderr(deps, "fx login google: sign-in state could not be verified\n");
+            return .handled_failure;
+        },
+        error.LoginTimedOut => {
+            try writeStderr(deps, "fx login google: sign-in timed out; run fx login google to try again\n");
+            return .handled_failure;
+        },
+        else => {
+            try writeProviderLoginFailure(alloc, deps, .google, .provider_login, err);
+            return .handled_failure;
+        },
+    }
+}
+
+fn promptYesNoConsentRetry(deps: RunDeps) !bool {
+    return promptYesNoConsentRetryFromFd(deps, io_mod.stdinHandle());
+}
+
+fn promptYesNoConsentRetryFromFd(deps: RunDeps, fd: std.posix.fd_t) !bool {
+    // A closed stderr pipe ends the command as an output reader gone (exit 141). Only this prompt
+    // needs BrokenPipe here, so isTerminalOrOutputGone stays as its other callers expect.
+    writeStderr(deps, "Retry sign-in and ask for permission again? [y/N] ") catch |err| {
+        if (isTerminalOrOutputGone(err) or err == error.BrokenPipe) return err;
+        return false;
+    };
+    var buf: [64]u8 = undefined;
+    const read_len = io_mod.readFd(fd, &buf) catch |err| {
+        if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
+        return false;
+    };
+    if (read_len == 0) {
+        if (terminal_hangup.terminalInputGone(fd)) return error.TerminalHungUp;
+        return false;
+    }
+    const line_end = std.mem.findScalar(u8, buf[0..read_len], '\n') orelse read_len;
+    const trimmed = std.mem.trim(u8, buf[0..line_end], " \t\r\n");
+    return std.ascii.eqlIgnoreCase(trimmed, "y") or std.ascii.eqlIgnoreCase(trimmed, "yes");
+}
+
+fn runGoogleLogout(alloc: Allocator, cfg: Config, deps: RunDeps, disconnect: bool) !RunResult {
+    if (disconnect) {
+        const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.google };
+        _ = wait_line;
+        const disconnect_res = google_oauth.disconnectAccount(alloc, cfg.gateway_provider.oauth_transport, null) catch {
+            try writeStderr(deps, "fx logout: failed to durably remove saved Google session\n");
+            return .handled_failure;
+        };
+        const key_deleted = gemini_api_key.delete(alloc) catch {
+            try writeStderr(deps, "fx logout: failed to durably remove saved Gemini API key\n");
+            return .handled_failure;
+        };
+        if (key_deleted) try writeStdout(deps, "Signed out of Google.\n");
+        if (disconnect_res.local_deleted) {
+            if (disconnect_res.remote_revoked) {
+                retryKeptSignOuts(alloc, cfg, deps, .google);
+                try writeStdout(deps, "Disconnected your Google Account.\n");
+            } else {
+                try writeStderr(deps, if (disconnect_res.retry_kept)
+                    "fx logout: local Google session removed, but remote revocation could not be confirmed; " ++ pending_revocation.retry_later ++ ".\n"
+                else
+                    "fx logout: local Google session removed, but remote revocation could not be confirmed.\n");
+                try writeStderr(deps, "You can also remove fx at " ++ google_oauth.connections_url ++ ".\n");
+            }
+            return .handled_success;
+        }
+        // No saved session to revoke, but an earlier disconnect or a stopped
+        // sign-in may have kept one.
+        retryKeptSignOuts(alloc, cfg, deps, .google);
+        if (!key_deleted) try writeStdout(deps, "No Google Account session found.\n");
+        return .handled_success;
+    }
+
+    const plan_deleted = google_oauth.signOutOnDevice(alloc, null) catch {
+        try writeStderr(deps, "fx logout: failed to durably remove saved Google session\n");
+        return .handled_failure;
+    };
+    const key_deleted = gemini_api_key.delete(alloc) catch {
+        try writeStderr(deps, "fx logout: failed to durably remove saved Gemini API key\n");
+        return .handled_failure;
+    };
+    // Sign-outs that an earlier disconnect or a stopped sign-in kept are
+    // sent now, as `fx logout codex` and `fx logout grok` do.
+    retryKeptSignOuts(alloc, cfg, deps, .google);
+    if (plan_deleted) try writeStdout(deps, "Signed out of Google AI Ultra plan on this device.\n");
+    if (key_deleted) try writeStdout(deps, "Signed out of Google.\n");
+    if (!plan_deleted and !key_deleted) try writeStdout(deps, "No Google API key found.\n");
+    return .handled_success;
+}
+
+/// Whether stdin and stderr are terminals a key can be pasted into. This
+/// Windows adaptation reports no terminal instead of a hang-up: the callers
+/// then print the paste failure the user asked about.
+fn setupTerminalAvailableDefault(_: ?*anyopaque) error{TerminalHungUp}!bool {
     return io_mod.stdinIsTty() and io_mod.stderrIsTty();
 }
 
@@ -3495,7 +3829,7 @@ fn writeStatusJsonLine(alloc: Allocator, deps: RunDeps, snapshot: output_contrac
     try writeRenderedJsonLine(alloc, deps, buf[0..], .{ .status = snapshot });
 }
 
-fn statusSnapshotFromStartup(startup: startup_state.StartupStatus) output_contracts.StatusSnapshot {
+fn statusSnapshotFromStartup(startup: app_lifecycle.StartupStatus) output_contracts.StatusSnapshot {
     return statusSnapshotFromStartupWithBuild(startup, .{
         .channel = .stable,
         .version = "",
@@ -3504,7 +3838,7 @@ fn statusSnapshotFromStartup(startup: startup_state.StartupStatus) output_contra
 }
 
 fn statusSnapshotFromStartupWithBuild(
-    startup: startup_state.StartupStatus,
+    startup: app_lifecycle.StartupStatus,
     build: update_target.CurrentBuild,
     mcp_config_diagnostic: mcp_contract.ProfileConfigDiagnostic,
 ) output_contracts.StatusSnapshot {
@@ -5827,7 +6161,7 @@ const LogoutWaitLine = struct {
 /// Ends `fx login`, or the sign-in of `fx provider`, before its first request
 /// when its terminal hung up, with the same check each sign-in starts with.
 fn failIfLoginTerminalHungUp() error{TerminalHungUp}!void {
-    try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+    try login_flow.failIfTerminalHungUp(io_mod.stdinHandle(), io_mod.stdoutHandle());
 }
 
 /// Revokes the provider's sign-outs that earlier logouts kept because it did
@@ -9169,7 +9503,7 @@ test "writeRenderedJsonLine falls back to heap and appends exactly one newline" 
     defer capture.deinit();
 
     var tiny_buf: [8]u8 = undefined;
-    const startup = startup_state.StartupStatus{
+    const startup = app_lifecycle.StartupStatus{
         .workspace_root = @constCast("/tmp/fx"),
         .selected_model = "test-model",
         .permission_mode = .ask,
@@ -9483,7 +9817,7 @@ fn stubLoadStartupStatus(
     _: host.SecretStore,
     default_model: []const u8,
     default_agent_step_limit: usize,
-) !startup_state.StartupStatus {
+) !app_lifecycle.StartupStatus {
     const workspace_root = try alloc.dupe(u8, "/tmp/fx");
     errdefer alloc.free(workspace_root);
     const selected_model = try alloc.dupe(u8, default_model);

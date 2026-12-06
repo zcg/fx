@@ -140,8 +140,10 @@ fn connect(port: u16) !std.Io.net.Stream {
 /// hanging it.
 fn readReply(stream: std.Io.net.Stream, out: []u8) []const u8 {
     if (out.len == 0) return out[0..0];
-    var fds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-    if ((std.posix.poll(&fds, 5000) catch 0) == 0) return out[0..0];
+    // `readiness` waits the same 5 s on POSIX and asks a Windows socket
+    // directly, where `std.posix.poll` is `WSAPoll` and not in the build.
+    var readable = [_]readiness.Watch{.{ .fd = stream.socket.handle }};
+    if ((readiness.pollDescriptors(&readable, .{ .milliseconds = 5000 }) catch 0) == 0) return out[0..0];
     var in: [512]u8 = undefined;
     var reader = stream.reader(testing.io, &in);
     var n: usize = 0;

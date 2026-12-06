@@ -1536,7 +1536,7 @@ pub fn runLogin(
     url_opener: host.UrlOpener,
 ) !void {
     // A hung-up terminal ends the sign-in before any request or address (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
-    try failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+    try failIfTerminalHungUp(io_mod.stdinHandle(), io_mod.stdoutHandle());
     var prepared = try prepareLogin(alloc, transport);
     defer prepared.deinit(alloc);
 
@@ -2130,7 +2130,7 @@ pub fn failIfTerminalHungUp(stdin: ?std.posix.fd_t, stdout: std.posix.fd_t) erro
 }
 
 fn realTerminalHungUp(_: ?*anyopaque) error{TerminalHungUp}!void {
-    return failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+    return failIfTerminalHungUp(io_mod.stdinHandle(), io_mod.stdoutHandle());
 }
 
 fn unavailableTerminalHungUp(_: ?*anyopaque) error{TerminalHungUp}!void {}
@@ -2208,12 +2208,22 @@ fn unavailableWaitForEnter(_: ?*anyopaque, timeout_ms: u64) error{TerminalHungUp
     return false;
 }
 
-fn realWaitForEnter(_: ?*anyopaque, timeout_ms: u64) bool {
+fn discardStdinLine() void {
+    var buf: [256]u8 = undefined;
+    while (true) {
+        const n = io_mod.readFd(io_mod.stdinHandle(), &buf) catch return;
+        if (n == 0) return;
+        if (std.mem.findScalar(u8, buf[0..n], '\n') != null) return;
+    }
+}
+
+fn realWaitForEnter(_: ?*anyopaque, timeout_ms: u64) error{TerminalHungUp}!bool {
     const timeout: readiness.Timeout = if (timeout_ms > std.math.maxInt(u32))
         .forever
     else
         .{ .milliseconds = @intCast(timeout_ms) };
     const result = readiness.waitReadable(io_mod.stdinHandle(), timeout) catch return false;
+    if (result.hung_up) return error.TerminalHungUp;
     if (!result.any()) return false;
     discardStdinLine();
     return true;
@@ -2246,9 +2256,16 @@ fn waitForEnterFrom(
     }
     var chunk: [512]u8 = undefined;
     while (true) {
-        const n = io_mod.readFd(io_mod.stdinHandle(), &buf) catch return;
-        if (n == 0) return;
-        if (std.mem.findScalar(u8, buf[0..n], '\n') != null) return;
+        const n = readFn(fd, &chunk) catch |err| {
+            if (goneFn(fd, err)) return error.TerminalHungUp;
+            sleepFn(slice_ns);
+            return false;
+        };
+        if (n == 0) {
+            if (inputGoneFn(fd)) return error.TerminalHungUp;
+            return true;
+        }
+        if (std.mem.findScalar(u8, chunk[0..n], '\n') != null) return true;
     }
 }
 
@@ -2427,7 +2444,7 @@ fn selectTeam(alloc: Allocator, teams: []const Team, current: ?[]const u8) !?usi
     if (teams.len == 1) return 0;
     if (comptime !host_target.is_wasm) {
         // A hung-up terminal ends the choice before the picker writes its list (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
-        try failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+        try failIfTerminalHungUp(io_mod.stdinHandle(), io_mod.stdoutHandle());
     }
 
     const current_index = currentTeamIndex(teams, current);
@@ -2461,6 +2478,25 @@ const TeamSink = struct {
 
 fn writeStdoutSink(_: ?*anyopaque, text: []const u8) anyerror!void {
     try writeStdout(text);
+}
+
+fn readLineFromFile(alloc: Allocator, file: std.Io.File) ![]u8 {
+    var read_buf: [1024]u8 = undefined;
+    var reader = file.readerStreaming(io_mod.getIo(), &read_buf);
+    return readTeamLine(alloc, file, &reader);
+}
+
+fn readTeamLine(alloc: Allocator, file: std.Io.File, reader: *std.Io.File.Reader) ![]u8 {
+    const line = reader.interface.takeDelimiter('\n') catch |err| {
+        if (terminal_hangup.lineReadGone(file.handle, err, reader.err) or
+            terminal_hangup.terminalInputGone(file.handle))
+        {
+            return error.TerminalHungUp;
+        }
+        return try alloc.dupe(u8, "");
+    };
+    if (line == null and terminal_hangup.terminalInputGone(file.handle)) return error.TerminalHungUp;
+    return try alloc.dupe(u8, line orelse "");
 }
 
 fn pickTeamFromLines(alloc: Allocator, teams: []const Team, default_index: usize, file: std.Io.File, sink: TeamSink) !usize {
@@ -2871,10 +2907,15 @@ const TeamPickerKey = union(enum) {
 };
 
 fn readTeamPickerKey() !TeamPickerKey {
-    return readTeamPickerKeyFromFd(std.posix.STDIN_FILENO);
+    // Windows names the console by its handle, so the wrapper passes the
+    // platform's stdin handle rather than a POSIX fd number.
+    return readTeamPickerKeyFromFd(io_mod.stdinHandle());
 }
 
 fn readTeamPickerKeyFromFd(fd: std.posix.fd_t) !TeamPickerKey {
+    // Windows reads its console through the stdin handle, not a POSIX fd, so
+    // this adaptation keeps reading the handle whatever fd the caller names.
+    _ = fd;
     var buf: [8]u8 = undefined;
     const first_read = try io_mod.readFd(io_mod.stdinHandle(), buf[0..1]);
     if (first_read == 0) return .ignored;
@@ -3262,13 +3303,6 @@ test "team validation failure prevents the durable selection commit" {
 
 test "login session transfer cleans up allocation failures" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, check_take_login_session_allocation_failures, .{});
-}
-
-fn readLineFromFile(alloc: Allocator, file: std.Io.File) ![]u8 {
-    var read_buf: [1024]u8 = undefined;
-    var reader = io_mod.stdinFile().reader(io_mod.getIo(), &read_buf);
-    const line = reader.interface.takeDelimiter('\n') catch return try alloc.dupe(u8, "");
-    return try alloc.dupe(u8, line orelse "");
 }
 
 fn writeStdout(text: []const u8) !void {
@@ -5074,7 +5108,7 @@ const FakeEnterInput = struct {
     }
 
     fn waitForEnter(timeout_ms: u64) error{TerminalHungUp}!bool {
-        return waitForEnterFrom(std.posix.STDIN_FILENO, timeout_ms, poll, read, isGone, inputGone, sleep);
+        return waitForEnterFrom(io_mod.stdinHandle(), timeout_ms, poll, read, isGone, inputGone, sleep);
     }
 };
 

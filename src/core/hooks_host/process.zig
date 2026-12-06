@@ -80,7 +80,8 @@ pub fn run(
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
-        .pgid = 0,
+        // A process group is a POSIX id; Windows has none to join.
+        .pgid = if (builtin.target.os.tag == .windows) null else 0,
     }, .{ .owner = owner }) catch |err| switch (err) {
         error.TooManyChildren => return refuseFull(alloc, request.argv),
         else => return .{ .spawn_failed = try fmt_rt.allocPrint(alloc, "{s}: {s}", .{ request.argv[0], @errorName(err) }) },
@@ -208,9 +209,16 @@ fn writeInput(io: std.Io, file: std.Io.File, stdin: []const u8) void {
 
 /// Kills the hook's whole process group, or the process alone when the group is gone.
 fn stopGroup(pid: std.posix.pid_t, argv0: []const u8, reason: []const u8) void {
+    if (comptime builtin.target.os.tag == .windows) {
+        // A Windows child is a handle and a job, not a process group: end the
+        // process itself, which is what the stderr drain then reaps.
+        io_mod.killProcess(pid) catch {};
+        debug_trace.logf("hooks", "stopped hook process {s} pid={d}: {s}", .{ argv0, @intFromPtr(pid), reason });
+        return;
+    }
     // Both kills fail only with ESRCH: the hook and its group have already exited, so there is nothing to stop.
     std.posix.kill(-pid, .KILL) catch std.posix.kill(pid, .KILL) catch {};
-    debug_trace.logf("hooks", "stopped hook process {s} pid={d}: {s}", .{ argv0, pid, reason });
+    debug_trace.logf("hooks", "stopped hook process {s} pid={d}: {s}", .{ argv0, io_mod.pidNumber(pid), reason });
 }
 
 /// The result for a hook that does not start because the registry is full. The trace gives the size of
@@ -248,6 +256,19 @@ const Poll = union(enum) {
 /// Asks the kernel, without blocking, whether `pid` has exited. An exit reaps the
 /// pid, so the caller must not wait for it again.
 fn pollExit(pid: std.posix.pid_t) Poll {
+    if (comptime builtin.target.os.tag == .windows) {
+        // A Windows child is a handle, and `wait4` does not exist: the shared
+        // platform edge answers the same question from the handle.
+        const ended = io_mod.waitProcess(pid, false) orelse return .running;
+        return .{
+            .exited = switch (ended) {
+                .exited => |code| .{ .exited = @truncate(code) },
+                // `Term.signal` is `std.posix.SIG`, `void` on Windows: an end by
+                // signal is not a Windows outcome, and `unknown` says so.
+                .signaled => |signal| .{ .unknown = signal },
+            },
+        };
+    }
     var status: if (builtin.link_libc) c_int else i32 = undefined;
     while (true) {
         const rc = std.posix.system.wait4(pid, &status, std.posix.W.NOHANG, null);
@@ -301,7 +322,7 @@ fn watchExit(
             .failed => |err| {
                 // The state of the pid is unknown, so no group signal is sent: after a
                 // reap, the pid could belong to another process.
-                debug_trace.logf("hooks", "could not poll hook process pid={d} err={s}", .{ pid, @tagName(err) });
+                debug_trace.logf("hooks", "could not poll hook process pid={d} err={s}", .{ io_mod.pidNumber(pid), @tagName(err) });
                 return .none;
             },
         }

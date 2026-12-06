@@ -36,10 +36,7 @@ fn captureToken(
         },
         .macos => {
             const pid = parsePid(pid_text) catch return error.InvalidPid;
-            return captureMacOSToken(pid) catch |err| switch (err) {
-                error.ProcessNotFound => error.ProcessNotFound,
-                else => error.ProcessIdentityUnavailable,
-            };
+            return macOSProviderToken(SystemMacOS, pid);
         },
         else => error.ProcessIdentityUnsupported,
     };

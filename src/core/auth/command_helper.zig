@@ -16,6 +16,9 @@ pub const max_output_bytes: usize = 16 * 1024;
 pub const max_stderr_bytes: usize = 4 * 1024;
 pub const max_token_bytes: usize = 16 * 1024;
 pub const max_headers: usize = 16;
+/// The longest header name a helper may print. This mirrors the configured
+/// provider parser's limit so the decoder rejects the same names it does.
+pub const max_header_name_bytes: usize = 64;
 pub const max_header_value_bytes: usize = 4 * 1024;
 pub const run_timeout_ms: u32 = 30_000;
 
@@ -109,7 +112,7 @@ fn decodeHeader(alloc: std.mem.Allocator, name: []const u8, value: std.json.Valu
 }
 
 fn isHeaderName(name: []const u8) bool {
-    if (name.len == 0 or name.len > configured_provider.max_header_name_bytes) return false;
+    if (name.len == 0 or name.len > max_header_name_bytes) return false;
     for (name) |byte| {
         if (!std.ascii.isAlphanumeric(byte) and byte != '-') return false;
     }

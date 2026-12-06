@@ -640,6 +640,9 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
     const character_rest = switch (sink_result) {
         .complete => wire_frame_bytes[0..0],
         .partial => |partial| cutCharacterRest(wire_frame_bytes, partial.accepted_bytes),
+        // A stalled frame writer took none of the frame, so no character was
+        // cut and the shadow stays as the last committed frame left it.
+        .stalled => wire_frame_bytes[0..0],
     };
     const terminal_result: FrameSinkWriteResult = switch (sink_result) {
         .complete => .complete,
@@ -647,6 +650,10 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
             .accepted_bytes = partial.accepted_bytes + character_rest.len,
             .err = partial.err,
         } },
+        // The frame never reached the terminal: pass the stall through so the
+        // commit path leaves the shadow untouched and repaints once the writer
+        // drains (`pending_invalidation` below).
+        .stalled => |sequence| .{ .stalled = sequence },
     };
     const accepted_write = try acceptedFrameWrite(
         alloc,

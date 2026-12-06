@@ -1,6 +1,7 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const io_mod = @import("../core/shared/io.zig");
+const hold_marker = @import("../core/shared/hold_marker.zig");
 
 const private_file_permissions = io_mod.permissionsForMode(0o600);
 

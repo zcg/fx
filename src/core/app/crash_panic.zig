@@ -58,6 +58,21 @@ var path_buf: [path_max_bytes:0]u8 = undefined;
 var tmp_path_buf: [path_max_bytes:0]u8 = undefined;
 /// Where the temporary file's name starts in `tmp_path_buf`, after the folder.
 var tmp_name_offset: usize = 0;
+/// The same four paths as UTF-16 with a zero after each, for the Win32 calls.
+/// `prepare` sets them on Windows and leaves them empty elsewhere.
+var fx_dir_w: [path_max_bytes:0]u16 = undefined;
+var dir_w: [path_max_bytes:0]u16 = undefined;
+var path_w: [path_max_bytes:0]u16 = undefined;
+var tmp_w: [path_max_bytes:0]u16 = undefined;
+
+/// Converts one UTF-8 path into `dst` and zero-terminates it. Null when it is
+/// not UTF-8 or does not fit, so a path is never cut short. Called only by
+/// `prepare`, which runs before any crash.
+fn widePath(dst: *[path_max_bytes:0]u16, src: []const u8) ?usize {
+    const n = std.unicode.utf8ToUtf16Le(dst[0..path_max_bytes], src) catch return null;
+    dst[n] = 0;
+    return n;
+}
 /// Zero means no path is set, so the handler writes no record.
 var path_len: usize = 0;
 /// Set by the first crash, panic or segfault. A crash that finds it set skips the save.
@@ -82,11 +97,19 @@ pub fn prepare(home: []const u8) void {
     }) orelse return;
     const dir = dir_buf[0..dir_len];
     const file_len = printPath(&path_buf, "{s}/{s}", .{ dir, profile_paths.last_crash_report_file_name }) orelse return;
-    _ = printPath(&tmp_path_buf, "{s}/{s}.{d}.tmp", .{
+    const tmp_len = printPath(&tmp_path_buf, "{s}/{s}.{d}.tmp", .{
         dir,
         profile_paths.last_crash_report_file_name,
-        std.c.getpid(),
+        io_mod.currentProcessIdNumber(),
     }) orelse return;
+    // The Win32 calls take UTF-16 paths, and the handler may not convert one:
+    // they are made here, once, from the UTF-8 paths above.
+    if (comptime builtin.target.os.tag == .windows) {
+        _ = widePath(&fx_dir_w, fx_dir_buf[0..fx_len]) orelse return;
+        _ = widePath(&dir_w, dir_buf[0..dir_len]) orelse return;
+        _ = widePath(&path_w, path_buf[0..file_len]) orelse return;
+        _ = widePath(&tmp_w, tmp_path_buf[0..tmp_len]) orelse return;
+    }
     tmp_name_offset = dir.len + 1;
     if (computeImageRange()) |range| {
         cached_image_base.store(range.base, .monotonic);
@@ -443,6 +466,10 @@ fn saveRecord(error_name: []const u8, msg: []const u8) void {
 
 fn saveRecordWithPcOffset(error_name: []const u8, msg: []const u8, pc_offset: ?usize) void {
     if (path_len == 0) return;
+    // Windows has no `openat` or `renameat`, so the same steps go through the
+    // Win32 calls, on the wide paths `prepare` made. The POSIX path below is
+    // unchanged.
+    if (comptime builtin.target.os.tag == .windows) return saveRecordWindows(error_name, msg, pc_offset);
     // Creates the fx folder, then the diagnostics folder, both private to the user,
     // when they are missing. The results are not checked: "already exists" is
     // expected, and any other failure shows up in the open below. Each folder is
@@ -494,6 +521,90 @@ fn saveRecordWithPcOffset(error_name: []const u8, msg: []const u8, pc_offset: ?u
 /// The flags that open a folder without following a link at its end.
 const folder_open_flags: std.c.O = .{ .DIRECTORY = true, .NOFOLLOW = true };
 
+/// The Win32 calls the crash save makes on Windows. They are declared here
+/// because the handler may not allocate, and `std.Io` is not safe in one.
+const windows = if (builtin.target.os.tag != .windows) struct {} else struct {
+    const generic_write: u32 = 0x4000_0000;
+    /// Read, write, and delete, so the rename below can replace the file.
+    const share_read_write_delete: u32 = 0x1 | 0x2 | 0x4;
+    const create_new: u32 = 1;
+    const file_attribute_normal: u32 = 0x80;
+    /// A reparse point at the temporary file is opened itself, never followed.
+    const file_flag_open_reparse_point: u32 = 0x0020_0000;
+    /// `STD_ERROR_HANDLE`, as the unsigned value Win32 takes.
+    const std_error_handle: u32 = 0xFFFF_FFF4;
+    const movefile_replace_existing: u32 = 0x1;
+    const movefile_write_through: u32 = 0x8;
+
+    extern "kernel32" fn GetStdHandle(which: u32) callconv(.winapi) std.os.windows.HANDLE;
+    extern "kernel32" fn CreateDirectoryW(path: [*:0]const u16, security: ?*anyopaque) callconv(.winapi) c_int;
+    extern "kernel32" fn CreateFileW(path: [*:0]const u16, access: u32, share: u32, security: ?*anyopaque, disposition: u32, flags: u32, template: ?std.os.windows.HANDLE) callconv(.winapi) std.os.windows.HANDLE;
+    extern "kernel32" fn WriteFile(handle: std.os.windows.HANDLE, bytes: [*]const u8, len: u32, written: *u32, overlapped: ?*anyopaque) callconv(.winapi) c_int;
+    extern "kernel32" fn FlushFileBuffers(handle: std.os.windows.HANDLE) callconv(.winapi) c_int;
+    extern "kernel32" fn CloseHandle(handle: std.os.windows.HANDLE) callconv(.winapi) c_int;
+    extern "kernel32" fn DeleteFileW(path: [*:0]const u16) callconv(.winapi) c_int;
+    extern "kernel32" fn MoveFileExW(from: [*:0]const u16, to: [*:0]const u16, flags: u32) callconv(.winapi) c_int;
+};
+
+/// `saveRecordWithPcOffset` on Windows: the same order, with `CreateFileW`
+/// creating the temporary file new, `FlushFileBuffers` before the rename, and
+/// `MoveFileExW` replacing the crash file in one step. A reparse point at the
+/// temporary file is refused by `FILE_FLAG_OPEN_REPARSE_POINT`; a folder that
+/// is a link is followed, because Windows has no `openat` to keep the walk
+/// beneath it.
+fn saveRecordWindows(error_name: []const u8, msg: []const u8, pc_offset: ?usize) void {
+    // "Already exists" is expected, and any other failure shows up in the file
+    // create below, as it does in the POSIX open.
+    _ = windows.CreateDirectoryW(@ptrCast(&fx_dir_w), null);
+    _ = windows.CreateDirectoryW(@ptrCast(&dir_w), null);
+    const record = formatRecordWithPcOffset(
+        &record_buf,
+        build_options.app_version,
+        build_options.git_commit,
+        io_mod.milliTimestamp(),
+        error_name,
+        msg,
+        pc_offset,
+    );
+    if (record.len == 0) return noteNotSaved();
+    // A leftover file, or a link, at the temporary path is never written through.
+    _ = windows.DeleteFileW(@ptrCast(&tmp_w));
+    const file = windows.CreateFileW(
+        @ptrCast(&tmp_w),
+        windows.generic_write,
+        windows.share_read_write_delete,
+        null,
+        windows.create_new,
+        windows.file_attribute_normal | windows.file_flag_open_reparse_point,
+        null,
+    );
+    if (@intFromPtr(file) == std.math.maxInt(usize)) return noteNotSaved();
+    const written = writeAllWindows(file, record);
+    if (written) _ = windows.FlushFileBuffers(file);
+    _ = windows.CloseHandle(file);
+    if (!written) {
+        _ = windows.DeleteFileW(@ptrCast(&tmp_w));
+        return noteNotSaved();
+    }
+    if (windows.MoveFileExW(@ptrCast(&tmp_w), @ptrCast(&path_w), windows.movefile_replace_existing | windows.movefile_write_through) == 0) {
+        _ = windows.DeleteFileW(@ptrCast(&tmp_w));
+        return noteNotSaved();
+    }
+    writeNotice("fx: crash report saved to ", std.mem.sliceTo(&path_buf, 0), "\n");
+}
+
+/// Writes all of `bytes` to a Win32 file handle. Returns false when a write fails.
+fn writeAllWindows(file: std.os.windows.HANDLE, bytes: []const u8) bool {
+    var written: usize = 0;
+    while (written < bytes.len) {
+        var n: u32 = 0;
+        if (windows.WriteFile(file, bytes[written..].ptr, @intCast(bytes.len - written), &n, null) == 0) return false;
+        if (n == 0) return false;
+        written += n;
+    }
+    return true;
+}
+
 fn noteRefused(path: []const u8) void {
     writeNotice("fx: crash report not saved: ", path, " could not be opened as a folder.\n");
 }
@@ -529,6 +640,13 @@ fn writeNotice(prefix: []const u8, path: []const u8, suffix: []const u8) void {
 
 /// Writes all of `bytes` to `fd`. Returns false when a write fails.
 fn writeAll(fd: c_int, bytes: []const u8) bool {
+    // A Windows console is named by a handle, not by a descriptor number, and
+    // `std.c.write` there takes that handle: the notices go to stderr's.
+    if (comptime builtin.target.os.tag == .windows) {
+        const std_err = windows.GetStdHandle(windows.std_error_handle);
+        if (@intFromPtr(std_err) == 0 or @intFromPtr(std_err) == std.math.maxInt(usize)) return false;
+        return writeAllWindows(std_err, bytes);
+    }
     var written: usize = 0;
     while (written < bytes.len) {
         const n = std.c.write(fd, bytes[written..].ptr, bytes.len - written);
@@ -711,6 +829,7 @@ test "crash panic keeps a note instead of a message that is not UTF-8" {
 }
 
 test "crash panic writes the record when only the fx folder exists" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(std.testing.io, ".fx");
@@ -726,6 +845,7 @@ test "crash panic writes the record when only the fx folder exists" {
 }
 
 test "crash panic renames the temporary file over the crash file and leaves none" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(std.testing.io, ".fx/diagnostics");
@@ -742,6 +862,7 @@ test "crash panic renames the temporary file over the crash file and leaves none
 }
 
 test "crash panic keeps the last record when the temporary file cannot be written" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(std.testing.io, ".fx/diagnostics");
@@ -827,6 +948,7 @@ test "crash panic segfault message fits the longest name and two full addresses"
 }
 
 test "crash panic saves the record when a FIFO sits at the temporary path" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(std.testing.io, ".fx/diagnostics");
@@ -848,6 +970,7 @@ test "crash panic saves the record when a FIFO sits at the temporary path" {
 }
 
 test "crash panic saves a private file over a leftover file of another mode" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(std.testing.io, ".fx/diagnostics");
@@ -874,6 +997,7 @@ test "crash panic saves a private file over a leftover file of another mode" {
 }
 
 test "crash panic creates the fx folder and the diagnostics folder when both are missing" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const home = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
@@ -893,6 +1017,7 @@ test "crash panic creates the fx folder and the diagnostics folder when both are
 }
 
 test "crash panic prepare sets no path when the crash file path is too long" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     defer path_len = 0;
     const long_home: [path_max_bytes]u8 = @splat('h');
     prepare(&long_home);
@@ -909,6 +1034,7 @@ test "crash panic prepare sets no path when the crash file path is too long" {
 }
 
 test "crash panic writes the record to the prepared file" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(std.testing.io, ".fx/diagnostics");
@@ -930,6 +1056,7 @@ test "crash panic writes the record to the prepared file" {
 }
 
 test "crash panic keeps a full report on disk once it is noted as saved" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     defer handling.store(false, .seq_cst);
     handling.store(false, .seq_cst);
     var tmp = std.testing.tmpDir(.{});
@@ -949,6 +1076,7 @@ test "crash panic keeps a full report on disk once it is noted as saved" {
 }
 
 test "crash panic does not write through a link at the diagnostics folder" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(std.testing.io, ".fx");
@@ -969,6 +1097,7 @@ test "crash panic does not write through a link at the diagnostics folder" {
 }
 
 test "crash panic does not write through a link at the fx folder" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(std.testing.io, "elsewhere");
@@ -1014,6 +1143,7 @@ fn saveWithoutPath() void {
 }
 
 test "crash panic says on stderr when its save fails, and says nothing when a save is skipped" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     defer handling.store(false, .seq_cst);
     handling.store(false, .seq_cst);
     var tmp = std.testing.tmpDir(.{});
@@ -1128,6 +1258,7 @@ test "crash panic record writes pc_offset as lowercase hex when known and omits 
 }
 
 test "crash panic pcOffsetFromBase subtracts image base and rejects out-of-range addresses" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const sample: ImageRange = .{ .base = 0x1000_0000, .extent = 0x1000 };
     try std.testing.expectEqual(@as(?usize, 0x200), pcOffsetFromBase(0x1000_0200, sample));
     try std.testing.expectEqual(@as(?usize, 0), pcOffsetFromBase(0x1000_0000, sample));

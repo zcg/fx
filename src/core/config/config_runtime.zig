@@ -112,6 +112,12 @@ pub const Settings = struct {
     /// Reasoning effort for the review model. Null leaves its level alone, so
     /// an existing profile sends exactly what it sent before this existed.
     review_effort: ?types.ReasoningEffort = null,
+    /// Vercel team slug the remote runner copies a repository into, owned. Null
+    /// leaves the team to the Vercel CLI. Profile-only.
+    sandbox_team: ?[]const u8 = null,
+    /// Vercel project name the remote runner copies a repository into, owned.
+    /// Null uses `fx-sandbox`. Profile-only.
+    sandbox_project: ?[]const u8 = null,
     statusline_context: ?bool = null,
     statusline_session: ?bool = null,
     statusline_workspace: ?bool = null,
@@ -2431,6 +2437,18 @@ fn parseProfileOnlyFields(
         }
     }
 
+    if (root.object.get("sandbox_team")) |value| {
+        if (value != .string) return error.InvalidSandboxTeamType;
+        if (!settings_keys.fitsText(.resource_name, value.string)) return error.InvalidSandboxTeamValue;
+        settings.sandbox_team = try alloc.dupe(u8, value.string);
+    }
+
+    if (root.object.get("sandbox_project")) |value| {
+        if (value != .string) return error.InvalidSandboxProjectType;
+        if (!settings_keys.fitsText(.resource_name, value.string)) return error.InvalidSandboxProjectValue;
+        settings.sandbox_project = try alloc.dupe(u8, value.string);
+    }
+
     if (root.object.get("review_effort")) |review_effort_value| {
         const value = review_effort_value;
         if (value != .string) return error.InvalidReviewEffortType;
@@ -2823,6 +2841,16 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) !void
         if (target.review_model) |old| alloc.free(old);
         target.review_model = value;
         incoming.review_model = null;
+    }
+    if (incoming.sandbox_team) |value| {
+        if (target.sandbox_team) |old| alloc.free(old);
+        target.sandbox_team = value;
+        incoming.sandbox_team = null;
+    }
+    if (incoming.sandbox_project) |value| {
+        if (target.sandbox_project) |old| alloc.free(old);
+        target.sandbox_project = value;
+        incoming.sandbox_project = null;
     }
     if (incoming.review_effort) |value| target.review_effort = value;
 

@@ -45,6 +45,8 @@ pub fn detectTheme(_: std.mem.Allocator, terminal_state: *const shell_runtime.Te
 /// only for terminals that answer neither.
 fn queryTerminalBackground(terminal_state: *const shell_runtime.TerminalState) ?TerminalBackground {
     io_mod.writeFd(io_mod.stdoutHandle(), terminal_sequences.theme_background_query_with_fence) catch return null;
+    return readBackgroundReplyUntilDeadline(terminal_state, io_mod.milliTimestamp() + 200);
+}
 
 fn readBackgroundReplyUntilDeadline(terminal_state: *const shell_runtime.TerminalState, deadline_ms: i64) ?TerminalBackground {
     // Room for the longest background reply plus a full device attributes list.

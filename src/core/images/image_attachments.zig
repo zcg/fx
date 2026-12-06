@@ -2342,9 +2342,36 @@ fn writeSnapshotFile(io: std.Io, path: []const u8, bytes: []const u8) !void {
     try file.writeStreamingAll(io, bytes);
 }
 
-pub fn loadClipboardImageAttachment(alloc: std.mem.Allocator) !ClipboardImageAttachment {
+/// Stores clipboard image bytes, such as the PNG a terminal sent, the same way
+/// `loadClipboardImageAttachment` stores what it reads: as a temporary source
+/// that insertion snapshots and then removes. The caller owns the result.
+pub fn clipboardImageAttachmentFromBytes(alloc: std.mem.Allocator, bytes: []const u8) !ClipboardImageAttachment {
+    if (bytes.len > max_image_bytes) return error.ImageTooLarge;
+    const source_dir = try createTempSnapshotDir(alloc);
+    errdefer {
+        cleanupSnapshotDir(source_dir);
+        alloc.free(source_dir);
+    }
+    const temp_path = try std.Io.Dir.path.join(alloc, &.{ source_dir, "clipboard.png" });
+    defer alloc.free(temp_path);
+    {
+        var file = try std.Io.Dir.createFileAbsolute(io_mod.getIo(), temp_path, .{
+            .exclusive = true,
+            .permissions = io_mod.permissionsForMode(0o600),
+        });
+        defer file.close(io_mod.getIo());
+        try file.writeStreamingAll(io_mod.getIo(), bytes);
+    }
+    return .{
+        .attachment = try loadImageAttachment(alloc, temp_path),
+        .source_dir = source_dir,
+    };
+}
+
+pub fn loadClipboardImageAttachment(alloc: std.mem.Allocator, budget: CaptureBudget) !ClipboardImageAttachment {
     if (comptime builtin.target.os.tag == .windows) return loadWindowsClipboardImage(alloc);
     if (builtin.target.os.tag != .macos) return error.Unsupported;
+    try budget.check();
 
     const source_dir = try createTempSnapshotDir(alloc);
     errdefer {

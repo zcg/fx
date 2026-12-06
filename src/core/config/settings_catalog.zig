@@ -41,6 +41,7 @@ pub const SettingId = enum {
     max_subagents,
     sound_level,
     prompt_history,
+    rex_session_rename,
     show_full_commands,
 };
 
@@ -72,6 +73,7 @@ pub const Snapshot = struct {
     slash_menu_categories: bool = true,
     collapse_tool_calls: bool = false,
     show_full_commands: bool = true,
+    message_background: bool = true,
     session_titles: bool = true,
     prompt_history: bool = true,
     rex_session_rename: bool = true,
@@ -90,6 +92,7 @@ pub const Snapshot = struct {
             .statusline_workspace => onOff(self.statusline_workspace),
             .slash_menu_categories => onOff(self.slash_menu_categories),
             .collapse_tool_calls => onOff(self.collapse_tool_calls),
+            .message_background => onOff(self.message_background),
             .show_full_commands => onOff(self.show_full_commands),
             .session_titles => onOff(self.session_titles),
             .prompt_history => onOff(self.prompt_history),
@@ -344,6 +347,7 @@ const specs_src = [_]Spec{
     .{ .id = .session_titles, .category = .agent, .label = "Session titles", .description = "Generate a short session title from the first prompt" },
     .{ .id = .sound_level, .category = .notifications, .label = "Sound level", .description = "Choose off, on, or max sounds and terminal bells" },
     .{ .id = .prompt_history, .category = .advanced, .label = "Prompt history", .description = "Save accepted prompts and slash commands for composer history" },
+    .{ .id = .rex_session_rename, .category = .advanced, .label = "Rex session names", .description = "Let Rex rename a session from its first prompt" },
     .{ .id = .show_full_commands, .category = .interface, .label = "Show full commands", .description = "Show the command a shell call ran instead of only its program names" },
 };
 
@@ -412,7 +416,7 @@ pub fn optionAt(snapshot: *const Snapshot, id: SettingId, index: usize) ?[]const
         return fallback.displayLabel();
     }
     if (index >= optionCount(snapshot, id)) return null;
-    return (packed_words.Iter{ .bytes = staticOptionsFor(id) }).at(index);
+    return staticOptionsFor(id)[index];
 }
 
 fn cycleChange(snapshot: *const Snapshot, id: SettingId, delta: i32) ?Change {
@@ -443,9 +447,9 @@ pub fn changeAt(snapshot: *const Snapshot, id: SettingId, option_index: usize) ?
     };
 }
 
-fn staticOptionsFor(id: SettingId) []const u8 {
+fn staticOptionsFor(id: SettingId) []const []const u8 {
     return switch (id) {
-        .model, .effort => "",
+        .model, .effort => &.{},
         .fast_mode,
         .ultrafast_mode,
         .statusline_context,
@@ -456,6 +460,7 @@ fn staticOptionsFor(id: SettingId) []const u8 {
         .message_background,
         .session_titles,
         .prompt_history,
+        .rex_session_rename,
         .show_full_commands,
         => &on_off_options,
         .sound_level => &sound_level_options,
@@ -510,9 +515,9 @@ test "settings catalog projects grouped searchable preferences" {
         .sound_level = "on",
     };
 
-    try std.testing.expectEqual(@as(usize, 15), filteredCount(snapshot, .all, ""));
-    try std.testing.expectEqual(@as(usize, 6), filteredCount(snapshot, .interface, ""));
-    try std.testing.expectEqual(@as(usize, 6), filteredCount(snapshot, .agent, ""));
+    try std.testing.expectEqual(@as(usize, 17), filteredCount(snapshot, .all, ""));
+    try std.testing.expectEqual(@as(usize, 7), filteredCount(snapshot, .interface, ""));
+    try std.testing.expectEqual(@as(usize, 7), filteredCount(snapshot, .agent, ""));
     try std.testing.expectEqual(@as(usize, 1), filteredCount(snapshot, .notifications, ""));
     try std.testing.expectEqual(@as(usize, 2), filteredCount(snapshot, .advanced, ""));
 

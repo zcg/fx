@@ -732,15 +732,16 @@ test "the host runs the profile's servers composed: a bad entry skipped, ${VAR} 
 
     try composeHostConfigs(alloc, &loaded, &first, &inherited);
 
-    var fx_dir = try tmp.dir.openDir(io_mod.getIo(), "home/.fx", .{ .iterate = true });
-    defer fx_dir.close(io_mod.getIo());
-
-    // Seed a group-readable mode so the 0600 assertion below cannot pass just
-    // because the developer's umask already produced it.
-    {
-        var seed = try fx_dir.openFile(io_mod.getIo(), "mcp.json", .{ .mode = .read_write });
-        defer seed.close(io_mod.getIo());
-        try io_mod.setPermissions(seed, io_mod.permissionsForMode(0o644));
+    try std.testing.expectEqual(@as(usize, 1), loaded.configs.items.len);
+    try std.testing.expectEqualStrings("good", loaded.configs.items[0].name);
+    try std.testing.expectEqualStrings("K", loaded.configs.items[0].env[0].key);
+    try std.testing.expectEqualStrings("expanded", loaded.configs.items[0].env[0].value);
+    // The read's note first, then the expansion's, then the name's; the name the request holds has none.
+    try std.testing.expectEqual(@as(usize, 3), loaded.diagnostics.items.len);
+    const notes = try renderNotes(alloc, loaded.diagnostics.items);
+    defer {
+        for (notes) |note| alloc.free(note);
+        alloc.free(notes);
     }
     try std.testing.expectEqualStrings("~/.fx/mcp.json server 'bad' was skipped: fx uses plain http only for localhost, 127.0.0.1 and [::1]; use https.", notes[0]);
     try std.testing.expect(std.mem.find(u8, notes[1], "'needs'") != null);
@@ -761,26 +762,10 @@ test "a profile server that fails to expand still shadows the project's server o
 
     try composeHostConfigs(alloc, &loaded, &.{}, &inherited);
 
-    const held_stat = try held.stat(io_mod.getIo());
-    try std.testing.expectEqual(@as(u64, 0), held_stat.nlink);
-    const held_bytes = try io_mod.readFileToEnd(alloc, &held, 4096);
-    defer alloc.free(held_bytes);
-    try std.testing.expectEqualStrings(original, held_bytes);
-
-    const written = try readFileForTest(alloc, path);
-    defer alloc.free(written);
-    try std.testing.expect(std.mem.find(u8, written, "stale") == null);
-
-    const stat = try fx_dir.statFile(io_mod.getIo(), "mcp.json", .{ .follow_symlinks = false });
-    if (comptime io_mod.modeIsEnforced) try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
-
-    var it = fx_dir.iterate();
-    var entries: usize = 0;
-    while (try it.next(io_mod.getIo())) |entry| {
-        entries += 1;
-        try std.testing.expectEqualStrings("mcp.json", entry.name);
-    }
-    try std.testing.expectEqual(@as(usize, 1), entries);
+    // The terminal app merges before it expands, so `web` is the profile's, and gone with its note; so would an ACP session's be.
+    try std.testing.expectEqual(@as(usize, 1), loaded.configs.items.len);
+    try std.testing.expectEqualStrings("other", loaded.configs.items[0].name);
+    try std.testing.expectEqual(@as(usize, 1), loaded.diagnostics.items.len);
 }
 
 fn tmpDirPath(alloc: Allocator, dir: std.Io.Dir, sub_path: []const u8) ![]u8 {

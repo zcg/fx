@@ -341,6 +341,12 @@ pub const Runtime = struct {
         return err;
     }
 
+    /// Draws rows that are still pending.
+    fn renderPending(self: *Runtime) !void {
+        if (!self.shell.render_requests.hasPending()) return;
+        try self.render();
+    }
+
     fn refreshGeometry(self: *Runtime) !void {
         const queried = ui_terminal.queryLayout(io_mod.stdoutHandle(), 0) catch return;
         const layout = zeroFooterLayout(queried);
@@ -348,6 +354,9 @@ pub const Runtime = struct {
         try shell_runtime.applyResizeWithLayout(&self.shell, &self.metrics, layout, true);
     }
     fn render(self: *Runtime) !void {
+        // A window resized while the prompt read an answer is applied before
+        // the next frame, so the live area never draws at the old geometry.
+        try self.refreshGeometry();
         if (!self.shell.render_requests.hasPending()) self.shell.render_requests.request(.transcript);
         var attempt = (try self.shell.render_requests.beginAttempt()) orelse return;
         defer attempt.deinit();

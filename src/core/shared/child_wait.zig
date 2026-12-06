@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const io_mod = @import("io.zig");
 const debug_trace = @import("debug_trace.zig");
 
@@ -11,6 +12,7 @@ pub fn waitWithDeadline(
     child: *std.process.Child,
     deadline: std.Io.Clock.Timestamp,
 ) !std.process.Child.Term {
+    if (comptime builtin.target.os.tag == .windows) return waitWithDeadlineWindows(child, deadline);
     const io = io_mod.getIo();
     while (true) {
         if (try reapExited(child)) |term| return term;
@@ -22,18 +24,51 @@ pub fn waitWithDeadline(
     }
 }
 
+/// `waitWithDeadline` on Windows, where a child is a process handle and
+/// `waitpid` does not exist: the handle is peeked without blocking and reaped
+/// with `Child.wait` once it has ended.
+fn waitWithDeadlineWindows(
+    child: *std.process.Child,
+    deadline: std.Io.Clock.Timestamp,
+) !std.process.Child.Term {
+    const io = io_mod.getIo();
+    while (true) {
+        if (try reapExitedWindows(child)) |term| return term;
+
+        const now = std.Io.Clock.Timestamp.now(io, .awake);
+        if (!std.Io.Clock.Timestamp.compare(now, .lt, deadline)) return error.Timeout;
+        try std.Io.sleep(io, .fromMilliseconds(poll_interval_ms), .awake);
+    }
+}
+
+/// Whether the child has ended, without blocking. `waitProcess` only peeks at
+/// the handle; `Child.wait` reaps it and closes what the child owns.
+fn reapExitedWindows(child: *std.process.Child) !?std.process.Child.Term {
+    const pid = child.id orelse return error.WaitFailed;
+    if (io_mod.waitProcess(pid, false) == null) return null;
+    return child.wait(io_mod.getIo()) catch error.WaitFailed;
+}
+
 /// Kills a child that is still running and reaps it, so no owned process
 /// outlives the caller. `Child.kill` sends SIGTERM and then waits without a
 /// bound, so a child that ignores SIGTERM would block forever. SIGKILL cannot
 /// be ignored, so the blocking wait below returns.
 pub fn killAndReap(child: *std.process.Child, label: []const u8) void {
+    if (comptime builtin.target.os.tag == .windows) {
+        // Windows has no SIGKILL to send: `Child.kill` ends the process with
+        // `TerminateProcess` and waits for it, which is the strongest stop
+        // there is, and `WaitForSingleObject` cannot be ignored. It clears
+        // `child.id`, and it reports nothing, so there is nothing to log.
+        child.kill(io_mod.getIo());
+        return;
+    }
     const pid = child.id orelse return;
     std.posix.kill(pid, std.posix.SIG.KILL) catch |err| switch (err) {
         // ESRCH: no such process, so nothing is left to kill and waitpid returns at once.
         error.ProcessNotFound => {},
         // Any other failure could leave the wait blocked forever, so the child is not waited for.
         else => {
-            debug_trace.logf("process", "{s} child kill failed pid={d} err={s}", .{ label, pid, @errorName(err) });
+            debug_trace.logf("process", "{s} child kill failed pid={d} err={s}", .{ label, io_mod.pidNumber(pid), @errorName(err) });
             return;
         },
     };
@@ -52,6 +87,12 @@ pub fn reapBlocking(pid: std.posix.pid_t) void {
 /// `waiter.waitpid(pid, status)` makes one blocking call. Tests pass a fake
 /// waiter.
 fn reapBlockingWith(pid: std.posix.pid_t, waiter: anytype) void {
+    if (comptime builtin.target.os.tag == .windows) {
+        // A handle cannot be waited on with waitpid: the blocking wait is the
+        // platform edge's, which waits on the handle itself.
+        _ = io_mod.waitProcess(pid, true);
+        return;
+    }
     while (true) {
         var status: c_int = undefined;
         const reply = waiter.waitpid(pid, &status);
@@ -72,6 +113,13 @@ const WaitStep = enum { retry, still_running, exited, failed };
 /// Decides what one non-blocking waitpid call means. `waited` is its return
 /// value and `err` its errno, which is SUCCESS unless `waited` is -1.
 fn classifyWaitpid(pid: std.posix.pid_t, waited: std.posix.pid_t, err: std.posix.E) WaitStep {
+    if (comptime builtin.target.os.tag == .windows) {
+        // The Windows wait reports its answer through the errno: `AGAIN` is
+        // still running, `SUCCESS` is exited.
+        if (err == .AGAIN) return .still_running;
+        if (err == .SUCCESS) return .exited;
+        return .failed;
+    }
     if (waited == pid) return .exited;
     if (waited == 0) return .still_running;
     if (waited == -1 and err == .INTR) return .retry;
@@ -87,6 +135,16 @@ pub const WaitpidResult = struct {
 /// The waiter that makes the real non-blocking waitpid call.
 pub const SystemWaitpid = struct {
     pub fn waitpid(_: *SystemWaitpid, pid: std.posix.pid_t, status: *c_int) WaitpidResult {
+        if (comptime builtin.target.os.tag == .windows) {
+            // A handle is peeked rather than reaped, so `AGAIN` carries "still
+            // running" and `SUCCESS` carries the end and its code.
+            const ended = io_mod.waitProcess(pid, false) orelse return .{ .waited = pid, .err = .AGAIN };
+            switch (ended) {
+                .exited => |code| status.* = @intCast(code),
+                .signaled => |signal| status.* = @intCast(signal),
+            }
+            return .{ .waited = pid, .err = .SUCCESS };
+        }
         const waited = std.c.waitpid(pid, status, std.c.W.NOHANG);
         return .{ .waited = waited, .err = std.posix.errno(waited) };
     }
@@ -141,6 +199,7 @@ fn termFromStatus(status: c_int) std.process.Child.Term {
 }
 
 test "killAndReap stops a child that ignores SIGTERM" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
     var child = try std.process.spawn(io, .{
         .argv = &.{ "sh", "-c", "trap '' TERM; exec sleep 30" },
@@ -163,6 +222,7 @@ test "killAndReap stops a child that ignores SIGTERM" {
 }
 
 test "waitWithDeadline times out a slow child" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
     var child = try std.process.spawn(io, .{
         .argv = &.{ "sleep", "5" },
@@ -183,6 +243,7 @@ test "waitWithDeadline times out a slow child" {
 }
 
 test "waitWithDeadline returns the exit status of a finished child" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
     var child = try std.process.spawn(io, .{
         .argv = &.{"true"},
@@ -204,18 +265,22 @@ test "waitWithDeadline returns the exit status of a finished child" {
 }
 
 test "waitWithDeadline classifies an interrupted waitpid as a retry" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(WaitStep.retry, classifyWaitpid(7, -1, .INTR));
 }
 
 test "waitWithDeadline classifies a waitpid with no exited child as still running" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(WaitStep.still_running, classifyWaitpid(7, 0, .SUCCESS));
 }
 
 test "waitWithDeadline classifies the waited pid as exited" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(WaitStep.exited, classifyWaitpid(7, 7, .SUCCESS));
 }
 
 test "waitWithDeadline classifies other waitpid errors and other pids as failed" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(WaitStep.failed, classifyWaitpid(7, -1, .CHILD));
     try std.testing.expectEqual(WaitStep.failed, classifyWaitpid(7, 3, .SUCCESS));
 }
@@ -248,6 +313,7 @@ fn testChild(pid: std.posix.pid_t) std.process.Child {
 }
 
 test "waitWithDeadline retries an EINTR waitpid, then returns the exit status" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     var child = testChild(7);
     var fake = FakeWaitpid{
         .replies = &.{
@@ -267,6 +333,7 @@ test "waitWithDeadline retries an EINTR waitpid, then returns the exit status" {
 }
 
 test "waitWithDeadline keeps a child that is still running after an EINTR" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     var child = testChild(7);
     var fake = FakeWaitpid{
         .replies = &.{
@@ -280,6 +347,7 @@ test "waitWithDeadline keeps a child that is still running after an EINTR" {
 }
 
 test "waitWithDeadline fails on a waitpid error that is not EINTR" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     var child = testChild(7);
     var fake = FakeWaitpid{
         .replies = &.{.{ .waited = -1, .err = .CHILD }},
@@ -289,6 +357,7 @@ test "waitWithDeadline fails on a waitpid error that is not EINTR" {
 }
 
 test "a blocking reap that a signal interrupted waits again until the child is reaped" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     var fake = FakeWaitpid{ .replies = &.{
         .{ .waited = -1, .err = .INTR },
         .{ .waited = 7, .err = .SUCCESS },

@@ -117,7 +117,7 @@ fn homeFolder() ?[]const u8 {
 /// Its parent folders are created as usual.
 fn ensureReviewRecordsDir(io: std.Io, path: []const u8) !void {
     if (std.Io.Dir.path.dirname(path)) |parent| try io_mod.makeDirRecursive(parent);
-    std.Io.Dir.createDirAbsolute(io, path, .fromMode(0o700)) catch |err| switch (err) {
+    std.Io.Dir.createDirAbsolute(io, path, io_mod.permissionsForMode(0o700)) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,
     };
@@ -170,7 +170,7 @@ fn appendIn(io: std.Io, dir: std.Io.Dir, file_name: []const u8, send: Send, at_m
 
     var file = try dir.createFile(io, file_name, .{
         .truncate = false,
-        .permissions = .fromMode(0o600),
+        .permissions = io_mod.permissionsForMode(0o600),
     });
     defer file.close(io);
     try file.writePositionalAll(io, line.writer.buffered(), try file.length(io));

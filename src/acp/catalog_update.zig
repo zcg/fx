@@ -16,9 +16,21 @@ const std = @import("std");
 const builtin = @import("builtin");
 const host_target = @import("../core/hosts/target.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
+const io_mod = @import("../core/shared/io.zig");
 const jsonrpc = @import("jsonrpc.zig");
 const server = @import("server.zig");
 const sessions = @import("sessions.zig");
+
+/// A descriptor value that names nothing. POSIX uses -1, which `poll` skips;
+/// a Windows descriptor is a handle, so the value is an invalid handle nothing
+/// dereferences.
+const no_fd: std.posix.fd_t = if (builtin.target.os.tag == .windows) @ptrFromInt(std.math.maxInt(usize)) else -1;
+
+/// Whether `fd` is a descriptor that names something.
+fn fdIsSet(fd: std.posix.fd_t) bool {
+    if (comptime builtin.target.os.tag == .windows) return @intFromPtr(fd) != std.math.maxInt(usize);
+    return fd >= 0;
+}
 
 const Allocator = std.mem.Allocator;
 const writeJsonStr = jsonrpc.writeJsonStr;
@@ -41,18 +53,18 @@ pub const FollowUp = struct {
 /// (`CapabilityResolver.load_ended_fd`), so the reader wakes for it while it
 /// waits for input. Closed only when the resolver has joined every load.
 pub const Wake = struct {
-    fds: [2]std.posix.fd_t = .{ -1, -1 },
+    fds: [2]std.posix.fd_t = .{ no_fd, no_fd },
 
     pub fn isOpen(self: *const Wake) bool {
-        return self.fds[0] >= 0;
+        return fdIsSet(self.fds[0]);
     }
 
     pub fn close(self: *Wake) void {
         if (comptime host_target.is_wasm) return;
         if (!self.isOpen()) return;
-        _ = std.c.close(self.fds[0]);
-        _ = std.c.close(self.fds[1]);
-        self.fds = .{ -1, -1 };
+        io_mod.closeFd(self.fds[0]);
+        io_mod.closeFd(self.fds[1]);
+        self.fds = .{ no_fd, no_fd };
     }
 
     /// Reads every byte the loads wrote. The pipe does not block, so this
@@ -71,6 +83,10 @@ pub const Wake = struct {
 /// loads the catalog right after the reply instead (`afterSetupReply`).
 pub fn openWake(state: *server.ServerState, reader: *const jsonrpc.Reader) void {
     if (comptime host_target.is_wasm or builtin.single_threaded) return;
+    // A Windows console is a handle and `std.posix.poll` is `WSAPoll`, which
+    // takes only sockets: there is no wake pipe, so every load is applied when
+    // the read that waited for it returns (`afterSetupReply`).
+    if (comptime builtin.target.os.tag == .windows) return;
     const input = reader.fd orelse return;
     // macOS does not poll some devices; such an input is read as a callback's.
     var probe = [_]std.posix.pollfd{.{ .fd = input, .events = std.posix.POLL.IN, .revents = 0 }};
@@ -195,7 +211,7 @@ pub fn wakeReader(state: *const server.ServerState) void {
     // Set at `initialize`, before any prompt's thread starts.
     if (!state.client_config_option_updates or !state.catalog_wake.isOpen()) return;
     // A write that fails finds the pipe full, which already holds a wake.
-    _ = std.c.write(state.catalog_wake.fds[1], &[1]u8{0}, 1);
+    io_mod.writeFd(state.catalog_wake.fds[1], &[1]u8{0}) catch {};
 }
 
 /// Waits until the client's input can be read, or the load a follow-up
@@ -204,6 +220,9 @@ pub fn wakeReader(state: *const server.ServerState) void {
 /// at once when nothing waits or a whole line is already buffered.
 pub fn waitForInputOrLoad(state: *server.ServerState, reader: *const jsonrpc.Reader) bool {
     if (comptime host_target.is_wasm or builtin.single_threaded) return false;
+    // No wake pipe exists on Windows (`openWake`), so there is nothing to wait
+    // on beside the input itself.
+    if (comptime builtin.target.os.tag == .windows) return false;
     if (!waitsForLoad(state)) return false;
     const fd = reader.fd orelse return false;
     if (reader.ended or std.mem.findScalar(u8, reader.unread(), '\n') != null) return false;

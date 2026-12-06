@@ -1,6 +1,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const io_mod = @import("../../core/shared/io.zig");
+const child_wait = @import("../../core/shared/child_wait.zig");
 const types = @import("../../core/shared/types.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const terminal_hangup = @import("../../core/shared/terminal_hangup.zig");
@@ -21,6 +22,14 @@ pub const theme_background_query_with_fence = theme_background_query ++ theme_re
 /// one with `writeForeground`.
 pub const foreground_reset_sequence = "\x1b]110\x1b\\";
 pub const alternate_screen_leave_sequence = "\x1b[?1049l";
+
+/// Sets the terminal's default text color with OSC 10, or returns it to the
+/// terminal's own with OSC 110 when `rgb` is null.
+pub fn writeForeground(writer: *std.Io.Writer, rgb: ?shared_theme.Rgb) std.Io.Writer.Error!void {
+    const color = rgb orelse return writer.writeAll(foreground_reset_sequence);
+    try writer.print("\x1b]10;#{x:0>2}{x:0>2}{x:0>2}\x1b\\", .{ color.r, color.g, color.b });
+}
+
 /// Turns off every mouse report the enter sequence turned on.
 ///
 /// This has to mirror the enter sequence exactly. Leaving `?1002` or `?1003`
@@ -61,7 +70,12 @@ pub fn bracketedPasteRearmSequence(tmux: ?[]const u8, paste_events_enabled: bool
 }
 
 pub fn queryLayout(fd: std.posix.fd_t, footer_rows: u16) !types.Layout {
-    const size = io_mod.terminalSize(fd) catch return error.UnableToReadTerminalSize;
+    const size = io_mod.terminalSize(fd) catch {
+        // A terminal that went away is a hang-up, not an unreadable size, so
+        // the caller can close quietly (`tests/tla/terminal_hangup/TerminalHangup.tla` `GoneIsQuiet`).
+        if (terminal_hangup.terminalHungUp(fd)) return error.TerminalHungUp;
+        return error.UnableToReadTerminalSize;
+    };
     return layoutFromSize(size.rows, size.columns, footer_rows);
 }
 

@@ -1,5 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const experiments = @import("../config/experiments.zig");
+const build_options = @import("build_options");
 const profile_paths = @import("../shared/profile_paths.zig");
 const profiles = @import("../profiles/profiles.zig");
 const themes = @import("../themes/themes.zig");

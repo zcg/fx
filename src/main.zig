@@ -44,6 +44,9 @@ fn logMessage(
 
 const profile_paths = @import("core/shared/profile_paths.zig");
 const terminal_env = @import("core/shared/terminal_env.zig");
+const hooks_host = @import("core/hooks_host/hooks_host.zig");
+const self_exe = @import("core/shared/self_exe.zig");
+const clipboard_read_mod = @import("core/images/clipboard_read.zig");
 const env_settings = @import("core/config/env_settings.zig");
 const pgso_inflate = @import("core/shared/pgso_inflate.zig");
 
@@ -747,6 +750,8 @@ const App = struct {
     rex_rename: rex_rename.Renamer = .{},
     provider_selection: provider_runtime.Runtime = provider_runtime.Runtime.init(std.heap.c_allocator),
     model_cache: model_cache_runtime.Runtime = model_cache_runtime.Runtime.init(std.heap.c_allocator, builtin_gateway.models_path),
+    /// The clipboard read that runs while a paste waits for it.
+    clipboard_read: clipboard_read_mod.Runtime = .{},
     /// Personal keyboard shortcuts from the profile, reloaded at turn ends.
     personal_shortcuts: personal_shortcut_runtime.State = .{},
     /// Replaced in `init` with the real home directory.
@@ -918,6 +923,7 @@ const App = struct {
     toolbox_behind: config_runtime.tool_placement.Behind = config_runtime.tool_placement.behindToolbox(.{}, &.{}),
     fast_mode: bool = false,
     auto_upgrade_enabled: bool = true,
+    rex_resume_rule_enabled: bool = true,
     /// Resolved review-model override for automatic permission review
     /// (`review_model` setting or FX_REVIEW_MODEL). Owned; empty keeps the
     /// reviewer's compiled default.
@@ -3016,6 +3022,12 @@ const App = struct {
         // The same credential's team may have Token Pass; ask once per team.
         if (comptime !host_profile.cooperative_agent) {
             if (!AuthAppRuntime.startupCredentialPending(self)) TokenPassCheckRuntime.start(self);
+        }
+    }
+
+    pub fn noteFirstFrameForModelCache(self: *App) void {
+        if (self.model_cache.noteFirstFramePainted()) |trigger| {
+            self.loadModelCatalog(trigger);
         }
     }
 

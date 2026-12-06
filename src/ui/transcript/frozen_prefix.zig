@@ -206,7 +206,9 @@ fn hashEntry(start: u64, entry: TranscriptEntry) u64 {
         // Most entries are tool and status lines, so these are keyed field by
         // field. A new field must be keyed here too.
         .raw_bytes => |value| {
-            comptime std.debug.assert(@typeInfo(@TypeOf(value)).@"struct".field_names.len == 7);
+            comptime std.debug.assert(@typeInfo(@TypeOf(value)).@"struct".field_names.len == 9);
+            // `tail_trimmed` only marks freed tail entries for Ctrl+O page filtering, not inline paint.
+            _ = value.tail_trimmed;
             h = mix(h, value.id);
             h = mix(h, @bitCast(value.created_at_ms));
             h = mix(h, threeFlags(value.inline_hidden, value.lifecycle_pinned, value.cleared_display));

@@ -43,7 +43,7 @@ const io_mod = @import("../shared/io.zig");
 const hold_marker = @import("../shared/hold_marker.zig");
 
 const private_file_permissions = io_mod.permissionsForMode(0o600);
-const max_hold_ms = 60_000;
+pub const max_hold_ms = 60_000;
 
 var holds = std.atomic.Value(u32).init(0);
 

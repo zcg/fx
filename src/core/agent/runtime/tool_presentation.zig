@@ -1573,6 +1573,7 @@ pub fn finishExecutedToolStatus(
                     break :blk try arena.print("{s} · ended when fx exited", .{base});
                 }
                 if (try tool_result_errors.inspectTerminalActionFieldCorrection(
+                    arena,
                     display_result,
                 )) |correction| {
                     break :blk try arena.print(

@@ -32,6 +32,16 @@ const posix = std.posix;
 const net = std.Io.net;
 const Threaded = std.Io.Threaded;
 
+/// Zig 0.17's std does not declare this kernel32 entry point, so fx declares
+/// the one it needs here instead of taking a dependency on a private binding.
+const win_kernel32 = if (builtin.target.os.tag == .windows) struct {
+    extern "kernel32" fn SetHandleInformation(
+        hObject: std.os.windows.HANDLE,
+        dwMask: std.os.windows.DWORD,
+        dwFlags: std.os.windows.DWORD,
+    ) callconv(.winapi) std.os.windows.BOOL;
+} else struct {};
+
 const supported = switch (builtin.target.os.tag) {
     .macos, .linux => true,
     else => false,
@@ -156,7 +166,21 @@ fn netConnectIp(
     // exists so a cancel ends the wait, and std's own connect through the
     // wrapped `Io` already honors the same cancellation.
     if (comptime builtin.target.os.tag == .windows) return inner.netConnectIp(userdata, address, options);
-    return connect(.{ .userdata = userdata, .vtable = inner }, address, options);
+    unexpected_errno = 0;
+    return connect(.{ .userdata = userdata, .vtable = inner }, address, options) catch |err| {
+        if (err == error.Unexpected) os_errors.note(io, .connect, unexpected_errno);
+        return err;
+    };
+}
+
+/// The errno behind the newest `error.Unexpected` this thread's connect
+/// returned. A failed connect's errno comes from SO_ERROR, not libc's
+/// `errno`, so the connect keeps it here for `os_errors`.
+threadlocal var unexpected_errno: u16 = 0;
+
+fn unexpected(err: posix.E) error{Unexpected} {
+    unexpected_errno = @backingInt(err);
+    return posix.unexpectedErrno(err);
 }
 
 /// Connects a new socket to `address`. Waits until the connection is made,
@@ -405,8 +429,9 @@ pub fn setCloexec(fd: posix.fd_t) error{Unexpected}!void {
     if (comptime builtin.target.os.tag == .windows) {
         // A Windows socket handle is created non-inheritable already. A pipe
         // or file handle carries the same inherit flag, which this clears.
-        const windows = std.os.windows;
-        if (windows.kernel32.SetHandleInformation(fd, windows.HANDLE_FLAG_INHERIT, 0) == 0) return error.Unexpected;
+        // `windows.BOOL` is an enum whose false variant is `FALSE`: the
+        // call's answer is compared to it, not to a numeric zero.
+        if (win_kernel32.SetHandleInformation(@ptrCast(fd), 1, 0) == .FALSE) return error.Unexpected;
         return;
     }
     _ = try fcntl(fd, posix.F.SETFD, posix.FD_CLOEXEC);

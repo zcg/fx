@@ -86,6 +86,11 @@ fn writeClipboardText(
     deadline: std.Io.Clock.Timestamp,
     written: *usize,
 ) !void {
+    if (comptime @import("builtin").target.os.tag == .windows) {
+        try io_mod.writeFd(fd, text[written.*..]);
+        written.* = text.len;
+        return;
+    }
     try setNonBlocking(fd);
     while (written.* < text.len) {
         const remaining_ms = deadline.durationFromNow(io).raw.toMilliseconds();
@@ -107,6 +112,13 @@ fn writeClipboardText(
 /// again, so signals cannot stretch the copy past it ("native clipboard copy
 /// keeps its deadline while signals interrupt the wait for room").
 fn waitWritable(fd: std.posix.fd_t, remaining_ms: i64) !void {
+    if (comptime builtin.target.os.tag == .windows) {
+        // A Windows pipe handle has no poll(2). The write below reports
+        // WouldBlock, and this slice keeps a busy pipe from spinning the copy
+        // past its deadline.
+        io_mod.sleep(@intCast(@min(remaining_ms, 5) * std.time.ns_per_ms));
+        return;
+    }
     var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
     switch (poll_once.pollOnce(&fds, remaining_ms) catch return error.WriteFailed) {
         .timed_out => return error.WriteTimeout,
@@ -115,6 +127,11 @@ fn waitWritable(fd: std.posix.fd_t, remaining_ms: i64) !void {
 }
 
 fn setNonBlocking(fd: std.posix.fd_t) !void {
+    if (comptime builtin.target.os.tag == .windows) {
+        // A Windows pipe handle has no blocking flag to clear: `waitWritable`
+        // polls for room, and the write below blocks only until there is some.
+        return;
+    }
     const current = while (true) {
         const rc = std.posix.system.fcntl(fd, std.posix.F.GETFL, @as(usize, 0));
         switch (std.posix.errno(rc)) {

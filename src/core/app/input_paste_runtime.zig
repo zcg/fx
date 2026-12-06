@@ -779,6 +779,19 @@ pub fn PasteEditRuntime(comptime App: type) type {
             return true;
         }
 
+        /// Pastes clipboard text the way a composer paste lands, for Ctrl+V with no
+        /// clipboard image.
+        pub fn insertClipboardText(app: *App, agent: *AppAgent, text: []const u8, max_input_len: usize) !void {
+            // Cannot happen from key input: routeActivePasteByte hands every byte to
+            // an open paste before handleByte runs, so Ctrl+V never arrives while one
+            // is open. Kept so a future caller cannot reset a live capture.
+            if (app.input_runtime.paste.owner != .none) {
+                debug_trace.logf("input", "clipboard text dropped bytes={d} reason=paste_in_progress", .{text.len});
+                return;
+            }
+            try pasteDecodedText(app, agent, composerTarget(app, agent, max_input_len), text, max_input_len);
+        }
+
         pub fn handlePastedBytes(app: *App, agent: *AppAgent, bytes: []const u8, max_input_len: usize) !void {
             // The add-provider walk reads its own fields, so a paste belongs to
             // the field being edited rather than to the prompt behind it. A key

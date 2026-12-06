@@ -20,6 +20,69 @@ const checksum_max_bytes: usize = 4096;
 const Channel = update_target.Channel;
 const Target = update_target.Target;
 
+/// How long a transfer may read nothing before it is stopped.
+const idle_timeout_ms: i64 = recv_timeout_sec * std.time.ms_per_s;
+
+/// The longest a test waits for a signal before it fails.
+const test_wait_seconds = 5;
+
+/// Stops a transfer that reads nothing for its idle timeout, by shutting down
+/// the socket it published in a `TransferInterrupt`. A socket receive timeout
+/// used to do this, but a blocking read that times out comes back as `EAGAIN`,
+/// which std reports as a programmer bug: a Debug build panics on it
+/// (RULES.md R3.1).
+const IdleWatch = struct {
+    slot: ?*TransferInterrupt = null,
+    /// When the transfer last read something, or started, on the monotonic
+    /// clock: a wall clock that steps back would stall this wait, and one that
+    /// steps forward would stop an active transfer.
+    last_ms: std.atomic.Value(i64) = .init(0),
+    idle_ms: i64 = idle_timeout_ms,
+    stopped: std.atomic.Value(bool) = .init(false),
+    /// Set once the watch shut the transfer's socket down. Its reads then end
+    /// with an end of stream, which is not an answer that finished: the
+    /// transfer must fail rather than keep the bytes it had.
+    fired: std.atomic.Value(bool) = .init(false),
+    future: ?std.Io.Future(@typeInfo(@TypeOf(run)).@"fn".return_type.?) = null,
+
+    /// How long one wait between checks lasts, so a stop is read promptly.
+    const check_ms: u32 = 200;
+
+    fn start(w: *IdleWatch, slot: ?*TransferInterrupt, idle: i64) void {
+        const held = slot orelse return;
+        w.* = .{ .slot = held, .idle_ms = idle, .last_ms = .init(io_mod.awakeMilliTimestamp()) };
+        w.future = io_mod.getIo().concurrent(run, .{w}) catch null;
+    }
+
+    /// Says the transfer is still reading, so a slow answer is not stopped.
+    fn touch(w: *IdleWatch) void {
+        if (w.slot == null) return;
+        w.last_ms.store(io_mod.awakeMilliTimestamp(), .release);
+    }
+
+    fn stop(w: *IdleWatch) void {
+        w.stopped.store(true, .release);
+        // The transfer has its answer; a cancel that does not land fails nothing.
+        if (w.future) |*f| f.cancel(io_mod.getIo()) catch {};
+        w.future = null;
+    }
+
+    fn run(w: *IdleWatch) std.Io.Cancelable!void {
+        const io = io_mod.getIo();
+        while (!w.stopped.load(.acquire)) {
+            // The wait between checks, so a stop is read within one of them.
+            try io.sleep(.{ .nanoseconds = @as(i96, check_ms) * std.time.ns_per_ms }, .awake);
+            if (w.stopped.load(.acquire)) return;
+            if (io_mod.awakeMilliTimestamp() - w.last_ms.load(.monotonic) < w.idle_ms) continue;
+            const slot = w.slot orelse return;
+            // A socket that is not published yet cannot be shut down, and one
+            // whose transfer just read something is no stall: keep watching.
+            if (!slot.interruptMarking(&w.fired, &w.last_ms, w.idle_ms)) continue;
+            return;
+        }
+    }
+};
+
 /// Bounds how long a CDN response may stall before the request fails.
 ///
 /// A receive timeout is a POSIX socket option that `std.posix` does not expose

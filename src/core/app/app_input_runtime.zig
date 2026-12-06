@@ -1527,17 +1527,10 @@ pub fn Runtime(comptime App: type) type {
                 .composer_shortcut,
                 => unreachable,
                 // Each of these returns before this switch: the full
-                // transcript key, the agent list key, the paste bounds, a
-                // remapped byte, and Esc.
+                // transcript key and the agent list key.
                 .toggle_full_transcript,
                 .open_agent_list,
-                .paste_start,
-                .paste_end,
-                .remapped_byte,
-                .escape,
                 => unreachable,
-                .page_up,
-                .page_down,
                 .mouse_pointer,
                 => {},
                 .mouse_wheel => {

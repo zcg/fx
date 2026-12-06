@@ -9,6 +9,11 @@ const builtin = @import("builtin");
 const std = @import("std");
 const io_mod = @import("io.zig");
 
+/// A Windows console is a console or not, and it has no pty whose other side
+/// closing surfaces as EIO, so nothing here reports a hang-up there. The
+/// console's own close reaches fx through `app_lifecycle`'s control handler.
+const is_windows = builtin.target.os.tag == .windows;
+
 /// Bounded re-poll delay when `EIO` surfaces before `POLLHUP`/`POLLNVAL`.
 pub const hangup_sign_wait_ms: i32 = 5;
 
@@ -35,6 +40,7 @@ fn nullDevice() ?u64 {
 /// and it never hangs up. Its device number tells it apart from a terminal: an
 /// inode number repeats across file systems, so a pty can share /dev/null's.
 pub fn isNullDevice(fd: std.posix.fd_t) bool {
+    if (comptime is_windows) return false;
     const null_number = nullDevice() orelse return false;
     const fd_number = fdDeviceNumber(fd) orelse return false;
     return fd_number == null_number;
@@ -103,6 +109,7 @@ fn fdIsTerminal(fd: std.posix.fd_t) bool {
 /// revoked, or no longer has fx's process group in the foreground
 /// (`tests/tla/terminal_hangup/TerminalHangup.tla` `GoneIsQuiet`).
 pub fn terminalGone(fd: std.posix.fd_t, err: anyerror) bool {
+    if (comptime is_windows) return false;
     if (err != error.InputOutput) return false;
     return goneCheck(fd, true);
 }
@@ -111,6 +118,7 @@ pub fn terminalGone(fd: std.posix.fd_t, err: anyerror) bool {
 /// polled a hang-up with no read error. Such input is not an EIO, so a
 /// descriptor that is not a terminal is not gone from it alone.
 fn goneCheck(fd: std.posix.fd_t, eio_failure: bool) bool {
+    if (comptime is_windows) return false;
     if (comptime builtin.target.os.tag == .wasi) return false;
     // A descriptor that cannot be stat'ed is closed or revoked, so no terminal is left to hang up.
     const mode = fdMode(fd) orelse return true;
@@ -165,6 +173,12 @@ pub fn terminalInputGone(fd: std.posix.fd_t) bool {
 /// side that is still a terminal, once and without a wait. A live terminal
 /// answers that poll at once, and two live terminals are never probed.
 pub fn requireTerminals(in_fd: std.posix.fd_t, out_fd: std.posix.fd_t) error{ NotATerminal, TerminalHungUp }!void {
+    if (comptime is_windows) {
+        // Whether each console is a terminal decides, and neither can be a
+        // hung-up pty: `isTty` is the console-aware check.
+        if (io_mod.isTty(in_fd) or io_mod.isTty(out_fd)) return;
+        return error.NotATerminal;
+    }
     const in_is_terminal = fdIsTerminal(in_fd);
     const out_is_terminal = fdIsTerminal(out_fd);
     if (in_is_terminal and out_is_terminal) return;
@@ -184,6 +198,7 @@ pub fn requireTerminals(in_fd: std.posix.fd_t, out_fd: std.posix.fd_t) error{ No
 /// is not /dev/null. A closed descriptor is never a hang-up. Other systems still
 /// call such a pty a terminal, so they poll only one that is.
 pub fn terminalHungUp(fd: std.posix.fd_t) bool {
+    if (comptime is_windows) return false;
     const is_terminal = fdIsTerminal(fd);
     if (comptime builtin.target.os.tag == .linux) {
         if (is_terminal) return false;
@@ -212,6 +227,7 @@ pub fn lineReadGone(fd: std.posix.fd_t, interface_err: anyerror, reader_err: ?an
 }
 
 test "a line read that failed with EIO in the file reader is gone when its descriptor is closed" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     _ = std.c.close(pipe[0]);
     _ = std.c.close(pipe[1]);
@@ -220,6 +236,7 @@ test "a line read that failed with EIO in the file reader is gone when its descr
 }
 
 test "a line read that failed with another error in the file reader is not gone" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     defer _ = std.c.close(pipe[0]);
     _ = std.c.close(pipe[1]);
@@ -272,6 +289,7 @@ fn goneStep(seen: Gathered) GoneStep {
 }
 
 test "input that ends on a character device that is not a terminal skips the terminal check" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(GoneStep.check_again, goneStep(.{
         .character_device = true,
         .eio_failure = false,
@@ -282,6 +300,7 @@ test "input that ends on a character device that is not a terminal skips the ter
 }
 
 test "input that ends on a character device that is not a terminal and polls no hang-up is not gone" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(GoneStep.not_gone, goneStep(.{
         .character_device = true,
         .eio_failure = false,
@@ -293,6 +312,7 @@ test "input that ends on a character device that is not a terminal and polls no 
 }
 
 test "input that ends on a terminal that hangs up at the second poll is gone" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(GoneStep.gone, goneStep(.{
         .character_device = true,
         .eio_failure = false,
@@ -304,6 +324,7 @@ test "input that ends on a terminal that hangs up at the second poll is gone" {
 }
 
 test "only the character device file type counts as a character device" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expect(isCharacterDeviceMode(0o020666));
     try std.testing.expect(!isCharacterDeviceMode(0o100644));
     try std.testing.expect(!isCharacterDeviceMode(0o040755));
@@ -311,18 +332,22 @@ test "only the character device file type counts as a character device" {
 }
 
 test "a file, pipe, or other non-device is not gone, without any poll" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(GoneStep.not_gone, goneStep(.{ .character_device = false }));
 }
 
 test "a failed read on /dev/null is not gone, without any poll" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(GoneStep.not_gone, goneStep(.{ .character_device = true, .null_device = true }));
 }
 
 test "a character device that is not /dev/null asks for its first poll next" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(GoneStep.need_first_poll, goneStep(.{ .character_device = true, .null_device = false }));
 }
 
 test "a hang-up at the first poll is gone, without the foreground, terminal, or second check" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(GoneStep.gone, goneStep(.{
         .character_device = true,
         .null_device = false,
@@ -331,6 +356,7 @@ test "a hang-up at the first poll is gone, without the foreground, terminal, or 
 }
 
 test "no hang-up at the first poll asks for the foreground group next" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(GoneStep.need_foreground, goneStep(.{
         .character_device = true,
         .null_device = false,
@@ -339,6 +365,7 @@ test "no hang-up at the first poll asks for the foreground group next" {
 }
 
 test "a foreign foreground group is gone, without the terminal or second check" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(GoneStep.gone, goneStep(.{
         .character_device = true,
         .null_device = false,
@@ -348,6 +375,7 @@ test "a foreign foreground group is gone, without the terminal or second check" 
 }
 
 test "our own foreground group asks whether the descriptor is still a terminal" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(GoneStep.need_still_terminal, goneStep(.{
         .character_device = true,
         .null_device = false,
@@ -357,6 +385,7 @@ test "our own foreground group asks whether the descriptor is still a terminal" 
 }
 
 test "EIO, poll shows only readable, the fd is no longer a terminal: gone, without the second check" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(GoneStep.gone, goneStep(.{
         .character_device = true,
         .null_device = false,
@@ -367,6 +396,7 @@ test "EIO, poll shows only readable, the fd is no longer a terminal: gone, witho
 }
 
 test "EIO, still a terminal, no flags: wait and poll again" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(GoneStep.check_again, goneStep(.{
         .character_device = true,
         .null_device = false,
@@ -377,6 +407,7 @@ test "EIO, still a terminal, no flags: wait and poll again" {
 }
 
 test "EIO, still a terminal, the second poll shows a hang-up: gone" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(GoneStep.gone, goneStep(.{
         .character_device = true,
         .null_device = false,
@@ -388,6 +419,7 @@ test "EIO, still a terminal, the second poll shows a hang-up: gone" {
 }
 
 test "EIO, still a terminal, the second poll shows only readable: not gone" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(GoneStep.not_gone, goneStep(.{
         .character_device = true,
         .null_device = false,

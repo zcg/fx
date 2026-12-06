@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
@@ -1169,7 +1170,7 @@ fn validatePreimage(
             const expected_identity = prepared.policy_targets.items[0].expected_identity orelse
                 break :blk .stale;
             if (!identityEql(actual_identity, expected_identity)) break :blk .stale;
-            if (io_mod.deniesWrites(stat.permissions)) break :blk .io_failure;
+            if (require_writable and io_mod.deniesWrites(stat.permissions)) break :blk .io_failure;
             if (expected_permissions) |permissions| {
                 if (io_mod.permissionFingerprint(stat.permissions) != io_mod.permissionFingerprint(permissions)) break :blk .stale;
             }

@@ -26,6 +26,12 @@ fn fx_steering_state_unlinked() callconv(.c) i32 {
     unreachable;
 }
 
+const fx_steering_yield = host_link.declare("fx_steering_yield", *const fn () callconv(.c) i32, fx_steering_yield_unlinked);
+
+fn fx_steering_yield_unlinked() callconv(.c) i32 {
+    unreachable;
+}
+
 pub fn close() void {
     fx_steering_close();
 }

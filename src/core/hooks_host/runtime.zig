@@ -910,7 +910,7 @@ fn appendRunLog(alloc: std.mem.Allocator, home: []const u8, line: []const u8) !v
     // The append open never waits on a FIFO. A log that is not a regular file fails with DurablePathUnsafe.
     var file = try io_mod.openRegularFileForAppendAbsolute(log_path, .follow);
     defer file.close(io);
-    _ = std.c.lseek(file.handle, 0, std.posix.SEEK.END);
+    if (comptime @import("builtin").target.os.tag != .windows) _ = std.c.lseek(file.handle, 0, std.posix.SEEK.END);
     try file.writeStreamingAll(io, line);
 }
 

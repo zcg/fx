@@ -2197,17 +2197,7 @@ function noticeProviderErrorReply(message: string) {
   ]);
 }
 
-// Han script against an English prompt: fx asks once more, then fails.
-function noticeWrongLanguageReply() {
-  return fakeGatewaySse([
-    { type: "text-delta", id: "wrong-language", delta: "我会先检查锁文件和依赖清单。" },
-    { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
-  ]);
-}
-
 const PROVIDER_ERROR_TEXT = "invalid_request_error: ACP_TURN_ENDING_PROVIDER_ERROR";
-const LANGUAGE_FAILURE_TEXT =
-  "The model answered in a different language.\n└ Retry, or name the language in your message.";
 
 async function runMcpToolPrompt(
   client: AcpClient,
@@ -9350,10 +9340,10 @@ describe("acp: model-independent", () => {
     LIVE_TIMEOUT,
   );
 
-  // A provider error event and a response-language failure end the turn on an
-  // error, so the prompt answers with a JSON-RPC error and the text fx shows
-  // is the only reason. ACP v1 says an agent must not rely on a notice for
-  // that, so a client that shows notices gets it as an agent message.
+  // A provider error event ends the turn on an error, so the prompt answers
+  // with a JSON-RPC error and the text fx shows is the only reason. ACP v1
+  // says an agent must not rely on a notice for that, so a client that shows
+  // notices gets it as an agent message.
   test(
     "a turn-ending provider error reaches an editor that shows notices as an agent message, not a notice",
     async () => {
@@ -9369,72 +9359,6 @@ describe("acp: model-independent", () => {
         expect(failed.messages.map((message) => message.text)).toEqual([PROVIDER_ERROR_TEXT]);
 
         expect(gateway.requests).toHaveLength(1);
-        expect(client.stderr).toBe("");
-      } finally {
-        await client?.close();
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
-      }
-    },
-    LIVE_TIMEOUT,
-  );
-
-  test(
-    "an ACP turn keeps a Hangul reply when the request has an invalid word before an English clause",
-    async () => {
-      const root = createIsolatedRoot("fx-acp-invalid-word-language-");
-      const hangul = "잠금 파일이 다시 손상되었습니다. 즉시 확인하겠습니다.";
-      const gateway = startFakeGateway([finalText(hangul)]);
-      try {
-        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
-        await startNoticeSession(client, root.workspace, { session: { notices: {} } });
-
-        const turn = await noticeTurn(client, "Bunu 1and Korece yaz. The lockfile is broken again.");
-        expect(turn.stopReason).toBe("end_turn");
-        expect(turn.notices).toEqual([]);
-        expect(turn.messages.map((message) => message.text).join("")).toBe(hangul);
-        expect(gateway.requests).toHaveLength(1);
-        expect(gateway.requests[0]!.body).not.toContain("The previous candidate used a different language");
-        expect(client.stderr).toBe("");
-      } finally {
-        await client?.close();
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
-      }
-    },
-    LIVE_TIMEOUT,
-  );
-
-  test(
-    "a long CJK reply in the history keeps a drifted reply's Han text from the client until its retry",
-    async () => {
-      const root = createIsolatedRoot("fx-acp-cjk-history-");
-      const gateway = startFakeGateway([
-        // 4500 bytes of Han, so the 4096-byte probe cut falls inside a character.
-        fakeGatewaySse([
-          { type: "text-delta", id: "long-han", delta: "中文".repeat(750) },
-          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
-        ]),
-        // The English request's first answer: a Latin label, then Han text.
-        fakeGatewaySse([
-          { type: "text-delta", id: "drift", delta: "notes.txt: " },
-          { type: "text-delta", id: "drift", delta: "我会先检查锁文件和依赖清单。接下来我将检查项目中的锁文件及其对应的清单文件。" },
-          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
-        ]),
-        finalText("The file holds Chinese text."),
-      ]);
-      try {
-        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
-        await startNoticeSession(client, root.workspace, {});
-
-        const long = await noticeTurn(client, "请写一段很长的中文说明。");
-        expect(long.stopReason).toBe("end_turn");
-
-        const drifted = await noticeTurn(client, "What does this file say?");
-        expect(drifted.stopReason).toBe("end_turn");
-        expect(drifted.messages.map((message) => message.text).join("")).toBe("The file holds Chinese text.");
-        expect(gateway.requests).toHaveLength(3);
-        expect(gateway.requests[2]!.body).toContain("The previous candidate used a different language");
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
@@ -9507,50 +9431,11 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "a turn-ending response-language failure reaches an editor that shows notices as an agent message, not a notice",
-    async () => {
-      const root = createIsolatedRoot("fx-acp-turn-ending-language-");
-      const gateway = startFakeGateway([
-        noticeWrongLanguageReply(),
-        noticeWrongLanguageReply(),
-        // The correction works the second time: nothing ends the turn.
-        noticeWrongLanguageReply(),
-        finalText("ACP corrected reply"),
-      ]);
-      try {
-        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
-        await startNoticeSession(client, root.workspace, { session: { notices: {} } });
-
-        const failed = await noticeFailedTurn(client, "The lockfile is broken again.");
-        expect(failed.error).toBeDefined();
-        expect(failed.notices).toEqual([]);
-        expect(failed.messages.map((message) => message.text)).toEqual([LANGUAGE_FAILURE_TEXT]);
-        // One correction request, then the failure.
-        expect(gateway.requests).toHaveLength(2);
-
-        const corrected = await noticeTurn(client, "Check the lockfile once more.");
-        expect(corrected.stopReason).toBe("end_turn");
-        expect(corrected.notices).toEqual([]);
-        expect(corrected.messages.map((message) => message.text).join("")).toBe("ACP corrected reply");
-        expect(gateway.requests).toHaveLength(4);
-        expect(client.stderr).toBe("");
-      } finally {
-        await client?.close();
-        gateway.stop();
-        rmSync(root.root, { recursive: true, force: true });
-      }
-    },
-    LIVE_TIMEOUT,
-  );
-
-  test(
-    "an editor without notices gets a turn-ending provider error and language failure as one agent message each, as before",
+    "an editor without notices gets a turn-ending provider error as one agent message",
     async () => {
       const root = createIsolatedRoot("fx-acp-turn-ending-plain-");
       const gateway = startFakeGateway([
         noticeProviderErrorReply("ACP_TURN_ENDING_PROVIDER_ERROR"),
-        noticeWrongLanguageReply(),
-        noticeWrongLanguageReply(),
       ]);
       try {
         client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
@@ -9561,11 +9446,7 @@ describe("acp: model-independent", () => {
         expect(provider.notices).toEqual([]);
         expect(provider.messages.map((message) => message.text)).toEqual([PROVIDER_ERROR_TEXT]);
 
-        const language = await noticeFailedTurn(client, "The lockfile is broken again.");
-        expect(language.notices).toEqual([]);
-        expect(language.messages.map((message) => message.text)).toEqual([LANGUAGE_FAILURE_TEXT]);
-
-        expect(gateway.requests).toHaveLength(3);
+        expect(gateway.requests).toHaveLength(1);
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();

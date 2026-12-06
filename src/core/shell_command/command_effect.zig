@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin_commands = @import("../../builtins/commands.zig");
 const io_mod = @import("../shared/io.zig");
 const command_lex = @import("command_lex.zig");
 const env_settings = @import("../config/env_settings.zig");

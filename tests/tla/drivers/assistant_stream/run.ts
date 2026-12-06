@@ -7,9 +7,7 @@ import { join } from "node:path";
 import { binary, targetHelpers } from "../lib/context";
 import { styleOfWord, type Calibration } from "./screen";
 
-// A prompt without letters: fx infers no expected response language from it
-// (response_language.infer_expectation), so the reply is not held until five
-// Latin letters arrive. That hold is a product rule outside StreamTail.tla.
+// A fixed prompt with no words: the screen is what StreamTail.tla models.
 const PROMPT = "1234";
 const TIMEOUT_MS = 30_000;
 const POLL_MS = 50;

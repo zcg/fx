@@ -126,6 +126,17 @@ fn providerVisible(id: model_provider.ProviderId) bool {
     return true;
 }
 
+pub const visible_providers = [_]model_provider.ProviderId{ .gateway, .google, .codex, .grok };
+pub const visible_providers_without_google = [_]model_provider.ProviderId{ .gateway, .codex, .grok };
+
+/// The built-in providers this host offers, in picker order. The WASM host has
+/// no subscription sign-in, and Google stays out while `experimental.google`
+/// is off.
+pub fn offeredProviders() []const model_provider.ProviderId {
+    if (comptime host_target.is_wasm) return &visible_providers_without_google;
+    return if (experiments.on(.google)) &visible_providers else &visible_providers_without_google;
+}
+
 /// The row that starts the add-provider flow. It is a label rather than a
 /// provider name, so it is never resolved as one: the last column of the
 /// `/provider` list is where a vendor nobody preset yet gets added, and without
@@ -223,7 +234,7 @@ test "gateway and google expose method columns while direct subscription provide
 
 test "provider options include google on native builds" {
     var buf: [max_provider_options][]const u8 = undefined;
-    const count = providerOptions(&buf);
+    const count = providerOptions(buf[0..], &.{});
     var saw_google = false;
     for (buf[0..count]) |slug| {
         if (std.mem.eql(u8, slug, "google")) saw_google = true;

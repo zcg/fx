@@ -774,7 +774,7 @@ fn refreshForegroundTargetTreeWithAdditionalRoot(
 ) !void {
     try descendants.refresh(target_pid);
     if (comptime builtin.target.os.tag == .linux) {
-        try descendants.refreshAdditionalRoot(@intCast(io_mod.currentProcessId()));
+        try descendants.refreshAdditionalRoot(additional_root_pid);
     }
     if (comptime builtin.target.os.tag == .macos) {
         if (foregroundSessionTerminationRequest() != .none) {

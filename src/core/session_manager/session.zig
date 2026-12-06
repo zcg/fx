@@ -2679,6 +2679,9 @@ pub const LockStatus = union(enum) {
 
 fn currentPid() i64 {
     if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .freestanding) return 0;
+    // Windows names the process by a handle, and `getpid` is not part of the C
+    // runtime the build links: the kernel's id number is the portable answer.
+    if (comptime builtin.target.os.tag == .windows) return @intCast(std.os.windows.GetCurrentProcessId());
     return std.c.getpid();
 }
 

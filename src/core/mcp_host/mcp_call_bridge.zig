@@ -631,11 +631,13 @@ fn readRequestLine(arena: Allocator, fd: posix.socket_t, wake_read: posix.fd_t) 
         const remaining = deadline - io_mod.milliTimestamp();
         if (remaining <= 0) return error.Silent;
         // `readiness` owns this wait: it polls on POSIX and asks the socket
-        // directly on Windows, where Zig 0.17 has no `poll`.
-        var watches = [_]readiness.Watch{.{ .fd = fd }};
+        // directly on Windows, where Zig 0.17 has no `poll`. The wake read end
+        // is watched too, so a bridge stop ends a pending read at once.
+        var watches = [_]readiness.Watch{ .{ .fd = fd }, .{ .fd = wake_read } };
         const ready = readiness.pollDescriptors(&watches, .{ .milliseconds = @intCast(@min(remaining, poll_ms)) }) catch
             return error.ReadFailed;
-        if (ready == 0) continue;
+        if (watches[1].events.any()) return error.Canceled;
+        if (ready == 0 or !watches[0].events.any()) continue;
         const rc = std.c.recv(fd, &chunk, chunk.len, 0);
         if (rc < 0) {
             if (posix.errno(rc) == .INTR or posix.errno(rc) == .AGAIN) continue;
@@ -722,11 +724,10 @@ fn sendAll(fd: posix.socket_t, bytes: []const u8, stall_ms: u32) bool {
             debug_trace.logf("mcp-call", "reply write stalled for {d} ms after {d} of {d} bytes; the client stopped reading", .{ stall_ms, sent, bytes.len });
             return false;
         }
-        var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
-        _ = poll_once.pollOnce(&fds, @min(left, wake_safety_poll_ms)) catch |err| {
-            debug_trace.logf("mcp-call", "reply write ended: poll failed err={s}", .{@errorName(err)});
-            return false;
-        };
+        // Windows has no `poll`, and a socket writer that waits on its own
+        // cannot be given a limit: wait out one short slice and try again, with
+        // the stall limit still measured on the awake clock.
+        io_mod.sleep(@intCast(@min(@as(i64, wake_safety_poll_ms), left) * std.time.ns_per_ms));
     }
     return true;
 }
@@ -779,9 +780,9 @@ const Peek = union(enum) {
 };
 
 /// Peeks at client socket `fd`, given the events a poll reported on it.
-fn peekClient(fd: posix.socket_t, revents: i16) Peek {
-    if ((revents & (posix.POLL.HUP | posix.POLL.ERR | posix.POLL.NVAL)) != 0) return .gone;
-    if ((revents & posix.POLL.IN) == 0) return .quiet;
+fn peekClient(fd: posix.socket_t, events: readiness.Events) Peek {
+    if (events.hung_up or events.errored) return .gone;
+    if (!events.readable) return .quiet;
     var probe: [1]u8 = undefined;
     const rc = std.c.recv(fd, &probe, 1, posix.MSG.PEEK | posix.MSG.DONTWAIT);
     if (rc == 0) return .gone;
@@ -805,13 +806,15 @@ const Watch = struct {
     fn run(self: *Watch) void {
         const io = io_mod.getIo();
         while (!self.done.load(.acquire)) {
-            var watches = [_]readiness.Watch{.{ .fd = self.fd }};
-            const ready = readiness.pollDescriptors(&watches, .{ .milliseconds = poll_ms }) catch return;
+            var watches = [_]readiness.Watch{ .{ .fd = self.fd }, .{ .fd = self.wake[0] } };
+            const ready = readiness.pollDescriptors(&watches, .{ .milliseconds = wake_safety_poll_ms }) catch |err| {
+                debug_trace.logf("mcp-call", "request={d} disconnect watch ended: poll failed err={s}", .{ @backingInt(self.id), @errorName(err) });
+                return;
+            };
+            if (watches[1].events.any()) return;
             if (ready == 0) continue;
-            var probe: [1]u8 = undefined;
-            const rc = std.c.recv(self.fd, &probe, 1, posix.MSG.PEEK | posix.MSG.DONTWAIT);
-            const hung_up = watches[0].events.hung_up or watches[0].events.errored;
-            if (rc == 0 or hung_up) {
+            const seen = peekClient(self.fd, watches[0].events);
+            if (seen == .gone) {
                 bridge.mutex.lockUncancelable(io);
                 _ = step(.{ .client_gone = self.id });
                 bridge.mutex.unlock(io);
@@ -826,12 +829,12 @@ const Watch = struct {
                     else => debug_trace.logf("mcp-call", "request={d} client sent bytes after its request line; the watch leaves them unread", .{@backingInt(self.id)}),
                 }
             }
-            var wake_only = [_]posix.pollfd{.{ .fd = self.wake[0], .events = posix.POLL.IN, .revents = 0 }};
-            _ = posix.poll(&wake_only, poll_ms) catch |err| {
+            var wake_only = [_]readiness.Watch{.{ .fd = self.wake[0] }};
+            _ = readiness.pollDescriptors(&wake_only, .{ .milliseconds = poll_ms }) catch |err| {
                 debug_trace.logf("mcp-call", "request={d} disconnect watch ended: poll failed err={s}", .{ @backingInt(self.id), @errorName(err) });
                 return;
             };
-            if (wake_only[0].revents != 0) return;
+            if (wake_only[0].events.any()) return;
         }
     }
 };

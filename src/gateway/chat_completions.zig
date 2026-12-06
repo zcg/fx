@@ -50,7 +50,7 @@ pub fn bundle(definition: *const definitions.Definition) provider_set.Bundle {
 /// The models the definition declares, and the server's own when its
 /// settings turn `fetch_models` on. Borrows the definition, which must
 /// outlive the provider.
-fn model_catalog_provider(definition: *const definitions.Definition) catalog.Provider {
+pub fn model_catalog_provider(definition: *const definitions.Definition) catalog.Provider {
     const context: *anyopaque = @ptrCast(@constCast(definition));
     return .{
         .context = context,
@@ -64,6 +64,14 @@ fn model_catalog_provider(definition: *const definitions.Definition) catalog.Pro
         // older than this.
         .refresh_interval_ms = null,
     };
+}
+
+/// The models the definition declares, with no request of its own: for a
+/// host that owns the network and refuses `fetch_models`. Borrows the
+/// definition, which must outlive the provider.
+pub fn declared_model_catalog_provider(definition: *const definitions.Definition) catalog.Provider {
+    const context: *anyopaque = @ptrCast(@constCast(definition));
+    return .{ .context = context, .fetch_fn = fetch_declared_catalog, .lookup_capabilities_fn = lookup_capabilities, .provider_id = bound_identity(definition) };
 }
 
 fn definition_at(raw: ?*anyopaque) *const definitions.Definition {
@@ -344,6 +352,19 @@ const LoadedModels = struct {
 fn declared_entries(definition: *const definitions.Definition, alloc: Allocator) Allocator.Error!std.ArrayList(catalog.ModelCatalogEntry) {
     var entries: std.ArrayList(catalog.ModelCatalogEntry) = .empty;
     errdefer catalog.freeModelCatalog(alloc, &entries);
+    for (definition.model_metadata) |declared| {
+        try append_entry(alloc, &entries, definition.metadata_for(declared.id).?);
+    }
+    return entries;
+}
+
+/// The declared models, with the server's after them when the settings turn
+/// `fetch_models` on. A model only the server lists takes `model_defaults`.
+/// A failed request leaves the declared models
+/// (`tests/tla/configured_provider/ConfiguredCatalog.tla` FallbackIsDeclared).
+fn load_models(definition: *const definitions.Definition, alloc: Allocator, cancel_flag: ?*std.atomic.Value(bool)) Allocator.Error!LoadedModels {
+    var entries: std.ArrayList(catalog.ModelCatalogEntry) = .empty;
+    errdefer catalog.freeModelCatalog(alloc, &entries);
 
     // A provider that lists its models is asked first: the list is the vendor's
     // own and changes as it ships models, while the declared metadata only says
@@ -373,16 +394,6 @@ fn declared_entries(definition: *const definitions.Definition, alloc: Allocator)
     for (definition.model_metadata) |declared| {
         try append_entry(alloc, &entries, definition.metadata_for(declared.id).?);
     }
-    return entries;
-}
-
-/// The declared models, with the server's after them when the settings turn
-/// `fetch_models` on. A model only the server lists takes `model_defaults`.
-/// A failed request leaves the declared models
-/// (`tests/tla/configured_provider/ConfiguredCatalog.tla` FallbackIsDeclared).
-fn load_models(definition: *const definitions.Definition, alloc: Allocator, cancel_flag: ?*std.atomic.Value(bool)) Allocator.Error!LoadedModels {
-    var entries = try declared_entries(definition, alloc);
-    errdefer catalog.freeModelCatalog(alloc, &entries);
     if (!definition.fetch_models) return .{ .entries = entries };
     var served = try transport.fetchModelIds(alloc, definition, cancel_flag);
     switch (served) {
@@ -476,6 +487,9 @@ fn listingToken(alloc: Allocator, definition: *const definitions.Definition) !?[
             }
             return resolved;
         },
+        // A helper program prints this connection's token, so the listing path
+        // has no bearer to send. Declared models stand in for the list.
+        .command => return error.MissingConfiguredProviderCredential,
     }
 }
 

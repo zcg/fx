@@ -62,6 +62,10 @@ fn onSignal(_: std.posix.SIG) callconv(.c) void {
 }
 
 fn installSignals() void {
+    // Windows delivers no SIGTERM or SIGINT to a detached process, and
+    // `std.posix.Sigaction` is `void` there: the owner's stop flag is the only
+    // way it ends, which is what `owner_client` already uses to stop one.
+    if (comptime builtin.target.os.tag == .windows) return;
     const action: std.posix.Sigaction = .{
         .handler = .{ .handler = onSignal },
         .mask = std.posix.sigemptyset(),
@@ -74,6 +78,11 @@ fn installSignals() void {
 /// The process entry. It detaches from the session that started it, never
 /// pins a repository's directory, and serves until it is stopped.
 pub fn run(alloc: Allocator, fx_home: []const u8, client_version: []const u8) !void {
+    // The owner is a POSIX daemon: a private Unix-domain socket, an advisory
+    // lock, `setsid`, and SIGTERM. Windows has none of those, so the internal
+    // mode reports that instead of failing on the first POSIX call; the caller
+    // keeps its per-session servers.
+    if (comptime builtin.target.os.tag == .windows) return error.UnsupportedPlatform;
     _ = std.c.setsid();
     // The owner must not hold a repo's directory after its last session ends.
     _ = std.c.chdir("/");
@@ -826,6 +835,9 @@ fn signalReadyOnFd(io: std.Io, fd: std.posix.fd_t) void {
 /// Serves until the last client has been gone for `exit_grace_ms` or `stop`
 /// is set. `error.LockBusy` means another owner holds the lock.
 pub fn serve(io: std.Io, gpa: Allocator, fx_home: []const u8, stop: *std.atomic.Value(bool), client_version: []const u8) !void {
+    // Same reason as `run`: the share is a Unix-domain socket owned by one
+    // process, which Windows does not have here.
+    if (comptime builtin.target.os.tag == .windows) return error.UnsupportedPlatform;
     return serveInternal(io, gpa, fx_home, stop, client_version, false);
 }
 
@@ -839,7 +851,7 @@ fn serveInternal(
 ) !void {
     const run_dir = try std.Io.Dir.path.join(gpa, &.{ fx_home, run_dir_name });
     defer gpa.free(run_dir);
-    std.Io.Dir.cwd().createDir(io, run_dir, .fromMode(0o700)) catch |err| switch (err) {
+    std.Io.Dir.cwd().createDir(io, run_dir, io_mod.permissionsForMode(0o700)) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         else => return err,
     };
@@ -862,7 +874,7 @@ fn serveInternal(
     // Another user must not connect to this socket. A run directory the owner
     // made 0700 still keeps them out when this mode can't be set, so the
     // failure is logged rather than ignored or fatal.
-    std.Io.Dir.cwd().setFilePermissions(io, socket_path, .fromMode(0o600), .{ .follow_symlinks = false }) catch |err| {
+    std.Io.Dir.cwd().setFilePermissions(io, socket_path, io_mod.permissionsForMode(0o600), .{ .follow_symlinks = false }) catch |err| {
         debug_trace.logf("mcp-owner", "owner socket not private reason=set mode err={s}", .{@errorName(err)});
     };
     if (comptime builtin.is_test) {
@@ -1674,7 +1686,7 @@ fn shortHome(alloc: Allocator) ![]u8 {
     const path = try fmt_rt.allocPrint(alloc, "/tmp/fx-owner-test-{d}-{d}", .{ std.c.getpid(), n });
     // A folder left by an earlier run of this test; there need not be one.
     std.Io.Dir.cwd().deleteTree(testing.io, path) catch {};
-    try std.Io.Dir.cwd().createDir(testing.io, path, .fromMode(0o700));
+    try std.Io.Dir.cwd().createDir(testing.io, path, io_mod.permissionsForMode(0o700));
     return path;
 }
 
@@ -1718,6 +1730,7 @@ fn running(pid: std.posix.pid_t) !bool {
 }
 
 test "a pid a fake server reports must name one process before a test probes it" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     try testing.expectEqual(@as(std.posix.pid_t, 4242), try pidFromAnswer("pid=4242 ok"));
     try testing.expectError(error.NotOneProcess, pidFromAnswer("pid=1"));
     try testing.expectError(error.NotOneProcess, pidFromAnswer("pid=0 ok"));
@@ -1725,6 +1738,7 @@ test "a pid a fake server reports must name one process before a test probes it"
 }
 
 test "running refuses a pid that names no one process before it probes" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     try testing.expectError(error.NotOneProcess, running(1));
     try testing.expectError(error.NotOneProcess, running(0));
     try testing.expectError(error.NotOneProcess, running(-1));
@@ -1741,6 +1755,7 @@ fn registerFor(c: *TestClient, server: []const u8) !void {
 }
 
 test "cancelling a connection's reader ends it without closing the socket" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     // The owner relies on this: a reader blocked in a socket read ends when
     // its task is cancelled, so a socket is never closed under the read.
     const io = testing.io;
@@ -1796,6 +1811,7 @@ test "cancelling a connection's reader ends it without closing the socket" {
 }
 
 test "an owner takes 300 connections in turn and still serves a new one" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const home = try shortHome(alloc);
     defer removeHome(alloc, home);
@@ -1930,6 +1946,7 @@ test "an owner takes 300 connections in turn and still serves a new one" {
 }
 
 test "reapConnections with nothing to reap does not invoke on_connections_reaped" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const Counter = struct {
         var calls: usize = 0;
@@ -1950,6 +1967,7 @@ test "reapConnections with nothing to reap does not invoke on_connections_reaped
 }
 
 test "the event list's cap drops the frame and still takes the connection's leave" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     var stop = std.atomic.Value(bool).init(false);
     var owner: Owner = .{ .io = testing.io, .gpa = alloc, .stop = &stop, .client_version = test_client_version };
@@ -1989,6 +2007,7 @@ test "the event list's cap drops the frame and still takes the connection's leav
 }
 
 test "a connection whose reader cannot start is reaped, not freed under the table" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     var stop = std.atomic.Value(bool).init(false);
     var owner: Owner = .{ .io = testing.io, .gpa = alloc, .stop = &stop, .client_version = test_client_version };
@@ -2009,6 +2028,7 @@ test "a connection whose reader cannot start is reaped, not freed under the tabl
 }
 
 test "a connection whose writer cannot start ends its reader and is reaped" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     var stop = std.atomic.Value(bool).init(false);
     var owner: Owner = .{ .io = testing.io, .gpa = alloc, .stop = &stop, .client_version = test_client_version };
@@ -2032,6 +2052,7 @@ test "a connection whose writer cannot start ends its reader and is reaped" {
 }
 
 test "a client the owner disconnects is ended, reaped, and its id used again" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     var stop = std.atomic.Value(bool).init(false);
     var owner: Owner = .{ .io = testing.io, .gpa = alloc, .stop = &stop, .client_version = test_client_version };
@@ -2081,6 +2102,7 @@ test "a client the owner disconnects is ended, reaped, and its id used again" {
 }
 
 test "a registration the route table refuses stores no config, so the map stays at the key limit" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     var stop = std.atomic.Value(bool).init(false);
     var owner: Owner = .{ .io = testing.io, .gpa = alloc, .stop = &stop, .client_version = test_client_version };
@@ -2109,6 +2131,7 @@ test "a registration the route table refuses stores no config, so the map stays 
 }
 
 test "an event still queued when the owner stops is freed with its strings" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     var stop = std.atomic.Value(bool).init(false);
     var owner: Owner = .{ .io = testing.io, .gpa = alloc, .stop = &stop, .client_version = test_client_version };
@@ -2121,6 +2144,7 @@ test "an event still queued when the owner stops is freed with its strings" {
 }
 
 test "a question's kind comes from its JSON mode, not from its text" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     var form: mcp.elicitation.Form = undefined;
     const schema = "\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}}}";
     // Both spellings of the same JSON are URL questions: RFC 8259 makes the
@@ -2145,6 +2169,7 @@ fn testKey(n: usize) core.Key {
 }
 
 test "every key a session leaves is free for the next one, past the slot limit" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const home = try shortHome(alloc);
     defer removeHome(alloc, home);
@@ -2227,6 +2252,7 @@ test "every key a session leaves is free for the next one, past the slot limit" 
 }
 
 test "a key's config goes when its last client leaves, and its engine slot stays" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     var stop = std.atomic.Value(bool).init(false);
     var owner: Owner = .{ .io = testing.io, .gpa = alloc, .stop = &stop, .client_version = test_client_version };
@@ -2241,6 +2267,7 @@ test "a key's config goes when its last client leaves, and its engine slot stays
 }
 
 test "two clients registered for one key share one server process" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const home = try shortHome(alloc);
     defer removeHome(alloc, home);
@@ -2288,6 +2315,7 @@ test "two clients registered for one key share one server process" {
 }
 
 test "a client's 33rd key is refused for that key, and the connection keeps the rest" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const home = try shortHome(alloc);
     defer removeHome(alloc, home);
@@ -2389,6 +2417,7 @@ test "a client's 33rd key is refused for that key, and the connection keeps the 
 }
 
 test "a client that leaves during a slow call does not end the other client's call" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const home = try shortHome(alloc);
     defer removeHome(alloc, home);
@@ -2439,6 +2468,7 @@ test "a client that leaves during a slow call does not end the other client's ca
 }
 
 test "a server stops when its last client leaves, and the owner returns" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const home = try shortHome(alloc);
     defer removeHome(alloc, home);
@@ -2474,6 +2504,7 @@ test "a server stops when its last client leaves, and the owner returns" {
 }
 
 test "a second owner on one fx home returns at once with the lock busy" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const home = try shortHome(alloc);
     defer removeHome(alloc, home);
@@ -2499,6 +2530,7 @@ test "a second owner on one fx home returns at once with the lock busy" {
 }
 
 test "stopping the owner with a connected client returns within 2 s, and the client sees the connection end" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const home = try shortHome(alloc);
     defer removeHome(alloc, home);
@@ -2527,6 +2559,7 @@ test "stopping the owner with a connected client returns within 2 s, and the cli
 }
 
 test "a registered client hears connecting and ready before the tool list" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const home = try shortHome(alloc);
     defer removeHome(alloc, home);
@@ -2605,6 +2638,7 @@ const refuse_then_gate_script =
 ;
 
 test "a need that lists a ready server's tools again tells its clients the list is pending, and its end clears it" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     // A server whose first list was refused stays ready while a later need
     // lists again, so no engine event says so: the owner sends the status
     // itself, or a session shows no loading marker for that list.
@@ -2688,6 +2722,7 @@ fn nextOwnerFrame(client: *TestClient, a: Allocator, kind: ?std.meta.Tag(wire.Ow
 }
 
 test "the owner's list holds the first tool that passes both checks, and its count has the tool the reading refused" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const home = try shortHome(alloc);
     defer removeHome(alloc, home);
@@ -2739,6 +2774,7 @@ test "the owner's list holds the first tool that passes both checks, and its cou
 }
 
 test "a call's end that cannot be built is replaced by one that ends the call" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     // The answer did not fit a frame, so the session gets a small end instead
     // of waiting out the call's deadline.
     const end = frameThatEndsTheCall(.{ .called = .{ .id = 9, .outcome = .result, .maybe_ran = false, .timed_out = false, .answer = "{}" } }).?;
@@ -2754,6 +2790,7 @@ test "a call's end that cannot be built is replaced by one that ends the call" {
 }
 
 test "a failing server's status reaches a client before the phase frame that ends its wait" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const home = try shortHome(alloc);
     defer removeHome(alloc, home);
@@ -2814,6 +2851,7 @@ test "a failing server's status reaches a client before the phase frame that end
 }
 
 test "a spawned owner writes the ready byte when stdout is a FIFO, then points stdout at /dev/null" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const home = try shortHome(alloc);
     defer removeHome(alloc, home);
@@ -2850,6 +2888,7 @@ test "a spawned owner writes the ready byte when stdout is a FIFO, then points s
 }
 
 test "signalReadyOnFd skips a regular file and redirects a FIFO to /dev/null" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2875,6 +2914,7 @@ test "signalReadyOnFd skips a regular file and redirects a FIFO to /dev/null" {
 }
 
 test "signalReadyOnFd restores SIGPIPE disposition and returns cleanly when the pipe reader already closed" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2913,6 +2953,7 @@ test "signalReadyOnFd restores SIGPIPE disposition and returns cleanly when the 
 }
 
 test "a server process spawned by the owner starts with the default SIGPIPE disposition" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime @import("builtin").target.os.tag != .linux) return;
     const alloc = testing.allocator;
     const home = try shortHome(alloc);

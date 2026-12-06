@@ -11,6 +11,7 @@
 //! module standalone (`RULES.md` R1.7, R3.9).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const manifest = @import("manifest.zig");
 pub const pins = @import("pins.zig");
 
@@ -18,6 +19,22 @@ pub const default_lock_deadline_ms: u64 = 2_000;
 pub const max_copy_files: usize = 4096;
 pub const max_copy_bytes: u64 = 64 * 1024 * 1024;
 pub const token_hex_bytes: usize = pins.token_hex_bytes;
+
+/// Windows has no mode bits, so a copied file hashes the same there.
+const mode_is_enforced = builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi;
+
+/// A copied file's executable bit, as the content hash records it.
+fn executableBit(permissions: std.Io.File.Permissions) u8 {
+    if (comptime mode_is_enforced) return if ((permissions.toMode() & 0o111) != 0) 1 else 0;
+    return 0;
+}
+
+/// The permissions a test fixture's executable file carries. Windows has no
+/// mode bits, so it takes the default file permissions.
+fn executablePermissions() std.Io.File.Permissions {
+    if (comptime mode_is_enforced) return std.Io.File.Permissions.fromMode(@intCast(0o755));
+    return .default_file;
+}
 pub const max_record_bytes: usize = 16 * 1024;
 pub const record_file_name = ".fx-mod-source.json";
 
@@ -942,7 +959,7 @@ fn treeDigestInner(alloc: std.mem.Allocator, io: std.Io, dir_path: []const u8) !
         const st = file.stat(io) catch return null;
         if (st.kind != .file) return null;
 
-        const exec_bit: u8 = if ((st.permissions.toMode() & 0o111) != 0) 1 else 0;
+        const exec_bit: u8 = executableBit(st.permissions);
         const size_u64: u64 = @intCast(st.size);
         hasher.update(rel);
         hasher.update(&.{ 0, exec_bit });
@@ -2162,7 +2179,7 @@ test "treeDigest hashes regular files in sorted path order, ignores .git and sou
 
     // Changing the executable bit gives a new digest.
     var auth_file = try src_dir.openFile(io, "bin/auth", .{ .mode = .read_write });
-    try auth_file.setPermissions(io, std.Io.File.Permissions.fromMode(0o755));
+    try auth_file.setPermissions(io, executablePermissions());
     auth_file.close(io);
     const after_exec = treeDigest(alloc, io, src).?;
     try std.testing.expect(!std.mem.eql(u8, &base, &after_exec));

@@ -7,10 +7,8 @@
 //
 // The text of every cause that ends a turn must reach a notices client as an
 // agent message, never a notice. Plans cover an HTTP failure, a second empty
-// reply, a provider error event (with and without a finish), and a
-// response-language failure that ends the turn after its one correction; the
-// step limit's text goes out through the second empty reply's callback. A
-// language correction that works ends nothing, and has a plan too.
+// reply, and a provider error event (with and without a finish); the step
+// limit's text goes out through the second empty reply's callback.
 //
 //   bun tests/tla/drivers/acp/notices/driver.ts                # after zig build
 //   bun tests/tla/drivers/acp/notices/driver.ts --stress 100   # adds one turn with 100 stalls
@@ -42,8 +40,7 @@ type Reply =
   | "partial_eof" //    text, then the stream ends without a finish
   | "tool_step" //      text and a glob_files call
   | "invalid_request_event" //      an invalid_request_error event, then finish `error`
-  | "invalid_request_no_finish" //  the same event with no finish: the code wins
-  | "wrong_language"; //            text in another script than the prompt's
+  | "invalid_request_no_finish"; //  the same event with no finish: the code wins
 
 // requests is how many model requests the fake Gateway must see. replay
 // says whether the notices client's agent messages must match what
@@ -77,13 +74,10 @@ const PLANS: Plan[] = [
   // incomplete, then the reply fx saves, which says it ran none of the calls.
   { name: "length-cut-three-times", replies: ["length_tools", "length_tools", "length_tools"], requests: 3, replay: true, expectKind: "saved_reply", expectNotice: "system" },
   { name: "restart-after-partial", replies: ["partial_eof", "reply"], requests: 2, replay: false },
-  // The turns below end on a provider error or a language failure, so the
-  // prompt answers with a JSON-RPC error and the text is the only reason.
+  // The turns below end on a provider error, so the prompt answers with a
+  // JSON-RPC error and the text is the only reason.
   { name: "provider-error-event", replies: ["invalid_request_event"], requests: 1, replay: false, rpcError: true, expectKind: "turn_failure_notice", observed: 1 },
   { name: "provider-error-no-finish", replies: ["invalid_request_no_finish"], requests: 1, replay: false, rpcError: true, expectKind: "turn_failure_notice", observed: 1 },
-  { name: "language-failure", replies: ["wrong_language", "wrong_language"], requests: 2, replay: false, rpcError: true, expectKind: "turn_failure_notice", observed: 1 },
-  // The correction works, so nothing ends the turn and no failure text is sent.
-  { name: "language-corrected", replies: ["wrong_language", "reply"], requests: 2, replay: true },
 ];
 
 export function stressPlan(stalls: number): Plan {
@@ -136,9 +130,6 @@ function respond(reply: Reply, n: number): Response {
       return fakeGatewaySse([
         { type: "error", error: { code: "invalid_request_error", message: "NOTICE_CHECK_INVALID_NO_FINISH" } },
       ]);
-    case "wrong_language":
-      // The prompt is English; Han script is a clear mismatch.
-      return fakeGatewaySse([{ type: "text-delta", id: `t${n}`, delta: "我会先检查锁文件和依赖清单。" }, stop]);
   }
 }
 
@@ -166,9 +157,8 @@ export function classify(raw: string): string {
   // reporting failure after a file change in tool_batch.zig.
   if (/^The response hit the provider's length limit and may be incomplete\.$|^fx saved the file change, but could not report all of it\.$/.test(text)) return "system";
   if (/authentication failed · HTTP \d{3}$|^HTTP \d{3}/.test(text)) return "http_failure";
-  // The text that ends a turn on a provider error event or a language failure.
+  // The text that ends a turn on a provider error event.
   if (/NOTICE_CHECK_INVALID_/.test(text)) return "turn_failure_notice";
-  if (/^The model answered in a different language\./.test(text)) return "turn_failure_notice";
   if (/^\[context\]|^skill discovery /.test(text)) return "context";
   return "unknown";
 }

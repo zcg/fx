@@ -21,6 +21,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const io_mod = @import("../shared/io.zig");
+const end_test_controls = @import("end_test_controls.zig");
+const hold_marker = @import("../shared/hold_marker.zig");
 
 const private_file_permissions = io_mod.permissionsForMode(0o600);
 const max_hold_ms = 60_000;
@@ -117,7 +119,7 @@ pub fn holdStart(child_id: []const u8, cancel: *const std.atomic.Value(bool)) vo
     var contents_buf: [256]u8 = undefined;
     const contents = std.mem.print(&contents_buf, "start child={s}", .{child_id}) catch return;
     hold_marker.write(marker, contents) catch return;
-    const deadline = io_mod.milliTimestamp() + end_test_controls.max_hold_ms;
+    const deadline = io_mod.milliTimestamp() + max_hold_ms;
     while (!cancel.load(.seq_cst) and !end_test_controls.pathExists(files.release) and !end_test_controls.pathExists(own_release) and io_mod.milliTimestamp() < deadline) {
         io_mod.sleep(std.time.ns_per_ms);
     }

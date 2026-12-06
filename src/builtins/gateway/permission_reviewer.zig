@@ -85,7 +85,10 @@ fn reviewGatewayWithStream(
         .credential_source = input.credential_source,
         .team = input.tenant,
         .chat_url = input.endpoint,
+        .routing = input.gateway_routing,
         .cancel_flag = input.cancel_flag,
+        .stream_ctx = stream_ctx,
+        .stream_fn = stream_fn,
         .effort = input.reviewer_effort,
     }, alloc, request, selected);
 }
@@ -150,7 +153,7 @@ fn buildGatewayReview(
         messages,
         follow_up,
         target_call_id,
-        .{
+        config.routing.apply(.{
             .reasoning = if (config.effort.isDefault()) null else config.effort,
             .skip_cache_writes = vercel_model_policy.takesPromptCacheOptions(model),
             .single_system_message = vercel_model_policy.singleSystemMessage(model),
@@ -267,15 +270,11 @@ fn mapTransportError(
     cancel_flag: *std.atomic.Value(bool),
 ) error{OutOfMemory}!permission_auto_classifier.TransportOutcome {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    const outcome: permission_auto_classifier.TransportOutcome =
-        if (err == error.Cancelled or cancel_flag.load(.seq_cst))
-            .cancelled
-        else if (err == error.Timeout)
-            .timed_out
-        else if (isTransientTransportError(err))
-            .transient_failure
-        else
-            .permanent_failure;
+    const outcome = permission_auto_classifier.TransportOutcome.ofSendError(err, cancel_flag.load(.seq_cst), gateway_client.networkFailureCause(err));
+    const failure = switch (outcome) {
+        .failed => |failure| failure,
+        else => return outcome,
+    };
     debug_trace.logf(
         "permission",
         "event=auto_review_transport result=failed kind={s} reason=transport_error error={s}",

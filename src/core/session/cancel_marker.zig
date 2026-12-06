@@ -31,9 +31,10 @@ const debug_trace = @import("../shared/debug_trace.zig");
 /// again would only spin.
 pub const Scan = *const fn () usize;
 
-/// WebAssembly and single-threaded builds have no thread to give it; a close
-/// writes their marks on its own thread.
-const supported = !builtin.single_threaded and builtin.target.os.tag != .wasi and builtin.target.os.tag != .freestanding;
+/// WebAssembly and single-threaded builds have no thread to give it, and
+/// Windows has no wake pipe this thread could wait on; a close writes their
+/// marks on its own thread (`waitMarked`), which is the same fallback.
+const supported = !builtin.single_threaded and builtin.target.os.tag != .wasi and builtin.target.os.tag != .freestanding and builtin.target.os.tag != .windows;
 
 /// How long the marker waits before it tries again a mark it could not
 /// write, such as one whose session another thread holds.
@@ -41,7 +42,7 @@ const retry_ms: u64 = 5;
 
 /// The wake pipe's write end. `wake` reads it from any thread and from a
 /// signal handler, so it is atomic; -1 while no marker runs.
-var wake_write: std.atomic.Value(std.posix.fd_t) = .init(-1);
+var wake_write: std.atomic.Value(std.posix.fd_t) = .init(if (builtin.target.os.tag == .windows) undefined else -1);
 /// The wakes between their read of `wake_write` and their write, so a stop
 /// closes the descriptor only once no wake can still write to it.
 var wakes_in_flight: std.atomic.Value(u32) = .init(0);
@@ -235,6 +236,8 @@ fn sleepMs(ms: u64) void {
 /// wait for it. Call it after the test's own sessions ended.
 pub fn resetForTest() void {
     if (comptime !builtin.is_test) @compileError("resetForTest is test-only");
+    // No marker ever ran here, so there is no pipe end to close.
+    if (comptime !supported) return;
     const io = io_mod.getIo();
     start_mutex.lockUncancelable(io);
     defer start_mutex.unlock(io);
@@ -275,6 +278,7 @@ const TestScan = struct {
 };
 
 test "waitMarked waits for a scan after its call and for every mark" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     resetForTest();
     defer resetForTest();
     TestScan.left.store(3, .seq_cst);
@@ -286,6 +290,7 @@ test "waitMarked waits for a scan after its call and for every mark" {
 }
 
 test "a wake never waits, even on a full pipe, so a signal handler may call it" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     resetForTest();
     defer resetForTest();
     TestScan.left.store(0, .seq_cst);
@@ -300,6 +305,7 @@ test "a wake never waits, even on a full pipe, so a signal handler may call it" 
 }
 
 test "waitMarked without a marker scans on the calling thread" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     resetForTest();
     TestScan.left.store(1, .seq_cst);
     TestScan.calls.store(0, .seq_cst);
@@ -314,6 +320,7 @@ const StuckScan = struct {
 };
 
 test "waitMarked gives up at its deadline when a mark cannot be written" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     resetForTest();
     defer resetForTest();
     try std.testing.expect(start(StuckScan.scan));
@@ -323,6 +330,7 @@ test "waitMarked gives up at its deadline when a mark cannot be written" {
 }
 
 test "a stop ends the marker and closes its pipe at once, even while a scan waits to retry" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     resetForTest();
     defer resetForTest();
     try std.testing.expect(start(StuckScan.scan));
@@ -346,6 +354,7 @@ test "a stop ends the marker and closes its pipe at once, even while a scan wait
 }
 
 test "the end of the last session that watches a cancel stops the marker, and an earlier end does not" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     resetForTest();
     defer resetForTest();
     hold();

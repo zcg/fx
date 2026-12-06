@@ -1292,8 +1292,8 @@ pub fn Commands(comptime App: type) type {
             fast_mode: bool,
             ultrafast_mode: bool,
         ) !void {
-            try setResolvedModelRuntime(app, agent, model);
-            settleStartModel(app);
+            try applyResolvedModel(app, agent, model);
+            settleStartModel(app, agent);
             var patch = app_session_runtime.SessionPreferencePatch{
                 .provider = provider_runtime.providerOf(app, agent),
                 .model = model,
@@ -1714,6 +1714,110 @@ pub fn Commands(comptime App: type) type {
                     if (comptime @hasDecl(@TypeOf(agent.worker), "requestRecoveryContinue")) agent.worker.requestRecoveryContinue();
                 }
             }
+        }
+
+        /// The model picker's steps once its model applies, reading `model`'s capabilities once for them.
+        pub fn selectModelFromPickerFrom(
+            app: *App,
+            agent: *AppAgent,
+            model: []const u8,
+            picked: model_capabilities.Capabilities,
+            effort: types.ReasoningEffort,
+            fast_mode: bool,
+            ultrafast_mode: bool,
+        ) !void {
+            // The picker's choice belongs to the agent it was opened for: a
+            // view changes a subagent's model without touching the screen's.
+            const target = modelChoiceTarget(app) orelse agent;
+            // Before a hook check can hold the choice: the newer choice wins
+            // even while the check runs.
+            dropHeldModelQueryFor(app, target);
+            // Submitting the choice ends the picker: it lets go of its agent
+            // and gives back the draft it borrowed the composer for. The pick
+            // now owns its target, and a hook check that holds it carries the
+            // target itself (`app_agent_runtime.gatedTarget`), so closing menus
+            // never drops it and its end never touches a newer picker.
+            endPickerOnSubmit(app);
+            // A refused effort refuses the whole pick, so the model stays as it was too. The effort is checked first, and the
+            // model changes with it: from the effort's finish when a hook asks, or here when none does (R2.1).
+            const pick: setting_change.PickedModel = .{ .model = model, .fast_mode = fast_mode, .ultrafast_mode = ultrafast_mode };
+            if (picked.reasoning_efforts.len > 0 and try holdEffortChange(app, target, effort, .none, pick)) return;
+            try continuePickedModel(app, target, pick, effort, picked);
+        }
+
+        /// Ends the picker opened for an agent (`openModelPickerForAgent`)
+        /// once its choice is submitted: the picker lets go of the agent and
+        /// gives back the draft it set aside. A Ctrl+P draft settles after
+        /// the key (`settleModelPickerDraft`).
+        fn endPickerOnSubmit(app: *App) void {
+            clearModelChoiceTarget(app);
+            if (comptime !@hasField(App, "input_runtime")) return;
+            _ = app.input_runtime.giveBackModelPickerDraftOf(app.alloc, .agent_choice);
+        }
+
+        /// The agent the picker changes: the one a view opened it for, while
+        /// that picker is open.
+        pub fn modelChoiceTarget(app: *App) ?*AppAgent {
+            if (comptime !@hasField(App, "model_choice_target")) return null;
+            return app.model_choice_target;
+        }
+
+        /// The choice is applied, so the next picker starts from the agent on
+        /// screen again.
+        fn clearModelChoiceTarget(app: *App) void {
+            if (comptime @hasField(App, "model_choice_target")) app.model_choice_target = null;
+        }
+
+        /// The speed a picker pick sets, as `finishPickerChoice` applies it: ultrafast wins over fast, and only a model that
+        /// offers a speed gets it.
+        /// `capabilities` is `model`'s, read once by the caller.
+        fn pickedSpeed(app: *App, agent: *AppAgent, model: []const u8, capabilities: model_capabilities.Capabilities, fast_mode: bool, ultrafast_mode: bool) struct { fast: bool, ultrafast: bool } {
+            const ultrafast = ultrafast_mode and model_capabilities.ultrafastSupported(capabilities, provider_runtime.providerOf(app, agent), model);
+            return .{ .fast = capabilities.supports_fast_mode and fast_mode and !ultrafast, .ultrafast = ultrafast };
+        }
+
+        /// The speed a pick changes, for its ConfigChange check, or null when the pick keeps both speeds. A change that
+        /// turns a speed on is named first, so a pick is checked as the speed it chooses.
+        const PickedSpeedChange = struct { setting: settings_catalog.SettingId, enabled: bool };
+
+        fn pickedSpeedChange(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, capabilities: model_capabilities.Capabilities) ?PickedSpeedChange {
+            const speed = pickedSpeed(app, agent, pick.model, capabilities, pick.fast_mode, pick.ultrafast_mode);
+            const ultrafast_now = agent.worker.agent_turn_settings.ultrafast_mode;
+            const fast_now = fastModeOf(app, agent);
+            if (speed.ultrafast and !ultrafast_now) return .{ .setting = .ultrafast_mode, .enabled = true };
+            if (speed.fast and !fast_now) return .{ .setting = .fast_mode, .enabled = true };
+            if (ultrafast_now and !speed.ultrafast) return .{ .setting = .ultrafast_mode, .enabled = false };
+            if (fast_now and !speed.fast) return .{ .setting = .fast_mode, .enabled = false };
+            return null;
+        }
+
+        /// Holds a picker pick's speed change for its ConfigChange check (R2.1). True when the pick must wait.
+        /// `capabilities` is the picked model's, read once by `continuePickedModel`.
+        fn holdPickedSpeed(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort, capabilities: model_capabilities.Capabilities) !bool {
+            const change = pickedSpeedChange(app, agent, pick, capabilities) orelse return false;
+            var setting = setting_change.onOffSettingChange(change.setting, change.enabled);
+            setting.effort = effort;
+            setting.picked = pick;
+            return app_agent_runtime.holdConfigChange(app, agent, setting);
+        }
+
+        /// The steps of a picker pick after its effort, once the effort's check allows it or none asks: the speed's check,
+        /// then the model (R2.1). A half-applied pick never shows: the speed and the effort apply with the model.
+        pub fn continuePickedModel(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort, picked: ?model_capabilities.Capabilities) !void {
+            const capabilities = picked orelse model_capabilities.resolveForApp(App, app, pick.model);
+            if (try holdPickedSpeed(app, agent, pick, effort, capabilities)) return;
+            try startPickedModel(app, agent, pick, effort, capabilities);
+        }
+
+        /// Changes the model to a picker pick's model, with the pick's effort and speed. Runs once every check that asks
+        /// has allowed the pick.
+        pub fn startPickedModel(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort, picked: ?model_capabilities.Capabilities) !void {
+            try startModelChange(app, agent, .{
+                .from = provider_runtime.modelOf(app, agent),
+                .to = pick.model,
+                .announce = false,
+                .picker = .{ .effort = effort, .fast_mode = pick.fast_mode, .ultrafast_mode = pick.ultrafast_mode },
+            }, picked);
         }
 
         /// Applies or shows a finished PreModelSwitch check (R2.1). The model changes only when the change still reaches

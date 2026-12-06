@@ -13,7 +13,10 @@ const frame_layout = @import("render_engine/frame_layout.zig");
 const cursor_probe = @import("terminal/cursor_probe.zig");
 const resize_runtime = @import("resize_runtime.zig");
 const ui_terminal = @import("terminal/terminal.zig");
-const terminal_hangup = @import("../core/shared/terminal_hangup.zig");
+const child_wait = @import("../core/shared/child_wait.zig");
+const poll_once = @import("../core/shared/poll_once.zig");
+const test_pty = @import("../core/shared/test_pty.zig");
+const testing_close_hold = @import("../core/shared/testing_close_hold.zig");
 const tmux_command = @import("tmux_command.zig");
 const wasm_terminal = if (builtin.target.os.tag == .wasi) @import("terminal/wasm_terminal.zig") else struct {};
 
@@ -23,6 +26,8 @@ const Metrics = types.Metrics;
 const TranscriptRuntime = transcript_runtime.TranscriptRuntime;
 
 pub const supports_resize_signal = resize_runtime.supports_resize_signal;
+/// Whether a test may open a pty on this platform (`test_pty`).
+pub const supports_test_pty = test_pty.supports_test_pty;
 /// The signature a resize handler has, on platforms that deliver a resize
 /// signal.
 ///
@@ -37,8 +42,24 @@ else
 pub const ResizeApprovalInterlock = resize_runtime.ResizeApprovalInterlock;
 pub const RedrawMode = resize_runtime.RedrawMode;
 
-var resize_wake_write_fd: if (supports_resize_signal) std.atomic.Value(std.posix.fd_t) else void =
-    if (supports_resize_signal) .init(-1) else {};
+/// A descriptor value that names nothing. POSIX uses -1, which `poll` skips
+/// and a comparison against 0 rejects; a Windows descriptor is a handle, so the
+/// value is an invalid handle nothing dereferences.
+const no_fd: std.posix.fd_t = if (builtin.target.os.tag == .windows) @ptrFromInt(std.math.maxInt(usize)) else -1;
+
+/// Whether `fd` is a descriptor that names something.
+fn fdIsSet(fd: std.posix.fd_t) bool {
+    if (comptime builtin.target.os.tag == .windows) return @intFromPtr(fd) != std.math.maxInt(usize);
+    return fd >= 0;
+}
+
+/// The write end of the loop's resize wake pipe, or `no_fd` while there is none.
+///
+/// It is always an atomic, even where no resize signal exists: the pipe is
+/// only installed on a platform that delivers SIGWINCH, but the handlers and
+/// the test that read it must still compile where `supports_resize_signal` is
+/// false.
+var resize_wake_write_fd: std.atomic.Value(std.posix.fd_t) = .init(no_fd);
 
 /// Ends the loop's wait for input from any thread, as a resize does: the loop
 /// only drains the pipe, then runs one pass.
@@ -51,7 +72,7 @@ pub fn wakeLoop() void {
 pub fn notifyResizeWakePipe() void {
     if (!supports_resize_signal) return;
     const fd = resize_wake_write_fd.load(.acquire);
-    if (fd < 0) return;
+    if (!fdIsSet(fd)) return;
     const saved_errno = std.c._errno().*;
     defer std.c._errno().* = saved_errno;
     const byte = [_]u8{1};
@@ -68,9 +89,9 @@ pub fn notifyResizeWakePipe() void {
 
 fn closeWakePipe(pipe: *[2]std.posix.fd_t) void {
     for (pipe) |*fd| {
-        if (fd.* >= 0) {
+        if (fdIsSet(fd.*)) {
             _ = std.c.close(fd.*);
-            fd.* = -1;
+            fd.* = no_fd;
         }
     }
 }
@@ -123,7 +144,7 @@ pub const TerminalState = struct {
     /// comptime, and a field default must be comptime-known. Resolving it on
     /// first use keeps the default while reading the block at runtime, where it
     /// is valid.
-    stdin_fd_override: ?std.posix.fd_t = null,
+    stdin_fd: ?std.posix.fd_t = null,
     /// The terminal's mode before fx entered raw mode. Opaque: only
     /// `term_mode` reads or writes it.
     saved_mode: term_mode.Saved = undefined,
@@ -141,7 +162,7 @@ pub const TerminalState = struct {
     signal_handler_installed: bool = false,
     old_winch_action: ?std.posix.Sigaction = null,
     test_write_sink: if (builtin.is_test) ?*std.Io.Writer else void = if (builtin.is_test) null else {},
-    resize_wake_pipe: [2]std.posix.fd_t = .{ -1, -1 },
+    resize_wake_pipe: [2]std.posix.fd_t = .{ no_fd, no_fd },
 
     pub fn fileApprovalScreenActive(self: TerminalState) bool {
         return self.alternate_screen_owner == .file_approval;
@@ -149,7 +170,7 @@ pub const TerminalState = struct {
 
     /// This terminal's input handle.
     pub fn stdinFd(self: TerminalState) std.posix.fd_t {
-        return self.stdin_fd_override orelse io_mod.stdinHandle();
+        return self.stdin_fd orelse io_mod.stdinHandle();
     }
 
     pub fn fullTranscriptScreenActive(self: TerminalState) bool {
@@ -194,13 +215,13 @@ pub const TerminalState = struct {
     pub fn installResizeSignal(self: *TerminalState, handler: ResizeHandler) void {
         if (!supports_resize_signal) return;
 
-        if (self.resize_wake_pipe[0] < 0) {
+        if (!fdIsSet(self.resize_wake_pipe[0])) {
             self.resize_wake_pipe = std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true }) catch |err| blk: {
                 debug_trace.logf("resize", "resize_wake_pipe_failed err={s} fallback=poll_timeout", .{@errorName(err)});
-                break :blk .{ -1, -1 };
+                break :blk .{ no_fd, no_fd };
             };
         }
-        if (self.resize_wake_pipe[1] >= 0) {
+        if (fdIsSet(self.resize_wake_pipe[1])) {
             resize_wake_write_fd.store(self.resize_wake_pipe[1], .release);
         }
 
@@ -224,7 +245,7 @@ pub const TerminalState = struct {
             }
             self.signal_handler_installed = false;
         }
-        resize_wake_write_fd.store(-1, .release);
+        resize_wake_write_fd.store(no_fd, .release);
         // The wake pipe stays open: a handler already running on another
         // thread may have loaded its fd, and closing it here would let that
         // write land in a reused descriptor. The next install reuses it, and
@@ -248,6 +269,8 @@ pub const TerminalState = struct {
             return .{ .row = 1, .col = 1 };
         }
         try io_mod.writeFd(io_mod.stdoutHandle(), "\x1b[6n");
+        return self.readCursorPositionUntilDeadline(io_mod.milliTimestamp() + 100);
+    }
 
     fn readCursorPositionUntilDeadline(self: TerminalState, deadline_ms: i64) !CursorPosition {
         var buf: [64]u8 = undefined;
@@ -295,7 +318,7 @@ pub const TerminalState = struct {
         try io_mod.writeFd(io_mod.stdoutHandle(), cursor_probe.queryBytes(protocol));
     }
 
-    pub fn enableBracketedPaste(_: TerminalState) !void {
+    pub fn enableBracketedPaste(_: TerminalState, _: bool) !void {
         // A console screen-buffer handle needs WriteConsoleW, which is what
         // writeFd uses on Windows. std.Io.File.stdout().writeStreamingAll
         // issues NtWriteFile and fails with INVALID_HANDLE on conhost, leaving
@@ -381,12 +404,18 @@ pub const TerminalState = struct {
     /// query, works out the time left again.
     pub fn pollInput(self: TerminalState, timeout_ms: i32) !PollResult {
         if (comptime builtin.target.os.tag == .wasi) return wasmPollResult(timeout_ms);
+        // A Windows console, pipe, or socket each report room in their own way
+        // and `std.posix.poll` is `WSAPoll`, which takes only sockets, so the
+        // wait goes through `readiness` there. The wake pipe carries a POSIX
+        // resize signal, which Windows does not have, so it is not part of that
+        // wait.
+        if (comptime builtin.target.os.tag == .windows) return self.pollStdin(timeout_ms);
         const wake_fd = self.resize_wake_pipe[0];
-        if (wake_fd < 0) return self.pollStdin(timeout_ms);
+        if (!fdIsSet(wake_fd)) return self.pollStdin(timeout_ms);
 
         var fds = [_]std.posix.pollfd{
             .{
-                .fd = self.stdin_fd,
+                .fd = self.stdinFd(),
                 .events = std.posix.POLL.IN,
                 .revents = 0,
             },
@@ -400,15 +429,63 @@ pub const TerminalState = struct {
         if ((fds[1].revents & std.posix.POLL.IN) != 0) {
             drainNonblockingPipe(wake_fd);
         }
-        var watches = [_]readiness.Watch{.{ .fd = self.stdinFd() }};
-        const ready = readiness.pollDescriptors(&watches, .{
-            .milliseconds = @intCast(@max(timeout_ms, 0)),
-        }) catch 0;
-        if (ready == 0) return .{};
-        return .{
-            .readable = watches[0].events.readable,
-            .hung_up = watches[0].events.hung_up,
-            .has_error = watches[0].events.errored,
+        return pollResultFromRevents(fds[0].revents);
+    }
+
+    /// Waits at most `timeout_ms` for input, or for room on `output` while the
+    /// terminal is still owed bytes. Hang-up and error state come only from
+    /// stdin, so a closed or full output never reads as a hang-up
+    /// (`tests/tla/terminal_hangup/TerminalHangup.tla` `NoSpin`).
+    pub fn pollInputOrWritable(self: TerminalState, timeout_ms: i32, output: std.posix.fd_t) !PollResult {
+        if (comptime builtin.target.os.tag == .wasi) return wasmPollResult(timeout_ms);
+        // Windows writes never stop at a full terminal (a console write waits),
+        // so no owed output is ever watched there; `pollStdin` keeps the input
+        // wait a Windows console or pipe can answer.
+        if (comptime builtin.target.os.tag == .windows) return self.pollStdin(timeout_ms);
+        const wake_fd = self.resize_wake_pipe[0];
+        var fds = [_]std.posix.pollfd{
+            .{ .fd = self.stdinFd(), .events = std.posix.POLL.IN, .revents = 0 },
+            // poll skips a negative descriptor.
+            .{ .fd = wake_fd, .events = std.posix.POLL.IN, .revents = 0 },
+            .{ .fd = output, .events = std.posix.POLL.OUT, .revents = 0 },
+        };
+        if (try poll_once.pollOnce(&fds, timeout_ms) == .interrupted) return .{};
+        if (fdIsSet(wake_fd) and (fds[1].revents & std.posix.POLL.IN) != 0) {
+            drainNonblockingPipe(wake_fd);
+        }
+        // Hangup and error state must come only from stdin (`TerminalHangup.tla` `NoSpin`).
+        var result = pollResultFromRevents(fds[0].revents);
+        result.writable = fds[2].revents != 0;
+        return result;
+    }
+
+    fn pollStdin(self: TerminalState, timeout_ms: i32) !PollResult {
+        if (comptime builtin.target.os.tag == .windows) {
+            var watches = [_]readiness.Watch{.{ .fd = self.stdinFd() }};
+            const ready = readiness.pollDescriptors(&watches, .{
+                .milliseconds = @intCast(@max(timeout_ms, 0)),
+            }) catch 0;
+            if (ready == 0) return .{};
+            return .{
+                .readable = watches[0].events.readable,
+                .hung_up = watches[0].events.hung_up,
+                .has_error = watches[0].events.errored,
+            };
+        }
+        var fds = [_]std.posix.pollfd{.{
+            .fd = self.stdinFd(),
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        if (try poll_once.pollOnce(&fds, timeout_ms) == .interrupted) return .{};
+        return pollResultFromRevents(fds[0].revents);
+    }
+
+    fn wasmPollResult(timeout_ms: i32) PollResult {
+        return switch (wasm_terminal.pollInput(timeout_ms)) {
+            1 => .{ .readable = true },
+            -1 => .{ .hung_up = true },
+            else => .{},
         };
     }
 };
@@ -727,6 +804,7 @@ test "direct Apple Terminal uses RIS for terminal history resets" {
 }
 
 test "enableRawMode preserves already queued input" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !supports_test_pty) return error.SkipZigTest;
 
@@ -745,7 +823,7 @@ test "enableRawMode preserves already queued input" {
     }
     try io_mod.tcsetattr(pty.slave, .NOW, original);
 
-    var terminal = TerminalState{ .stdin_fd_override = pty.slave };
+    var terminal = TerminalState{ .stdin_fd = pty.slave };
     try terminal.captureOriginalTermios();
 
     const queued = [_]u8{3};
@@ -771,6 +849,7 @@ test "enableRawMode preserves already queued input" {
 }
 
 test "enableRawMode preserves carriage return input" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !supports_test_pty) return error.SkipZigTest;
 
@@ -783,7 +862,7 @@ test "enableRawMode preserves carriage return input" {
     original.iflag.INLCR = true;
     try io_mod.tcsetattr(pty.slave, .NOW, original);
 
-    var terminal = TerminalState{ .stdin_fd_override = pty.slave };
+    var terminal = TerminalState{ .stdin_fd = pty.slave };
     try terminal.captureOriginalTermios();
     try terminal.enableRawMode();
     defer terminal.disableRawMode();
@@ -813,6 +892,7 @@ test "enableRawMode preserves carriage return input" {
 }
 
 test "pollInput reports a revoked or closed descriptor as closed" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
 
     var tmp = std.testing.tmpDir(.{});
@@ -911,6 +991,7 @@ test "inputWaiting and peekInput see the bytes stdin holds without waiting" {
 }
 
 test "inputWaiting and peekInput leave the resize wake for pollInput" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const stdin_pipe = try testNonblockingPipe();
     defer closeTestPipe(stdin_pipe);
@@ -928,6 +1009,7 @@ test "inputWaiting and peekInput leave the resize wake for pollInput" {
 }
 
 test "inputWaiting finds nothing to read on a closed descriptor, and peekInput reports it closed" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
 
     var tmp = std.testing.tmpDir(.{});
@@ -996,6 +1078,7 @@ pub const test_winch = if (builtin.is_test) struct {
 } else struct {};
 
 test "pollInput wakes promptly on SIGWINCH during a long timeout" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !supports_resize_signal) return error.SkipZigTest;
 
     const stdin_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
@@ -1037,6 +1120,7 @@ test "pollInput wakes promptly on SIGWINCH during a long timeout" {
 }
 
 test "queryCursorPosition keeps waiting across SIGWINCH until reply arrives" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !supports_resize_signal) return error.SkipZigTest;
 
     const stdin_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
@@ -1071,6 +1155,7 @@ test "queryCursorPosition keeps waiting across SIGWINCH until reply arrives" {
 }
 
 test "TerminalState.read returns 0 when the terminal hangs up" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
     if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
 

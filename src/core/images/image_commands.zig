@@ -19,7 +19,6 @@ const vertical_navigation = @import("../input/vertical_navigation.zig");
 
 const clipboard_protocol = @import("../../ui/terminal/clipboard_protocol.zig");
 const io_mod = @import("../shared/io.zig");
-const builtin = @import("builtin");
 const terminal_env = @import("../shared/terminal_env.zig");
 
 const InsertImageResult = enum { inserted, rejected, input_full };
@@ -124,7 +123,7 @@ pub fn Commands(comptime App: type) type {
             // Every failure here is reported, never returned: a paste is one
             // user action, and ending the session because the temporary folder
             // is unwritable or the clipboard is held would lose the draft.
-            var loaded = image_attachments.loadClipboardImageAttachment(app.alloc) catch |err| {
+            var loaded = image_attachments.loadClipboardImageAttachment(app.alloc, .{}) catch |err| {
                 // ClipboardBusy exists only on Windows. Branching at comptime
                 // keeps that error out of other targets' error sets entirely.
                 if (comptime builtin.target.os.tag == .windows) {
@@ -159,6 +158,95 @@ pub fn Commands(comptime App: type) type {
 
         fn reportClipboardNotice(app: *App, tone: types.NoticeTone, body: []const u8) void {
             app.writeDomainNotice(.{ .topic = "images", .tone = tone, .body = body }, true) catch {};
+        }
+
+        /// Shows how fx's own clipboard read ended, for the agent in context,
+        /// which is the agent that asked. `draft` is that agent's stashed
+        /// draft while it is hidden, or null when it is on screen and owns
+        /// the composer. Takes the image out of `outcome`.
+        pub fn finishClipboard(app: *App, outcome: *clipboard_read.Outcome, draft: ?*composer_stash.State) !void {
+            switch (outcome.*) {
+                .image => |*loaded| {
+                    const result = if (draft) |stash| inserted: {
+                        var composer: DraftComposer = .init(stash);
+                        defer composer.deinit(app.alloc);
+                        break :inserted try insertImageInto(App, app, &composer, loaded.takeAttachment(), .temporary);
+                    } else try insertImageAtCursor(App, app, loaded.takeAttachment(), .temporary);
+                    switch (result) {
+                        .inserted => app.shell.render_requests.request(.footer),
+                        .rejected => {},
+                        .input_full => try writeInputFullNotice(app),
+                    }
+                },
+                .no_image => try app.writeDomainNotice(.{ .topic = "images", .tone = .neutral, .body = no_clipboard_image_notice }, true),
+                .timed_out => try app.writeDomainNotice(.{ .topic = "images", .tone = .@"error", .body = "clipboard read timed out" }, true),
+                .failed => |err| try writeClipboardPasteFailure(app, err),
+            }
+        }
+
+        /// Attaches the image a terminal sent for a clipboard request, or says
+        /// why there is none. The caller keeps ownership of `outcome`.
+        pub fn attachTerminalClipboardOutcome(app: *App, outcome: clipboard_protocol.Outcome) !void {
+            const notice: types.SemanticNotice = switch (outcome) {
+                .image => |image| return attachTerminalClipboardImage(app, image.items),
+                .no_image => .{ .topic = "images", .tone = .neutral, .body = no_clipboard_image_notice },
+                .unsupported => .{
+                    .topic = "images",
+                    .tone = .@"error",
+                    .body = if (io_mod.getenv("TMUX") != null)
+                        "tmux can't pass clipboard images to fx; run fx outside tmux, or attach a file with /image <path>"
+                    else
+                        "this terminal can't send clipboard images; use kitty or Ghostty 1.4+, or attach a file with /image <path>",
+                },
+                .denied => .{ .topic = "images", .tone = .@"error", .body = terminal_clipboard_denied_notice },
+                .busy => .{ .topic = "images", .tone = .@"error", .body = terminal_clipboard_busy_notice },
+                .timed_out => .{ .topic = "images", .tone = .@"error", .body = "terminal didn't send the clipboard image; paste again" },
+                .too_large => return writeImageTooLargeNotice(app),
+                .malformed => .{ .topic = "images", .tone = .@"error", .body = "terminal sent an unreadable clipboard image; paste again" },
+            };
+            try app.writeDomainNotice(notice, true);
+        }
+
+        fn attachTerminalClipboardImage(app: *App, bytes: []const u8) !void {
+            var loaded = image_attachments.clipboardImageAttachmentFromBytes(app.alloc, bytes) catch |err| return switch (err) {
+                error.UnsupportedImageType => app.writeDomainNotice(.{
+                    .topic = "images",
+                    .tone = .@"error",
+                    .body = "unsupported image type",
+                }, true),
+                error.ImageTooLarge => writeImageTooLargeNotice(app),
+                else => writeClipboardPasteFailure(app, err),
+            };
+            defer loaded.deinit(app.alloc);
+            switch (try insertImageAtCursor(App, app, loaded.takeAttachment(), .temporary)) {
+                .inserted => app.shell.render_requests.request(.footer),
+                .rejected => {},
+                .input_full => try writeInputFullNotice(app),
+            }
+        }
+
+        fn writeClipboardPasteFailure(app: *App, err: anyerror) !void {
+            const line = try app.alloc.print("failed to paste clipboard image: {s}", .{@errorName(err)});
+            defer app.alloc.free(line);
+            try app.writeDomainNotice(.{ .topic = "images", .tone = .@"error", .body = line }, true);
+        }
+
+        fn writeImageTooLargeNotice(app: *App) !void {
+            try app.writeDomainNotice(.{
+                .topic = "images",
+                .tone = .@"error",
+                .body = image_attachments.image_too_large_notice,
+            }, true);
+        }
+
+        pub fn dropClipboard(app: *App, outcome: *const clipboard_read.Outcome) !void {
+            debug_trace.logf("images", "event=clipboard_read_dropped reason=agent_closed outcome={s}", .{@tagName(outcome.*)});
+            if (outcome.* != .image) return;
+            try app.writeDomainNotice(.{
+                .topic = "images",
+                .tone = .neutral,
+                .body = "clipboard image not attached: the agent that asked has closed",
+            }, true);
         }
 
         fn insertImageAtCursor(

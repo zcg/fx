@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
@@ -1379,7 +1380,7 @@ pub fn suggestedSessionGrants(alloc: std.mem.Allocator, workspace_root: []const 
         const workspace_pattern = try directoryTreePattern(alloc, workspace_root);
         defer alloc.free(workspace_pattern);
 
-        try appendOwnedGrant(alloc, &grants, permission, workspace_pattern);
+        try appendOwnedGrant(alloc, &grants, permission, workspace_pattern, shell_epoch);
         return grants.toOwnedSlice(alloc);
     }
 

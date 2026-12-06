@@ -47,8 +47,8 @@ const added_key = "added";
 const gave_up_key = "gave_up";
 const created_init_key = "created_init";
 const owner_write_mode = 0o200;
-const private_file_mode = std.Io.File.Permissions.fromMode(0o600);
-const private_dir_mode = std.Io.File.Permissions.fromMode(0o700);
+const private_file_mode = io_mod.permissionsForMode(0o600);
+const private_dir_mode = io_mod.permissionsForMode(0o700);
 
 pub fn run(alloc: std.mem.Allocator, rex: Rex, paths: Paths, pid: u32, setting_on: bool) Outcome {
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -274,7 +274,7 @@ fn observeInit(a: std.mem.Allocator, files: Files) !InitView {
 }
 
 fn plainInit(config_dir: []const u8, permissions: std.Io.File.Permissions, bytes: []const u8) InitView {
-    if ((permissions.toMode() & owner_write_mode) == 0 or !writable(config_dir)) {
+    if (io_mod.inaccessibleToWrite(permissions) or !writable(config_dir)) {
         return .{ .state = .read_only };
     }
     if (!plan.isText(bytes)) return .{ .state = .not_text };

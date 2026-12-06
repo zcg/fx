@@ -704,7 +704,7 @@ const CatalogLoad = struct {
         self.done.set(io_mod.getIo());
         // The owner keeps the file open until it joined this thread. A write
         // that fails finds the pipe full, which already holds a wake.
-        if (ended_fd) |fd| _ = std.c.write(fd, &[1]u8{0}, 1);
+        if (ended_fd) |fd| io_mod.writeFd(fd, &[1]u8{0}) catch {};
     }
 
     fn serves(self: *const CatalogLoad, provider: model_catalog.Provider, access: credentials.CatalogAccess) bool {
@@ -1432,8 +1432,8 @@ test "a catalog load writes to its owner's wake file when it ends, and is taken 
     const alloc = std.testing.allocator;
     const wake = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     // Closed after `deinit` joined the load that writes to it.
-    defer _ = std.c.close(wake[0]);
-    defer _ = std.c.close(wake[1]);
+    defer io_mod.closeFd(wake[0]);
+    defer io_mod.closeFd(wake[1]);
     var gated: GatedCatalog = .{ .connects = true };
     var resolver: CapabilityResolver = .{ .load_ended_fd = wake[1] };
     defer resolver.deinit(alloc);

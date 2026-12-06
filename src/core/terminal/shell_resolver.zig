@@ -3,6 +3,7 @@ const cold_blob = @import("../shared/cold_blob.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const contracts = @import("contracts.zig");
+const child_env = @import("../child_env/child_env.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const io_mod = @import("../shared/io.zig");
 const windows_shell = @import("../shared/windows_shell.zig");
@@ -556,11 +557,11 @@ pub fn snapshotCaptureScript(
     nonce: []const u8,
 ) Allocator.Error![]u8 {
     for (nonce) |byte| std.debug.assert(std.ascii.isHex(byte));
-    const template = switch (kind) {
-        .zsh => zsh_capture_script,
-        .bash => bash_capture_script,
+    const template = cold_blob.shell_capture.slice(switch (kind) {
+        .zsh => 0,
+        .bash => 1,
         else => unreachable, // snapshot capture is POSIX-only by contract
-    };
+    });
     return std.mem.replaceOwned(u8, alloc, template, "@NONCE@", nonce);
 }
 

@@ -864,7 +864,7 @@ fn writeRow(w: *Writer, row: [4][]const u8, widths: [3]usize) !void {
     try fmt_rt.print(w, "{s}\n", .{row[3]});
 }
 
-fn writeListJson(w: *Writer, statuses: []const Status, p: Paths) !void {
+fn writeListJson(w: *Writer, arena: Allocator, statuses: []const Status, p: Paths) !void {
     var jw: std.json.Stringify = .{ .writer = w };
     try jw.beginObject();
     // The same shape its own usage error reports, so a script can
@@ -875,7 +875,7 @@ fn writeListJson(w: *Writer, statuses: []const Status, p: Paths) !void {
     try jw.beginArray();
     for (statuses) |s| {
         try jw.beginObject();
-        try writeStatusFields(&jw, s, p);
+        try writeStatusFields(&jw, arena, s, p);
         try jw.objectField("tools");
         try jw.write(if (s.state == .ready) @as(?usize, s.tools) else null);
         try jw.endObject();
@@ -883,25 +883,37 @@ fn writeListJson(w: *Writer, statuses: []const Status, p: Paths) !void {
     try w.writeAll("]}\n");
 }
 
-noinline fn writeStatusFields(j: *JsonOut, arena: Allocator, s: Status, p: Paths) !void {
-    try j.str("name", s.name);
-    try j.str("source", sourceToken(s));
-    if (s.source == .mod) try j.optStr("mod", s.mod_name);
-    try j.str("file", try sourceFilePath(arena, s, p));
-    try j.str("transport", @tagName(s.transport));
-    try j.str("status", statusToken(s));
-    try j.optStr("error", s.last_error);
-    try j.optStr("tools_error", s.tools_error);
+noinline fn writeStatusFields(j: *std.json.Stringify, arena: Allocator, s: Status, p: Paths) !void {
+    try j.objectField("name");
+    try j.write(s.name);
+    try j.objectField("source");
+    try j.write(sourceToken(s));
+    if (s.source == .mod) {
+        try j.objectField("mod");
+        try j.write(s.mod_name);
+    }
+    try j.objectField("file");
+    try j.write(try sourceFilePath(arena, s, p));
+    try j.objectField("transport");
+    try j.write(@tagName(s.transport));
+    try j.objectField("status");
+    try j.write(statusToken(s));
+    try j.objectField("error");
+    try j.write(s.last_error);
+    try j.objectField("tools_error");
+    try j.write(s.tools_error);
     // Null when fx kept every tool of the list; else how many it left out and the one reason they share, or that
     // there is more than one.
-    try j.key("tools_left_out");
+    try j.objectField("tools_left_out");
     if (s.dropped.total() == 0) {
-        try j.w.writeAll("null");
+        try j.write(null);
     } else {
-        try j.beginObj();
-        try j.optUint("count", s.dropped.total());
-        try j.str("reason", droppedWhy(s.dropped));
-        try j.endObj();
+        try j.beginObject();
+        try j.objectField("count");
+        try j.write(s.dropped.total());
+        try j.objectField("reason");
+        try j.write(droppedWhy(s.dropped));
+        try j.endObject();
     }
 }
 
@@ -953,7 +965,7 @@ fn show(c: Context, arena: Allocator, name: []const u8, json: bool) !u8 {
         try jw.beginObject();
         try jw.objectField("kind");
         try jw.write("mcp_show");
-        try writeStatusFields(&jw, status, p);
+        try writeStatusFields(&jw, arena, status, p);
         try jw.objectField("version");
         try jw.write(status.version);
         try jw.objectField("url");
@@ -1117,7 +1129,7 @@ fn signInAfterAdd(c: Context, arena: Allocator, name: []const u8) !void {
         return;
     }
     // A hung-up terminal ends the add before the sign-in message, with no browser (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
-    if (c.surface == .cli) try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+    if (c.surface == .cli) try login_flow.failIfTerminalHungUp(io_mod.stdinHandle(), io_mod.stdoutHandle());
     KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
     try fmt_rt.print(c.out, "{s} needs a login.\n", .{name});
     try c.out.flush();
@@ -1406,7 +1418,7 @@ fn login(c: Context, arena: Allocator, name: []const u8, browser: bool) !u8 {
         return 1;
     }
     // A hung-up terminal ends the login before `beginLogin` binds its port or writes an address, with or without a browser (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
-    if (c.surface == .cli) try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+    if (c.surface == .cli) try login_flow.failIfTerminalHungUp(io_mod.stdinHandle(), io_mod.stdoutHandle());
     KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
     if (try beginLogin(c, arena, host, server, name, open)) |code| return code;
     // The shell's host reports the address and the outcome in the transcript.
@@ -1440,7 +1452,7 @@ fn waitForLogin(c: Context, arena: Allocator, host: *Host, waiter: *Waiter, open
     const name = waiter.name;
     var line: std.ArrayList(u8) = .empty;
     while (true) {
-        if (c.surface == .cli) try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+        if (c.surface == .cli) try login_flow.failIfTerminalHungUp(io_mod.stdinHandle(), io_mod.stdoutHandle());
         var done: ?bool = null;
         var unchecked = false;
         var url: ?[]const u8 = null;
@@ -1497,8 +1509,19 @@ fn waitForLogin(c: Context, arena: Allocator, host: *Host, waiter: *Waiter, open
 /// A complete line from stdin, waiting at most 100 ms for one.
 fn readPasted(arena: Allocator, line: *std.ArrayList(u8)) !?[]const u8 {
     if (!readiness.hasInput(io_mod.stdinHandle())) return null;
+    return readPastedFrom(arena, line, io_mod.stdinHandle(), io_mod.readFd, pasteReadGone, sleepPasteSlice);
+}
+
+/// A complete line from stdin, waiting at most 100 ms for one. `readFn`, `goneFn`,
+/// and `sleepFn` are injected so a test can drive every branch.
+fn readPastedFrom(arena: Allocator, line: *std.ArrayList(u8), fd: std.posix.fd_t, comptime readFn: anytype, comptime goneFn: anytype, comptime sleepFn: anytype) !?[]const u8 {
     var buffer: [1024]u8 = undefined;
-    const n = io_mod.readFd(io_mod.stdinHandle(), &buffer) catch return null;
+    const n = readFn(fd, &buffer) catch |err| {
+        if (goneFn(fd, err)) return error.TerminalHungUp;
+        sleepFn();
+        return null;
+    };
+    // stdin closed: wait for the browser instead, unless the terminal hung up.
     if (n == 0) {
         if (goneFn(fd, error.EndOfStream)) return error.TerminalHungUp;
         sleepFn();
@@ -1510,6 +1533,12 @@ fn readPasted(arena: Allocator, line: *std.ArrayList(u8)) !?[]const u8 {
     const copy = try arena.dupe(u8, pasted);
     line.replaceRangeAssumeCapacity(0, end + 1, &.{});
     return if (copy.len == 0) null else copy;
+}
+
+/// Whether a failed paste read means the terminal itself is gone.
+fn pasteReadGone(fd: std.posix.fd_t, err: anyerror) bool {
+    if (err == error.EndOfStream) return terminal_hangup.terminalInputGone(fd);
+    return terminal_hangup.terminalGone(fd, err);
 }
 
 /// Waits out one paste slice, so a stdin that keeps failing cannot spin the wait loop.
@@ -1555,7 +1584,7 @@ test "a failed paste read on a terminal that is gone ends the login as a hang-up
     defer arena_state.deinit();
     var line: std.ArrayList(u8) = .empty;
     CountingSleep.calls = 0;
-    try testing.expectError(error.TerminalHungUp, readPastedFrom(arena_state.allocator(), &line, std.posix.STDIN_FILENO, readEio, goneYes, CountingSleep.sleep));
+    try testing.expectError(error.TerminalHungUp, readPastedFrom(arena_state.allocator(), &line, io_mod.stdinHandle(), readEio, goneYes, CountingSleep.sleep));
     try testing.expectEqual(@as(usize, 0), CountingSleep.calls);
 }
 
@@ -1564,7 +1593,7 @@ test "a failed paste read on a terminal that is still there waits one slice befo
     defer arena_state.deinit();
     var line: std.ArrayList(u8) = .empty;
     CountingSleep.calls = 0;
-    try testing.expectEqual(@as(?[]const u8, null), try readPastedFrom(arena_state.allocator(), &line, std.posix.STDIN_FILENO, readEio, goneNo, CountingSleep.sleep));
+    try testing.expectEqual(@as(?[]const u8, null), try readPastedFrom(arena_state.allocator(), &line, io_mod.stdinHandle(), readEio, goneNo, CountingSleep.sleep));
     try testing.expectEqual(@as(usize, 1), CountingSleep.calls);
 }
 
@@ -1573,7 +1602,7 @@ test "a paste read of zero bytes waits one slice and keeps waiting for the brows
     defer arena_state.deinit();
     var line: std.ArrayList(u8) = .empty;
     CountingSleep.calls = 0;
-    try testing.expectEqual(@as(?[]const u8, null), try readPastedFrom(arena_state.allocator(), &line, std.posix.STDIN_FILENO, readNothing, goneNo, CountingSleep.sleep));
+    try testing.expectEqual(@as(?[]const u8, null), try readPastedFrom(arena_state.allocator(), &line, io_mod.stdinHandle(), readNothing, goneNo, CountingSleep.sleep));
     try testing.expectEqual(@as(usize, 1), CountingSleep.calls);
 }
 
@@ -1582,7 +1611,7 @@ test "a complete pasted line is returned without its line break, without sleepin
     defer arena_state.deinit();
     var line: std.ArrayList(u8) = .empty;
     CountingSleep.calls = 0;
-    const pasted = (try readPastedFrom(arena_state.allocator(), &line, std.posix.STDIN_FILENO, readPastedLine, goneNo, CountingSleep.sleep)).?;
+    const pasted = (try readPastedFrom(arena_state.allocator(), &line, io_mod.stdinHandle(), readPastedLine, goneNo, CountingSleep.sleep)).?;
     try testing.expectEqualStrings("abc", pasted);
     try testing.expectEqual(@as(usize, 0), CountingSleep.calls);
 }
@@ -1592,7 +1621,7 @@ test "FXC-2568: a paste read at end of file on a terminal that hung up ends the 
     defer arena_state.deinit();
     var line: std.ArrayList(u8) = .empty;
     CountingSleep.calls = 0;
-    try testing.expectError(error.TerminalHungUp, readPastedFrom(arena_state.allocator(), &line, std.posix.STDIN_FILENO, readNothing, goneYes, CountingSleep.sleep));
+    try testing.expectError(error.TerminalHungUp, readPastedFrom(arena_state.allocator(), &line, io_mod.stdinHandle(), readNothing, goneYes, CountingSleep.sleep));
     try testing.expectEqual(@as(usize, 0), CountingSleep.calls);
 }
 

@@ -183,7 +183,7 @@ Block(k, v) == [k |-> k, v |-> v]
 (*            toolbox, by name, kept as the session first sent it          *)
 (*   project  AGENTS.md project context, tagged with the file's path       *)
 (*   ctx      <fx-turn-context>: worktree path, date, branch               *)
-(*   rt       permission, verification and response-language notes         *)
+(*   rt       permission and verification notes                            *)
 (*   scoped   rules from a subfolder AGENTS.md, delivered at tool time     *)
 (*   skill    a named skill's text for its turn                            *)
 (*   note     a mid-session change after the conversation (Carrier note)   *)

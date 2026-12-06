@@ -140,6 +140,7 @@ const Writable = enum {
     fast_mode,
     max_agent_steps,
     max_tool_result_bytes,
+    message_background,
     subagent_max_children,
     subagent_max_depth,
     @"prompt_history.enabled",
@@ -293,7 +294,7 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
         .@"status_line.session" => patch.statusline_item = .{ .item = .session, .enabled = enabled },
         .@"status_line.workspace" => patch.statusline_item = .{ .item = .workspace, .enabled = enabled },
         .ultrafast_mode => patch.ultrafast_mode = enabled,
-        .effort, .update_channel, .theme, .max_agent_steps, .max_tool_result_bytes, .auto_compact_percent, .subagent_max_children, .subagent_max_depth => unreachable,
+        .effort, .update_channel, .theme, .sandbox_team, .sandbox_project, .max_agent_steps, .max_tool_result_bytes, .auto_compact_percent, .subagent_max_children, .subagent_max_depth => unreachable,
     }
     return .{ .patch = patch, .value = .{ .bool = enabled } };
 }

@@ -596,7 +596,7 @@ const Marked = enum { created, existed, failed };
 fn mark(arena: Allocator, io: std.Io, store_dir: []const u8) Allocator.Error!Marked {
     const path = try markerPath(arena, store_dir);
     var result: Marked = .created;
-    const file = std.Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true, .permissions = .fromMode(0o600) }) catch |err| switch (err) {
+    const file = std.Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true, .permissions = io_mod.permissionsForMode(0o600) }) catch |err| switch (err) {
         error.PathAlreadyExists => existing: {
             result = .existed;
             break :existing io_mod.openExistingRegularFile(std.Io.Dir.cwd(), path, .read_only) catch |existing_err| {
@@ -1066,7 +1066,7 @@ fn writeUsage(arena: Allocator, io: std.Io, path: []const u8, usage: Usage, now_
     if (readUsage(arena, io, path, now_ms) catch null) |disk| latest.maintained_ms = @max(latest.maintained_ms, disk.maintained_ms);
     const text = formatUsage(arena, latest) catch return;
     const temporary = arena.print("{s}.tmp-{d}", .{ path, io_mod.nanoTimestamp() }) catch return;
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = temporary, .data = text, .flags = .{ .permissions = .fromMode(0o600) } }) catch |err| {
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = temporary, .data = text, .flags = .{ .permissions = io_mod.permissionsForMode(0o600) } }) catch |err| {
         capture_store.keepCancel(io, err);
         // Cleared even once cancelled; the cancel stays for the next step.
         const protection = io.swapCancelProtection(.blocked);
@@ -1136,7 +1136,7 @@ fn appendJournal(arena: Allocator, io: std.Io, path: []const u8, entry: JournalL
     };
     // An exclusive create never follows a symlink, so only a regular file
     // with one link is opened for the append.
-    var file = std.Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true, .read = true, .permissions = .fromMode(0o600) }) catch |err| switch (err) {
+    var file = std.Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true, .read = true, .permissions = io_mod.permissionsForMode(0o600) }) catch |err| switch (err) {
         error.PathAlreadyExists => try io_mod.openExistingRegularFile(std.Io.Dir.cwd(), path, .read_write),
         else => |other| return other,
     };
@@ -1154,7 +1154,7 @@ fn appendJournal(arena: Allocator, io: std.Io, path: []const u8, entry: JournalL
         };
         if (renamed) {
             debug_trace.logf("workspace", "event=workspace_capture_journal_rotated bytes={d}", .{end});
-            const next = std.Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true, .read = true, .permissions = .fromMode(0o600) }) catch |err| switch (err) {
+            const next = std.Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true, .read = true, .permissions = io_mod.permissionsForMode(0o600) }) catch |err| switch (err) {
                 error.PathAlreadyExists => try io_mod.openExistingRegularFile(std.Io.Dir.cwd(), path, .read_write),
                 else => |other| return other,
             };

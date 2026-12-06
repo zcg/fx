@@ -101,7 +101,7 @@ fn presenceInProfile() host.SecretStorePresence {
     defer current.file.close(io_mod.getIo());
 
     const stat = current.stat;
-    if (stat.kind != .file or stat.permissions.toMode() & 0o077 != 0) return .unavailable;
+    if (stat.kind != .file or io_mod.exposesGroupOrOther(stat.permissions)) return .unavailable;
 
     var read_buf: [512]u8 = undefined;
     defer std.crypto.secureZero(u8, &read_buf);
@@ -156,7 +156,7 @@ fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) host.SecretStoreLoadError!
     defer current.file.close(io_mod.getIo());
 
     const stat = current.stat;
-    if (stat.kind != .file or stat.permissions.toMode() & 0o077 != 0) {
+    if (stat.kind != .file or io_mod.exposesGroupOrOther(stat.permissions)) {
         debug_trace.logf("gemini_api_key", "load failed step=permissions err=StoredKeyInsecure", .{});
         return error.StoredKeyInsecure;
     }

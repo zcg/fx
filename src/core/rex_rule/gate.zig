@@ -47,7 +47,7 @@ fn envAllowsChecked(alloc: std.mem.Allocator, env: Env) !?EnvPass {
         refuse("os");
         return null;
     }
-    if (std.c.getuid() == root_uid) {
+    if ((if (comptime builtin.target.os.tag == .windows) 0 else std.c.getuid()) == root_uid) {
         refuse("root");
         return null;
     }
@@ -92,7 +92,8 @@ pub fn rexPath(alloc: std.mem.Allocator, rex_bin_dir: []const u8, workspace_root
 fn rexPathChecked(alloc: std.mem.Allocator, rex_bin_dir: []const u8, workspace_root: []const u8) !?[]const u8 {
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
-    const real = (try checkedRexPath(scratch.allocator(), rex_bin_dir, workspace_root, std.c.getuid())) orelse return null;
+    const uid: std.c.uid_t = if (comptime builtin.target.os.tag == .windows) 0 else std.c.getuid();
+    const real = (try checkedRexPath(scratch.allocator(), rex_bin_dir, workspace_root, uid)) orelse return null;
     return try alloc.dupe(u8, real);
 }
 
@@ -136,6 +137,7 @@ fn configDirAlloc(alloc: std.mem.Allocator, env: Env) !?[]const u8 {
 
 /// Checks the rex file and returns its real path, which lives in `a`.
 fn checkedRexPath(a: std.mem.Allocator, bin_dir: []const u8, workspace_root: []const u8, uid: std.c.uid_t) !?[]const u8 {
+    if (comptime builtin.target.os.tag == .windows) return null;
     const rex = try std.Io.Dir.path.join(a, &.{ bin_dir, rex_name });
     const stat = (try statNoFollow(a, rex)) orelse {
         refuse("rex missing");
@@ -186,6 +188,7 @@ const PathStat = struct {
 
 /// Stats `path` itself: a symlink in the last part is not followed. Null when the stat fails.
 fn statNoFollow(a: std.mem.Allocator, path: []const u8) !?PathStat {
+    if (comptime builtin.target.os.tag == .windows) return null;
     const path_z = try a.dupeSentinel(u8, path, 0);
     if (comptime builtin.target.os.tag == .linux) {
         const linux = std.os.linux;

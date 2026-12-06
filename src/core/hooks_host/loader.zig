@@ -330,7 +330,7 @@ fn readHookFile(alloc: std.mem.Allocator, file_path: []const u8, check_mode: boo
     };
     if (stat.kind != .file) return .{ .refused = "is not a regular file" };
     if (stat.size > max_file_bytes) return .{ .refused = "is larger than 1 MiB; fx ignores it" };
-    if (check_mode and stat.permissions.toMode() & trust.group_or_other_write != 0) {
+    if (check_mode and io_mod.othersCanWrite(stat.permissions)) {
         return .{ .refused = "other users can write this file; fx ignores it until you run chmod go-w on it" };
     }
     // The stat above is not enough: a file swapped for a FIFO after it can only be refused here, at once.

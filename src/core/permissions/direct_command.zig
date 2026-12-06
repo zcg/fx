@@ -1454,7 +1454,7 @@ test "direct executor reaps partial spawn and output-limit process groups" {
             defer if (!gone) {
                 std.posix.kill(-pid, std.posix.SIG.KILL) catch {};
                 _ = io_mod.waitProcess(pid, true);
-            }
+            };
             try std.testing.expectError(
                 error.ProcessNotFound,
                 std.posix.kill(pid, @fromBackingInt(@intCast(0))),
@@ -1570,7 +1570,7 @@ test "direct executor cleans up cancellation after the first pipeline spawn" {
     defer if (!gone) {
         std.posix.kill(-pid, std.posix.SIG.KILL) catch {};
         _ = io_mod.waitProcess(pid, true);
-    }
+    };
     try std.testing.expectError(
         error.ProcessNotFound,
         std.posix.kill(pid, @fromBackingInt(@intCast(0))),

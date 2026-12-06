@@ -174,7 +174,8 @@ fn groupedFirstLine(window_start: usize, token_pass_rows: usize, match_count: us
 pub fn menuRowCount(projection: ModelMenuProjection, _: u16, max_rows: u16) u16 {
     var whole = projection;
     whole.query = "";
-    whole.provider_index = @backingInt(model_cache_runtime.ModelProviderFilter.all);
+    // `All` is the first tab, so index 0 shows every provider's models.
+    whole.provider_index = 0;
     return ModelMenuLayout.build(whole, max_rows).row_count;
 }
 
@@ -244,138 +245,29 @@ pub inline fn composeModelMenuRow(
 }
 
 fn composeHeaderRow(alloc: Allocator, projection: ModelMenuProjection, width: u16) !std.ArrayList(u8) {
-    var row: std.ArrayList(u8) = .empty;
-    defer row.deinit(alloc);
-    try appendHeaderTitle(alloc, &row, projection.filteredItemCount(), projection.refreshing);
+    // The header names the active tab of the connection list the local menu
+    // keeps, drawn in the shared menu frame's title style.
+    return menu_frame.composeTitleRow(alloc, "models", projection.providerFilterLabel(), width);
+}
 
-    const tabs = ProviderTabs.build(projection.provider_tabs);
-    // A single tab is the whole list already: drawing `[All]` beside nothing
-    // would suggest other tabs exist and Tab would do something.
-    if (tabs.len < 2) return cloneClippedRow(alloc, row.items, width);
-    const active_position = tabs.activePosition(projection.provider_index);
-    const active_index = tabs.indices[active_position];
-    const title_width = display_width.visibleWidthIgnoringAnsi(row.items);
-    if (title_width + 2 + providerTabWidth(projection.provider_tabs, active_index, active_index) > width) {
-        try row.appendSlice(alloc, "  ");
-        try appendProviderTabAt(alloc, &row, projection.provider_tabs, active_index, active_index);
-        return cloneClippedRow(alloc, row.items, width);
-    }
-
-    var start = active_position;
-    var end = active_position + 1;
-    while (true) {
-        var expanded = false;
-        if (end < tabs.len and title_width + 2 + providerRangeWidth(projection.provider_tabs, tabs, start, end + 1, active_index) <= width) {
-            end += 1;
-            expanded = true;
+/// Whether Tab can move the model menu to another provider.
+///
+/// The menu's own tab list decides: `All` plus one tab per connection that
+/// has models. A projection built without tabs, such as a test's, falls back
+/// to the rows' providers so the answer still describes what Tab would do.
+pub fn hasOtherProvider(projection: ModelMenuProjection) bool {
+    if (projection.load_state != .ready) return false;
+    if (projection.provider_tabs.len > 0) return projection.provider_tabs.len > 1;
+    var first: ?[]const u8 = null;
+    for (projection.items) |item| {
+        if (item.provider.len == 0) continue;
+        if (first) |name| {
+            if (!std.mem.eql(u8, name, item.provider)) return true;
+        } else {
+            first = item.provider;
         }
-        if (start > 0 and title_width + 2 + providerRangeWidth(projection.provider_tabs, tabs, start - 1, end, active_index) <= width) {
-            start -= 1;
-            expanded = true;
-        }
-        if (!expanded) break;
     }
-
-    try row.appendSlice(alloc, "  ");
-    if (start > 0) {
-        try appendProviderOverflowMarker(alloc, &row);
-        try row.appendSlice(alloc, "  ");
-    }
-    for (start..end) |position| {
-        if (position > start) try row.appendSlice(alloc, "  ");
-        try appendProviderTabAt(alloc, &row, projection.provider_tabs, tabs.indices[position], active_index);
-    }
-    if (end < tabs.len) {
-        try row.appendSlice(alloc, "  ");
-        try appendProviderOverflowMarker(alloc, &row);
-    }
-    return cloneClippedRow(alloc, row.items, width);
-}
-
-const ProviderTabs = struct {
-    indices: [max_provider_tabs]usize = undefined,
-    len: usize = 0,
-
-    fn build(tabs: []const model_cache_runtime.ProviderTab) ProviderTabs {
-        var result: ProviderTabs = .{};
-        for (tabs, 0..) |tab, index| {
-            if (result.len >= result.indices.len) break;
-            _ = tab;
-            result.indices[result.len] = index;
-            result.len += 1;
-        }
-        return result;
-    }
-
-    fn activePosition(self: ProviderTabs, active_index: usize) usize {
-        for (self.indices[0..self.len], 0..) |index, position| {
-            if (index == active_index) return position;
-        }
-        return 0;
-    }
-};
-
-/// The most tabs the header draws at once. A menu never has more than the
-/// profile's connections, and the header shows a window of them anyway.
-const max_provider_tabs = 33;
-
-fn appendHeaderTitle(alloc: Allocator, row: *std.ArrayList(u8), count: usize, refreshing: bool) !void {
-    try row.appendSlice(alloc, ui_render.selected_completion_style);
-    var buf: [48]u8 = undefined;
-    const title = std.mem.print(&buf, "Models {d}", .{count}) catch "Models";
-    try row.appendSlice(alloc, title);
-    try row.appendSlice(alloc, ui_render.reset_style);
-    if (!refreshing) return;
-    // A refresh the user asked for has to be visible while it runs and after it
-    // lands, even when the answer is that nothing changed.
-    try row.appendSlice(alloc, ui_render.dim_style);
-    try row.appendSlice(alloc, "  · refreshing…");
-    try row.appendSlice(alloc, ui_render.reset_style);
-}
-
-fn appendProviderTab(alloc: Allocator, row: *std.ArrayList(u8), label: []const u8, active: bool) !void {
-    try row.appendSlice(alloc, if (active) ui_render.selected_completion_style else ui_render.dim_style);
-    if (active) try row.append(alloc, '[');
-    try row.appendSlice(alloc, label);
-    if (active) try row.append(alloc, ']');
-    try row.appendSlice(alloc, ui_render.reset_style);
-}
-
-fn appendProviderTabAt(
-    alloc: Allocator,
-    row: *std.ArrayList(u8),
-    tabs: []const model_cache_runtime.ProviderTab,
-    index: usize,
-    active_index: usize,
-) !void {
-    try appendProviderTab(alloc, row, tabs[index].label(), index == active_index);
-}
-
-fn appendProviderOverflowMarker(alloc: Allocator, row: *std.ArrayList(u8)) !void {
-    try row.appendSlice(alloc, ui_render.dim_style);
-    try row.appendSlice(alloc, "…");
-    try row.appendSlice(alloc, ui_render.reset_style);
-}
-
-fn providerTabWidth(tabs: []const model_cache_runtime.ProviderTab, index: usize, active_index: usize) usize {
-    const active_padding: usize = if (index == active_index) 2 else 0;
-    return display_width.visibleWidth(tabs[index].label()) + active_padding;
-}
-
-fn providerRangeWidth(
-    tabs: []const model_cache_runtime.ProviderTab,
-    visible: ProviderTabs,
-    start: usize,
-    end: usize,
-    active_index: usize,
-) usize {
-    var width: usize = if (start > 0) 3 else 0;
-    for (start..end) |position| {
-        if (position > start) width += 2;
-        width += providerTabWidth(tabs, visible.indices[position], active_index);
-    }
-    if (end < visible.len) width += 3;
-    return width;
+    return false;
 }
 
 /// The spaces between a model's id and its first fact, and between facts.
@@ -589,7 +481,7 @@ fn composeTitleRow(
     const badge_width: usize = if (item.added and content_width >= prefix_width + 5) 5 else 0;
     const facts_start = if (columns) |c| c.start else content_width;
     const id_budget = (if (columns) |c| c.start - indent_width - fact_gap else content_width -| indent_width) -| badge_width;
-    try row_text.appendSingleLineMiddleEllipsized(alloc, &row, item.id, id_budget);
+    try row_text.appendTerminalSafeSingleLineMiddleEllipsized(alloc, &row, label, id_budget);
     if (selected) try row.appendSlice(alloc, ui_render.reset_style);
 
     if (badge_width > 0) {
@@ -728,9 +620,9 @@ test "model menu renders provider tabs and compact model facts" {
 
     var header = try composeModelMenuRow(alloc, projection, 0, 120, rows);
     defer header.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, header.items, "Models 2") != null);
-    try std.testing.expect(std.mem.find(u8, header.items, "[All]") != null);
-    try std.testing.expect(std.mem.find(u8, header.items, "anthropic") != null);
+    try std.testing.expect(std.mem.find(u8, header.items, "models") != null);
+    try std.testing.expect(std.mem.find(u8, header.items, "< All >") != null);
+    try std.testing.expect(std.mem.find(u8, header.items, "anthropic") == null);
 
     var title = try composeModelMenuRow(alloc, projection, 2, 120, rows);
     defer title.deinit(alloc);
@@ -775,7 +667,7 @@ test "model menu keeps active provider visible and omits unknown metadata" {
     const rows = menuRowCount(projection, 42, 5);
     var header = try composeModelMenuRow(alloc, projection, 0, 42, rows);
     defer header.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, header.items, "[private-team-provider]") != null);
+    try std.testing.expect(std.mem.find(u8, header.items, "< private-team-provider >") != null);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(header.items) <= 42);
 
     var title = try composeModelMenuRow(alloc, projection, 2, 24, rows);
@@ -982,10 +874,16 @@ test "model menu holds its height while a query or a provider tab narrows it" {
             .token_pass = index < 2,
         };
     }
+    const tabs = [_]model_cache_runtime.ProviderTab{
+        .{ .count = items.len },
+        .{ .name = @constCast("anthropic"), .count = 4 },
+        .{ .name = @constCast("openai"), .count = 15 },
+    };
     var projection: ModelMenuProjection = .{
         .active = true,
         .load_state = .ready,
         .items = &items,
+        .provider_tabs = &tabs,
         .catalog_state = .{ .access_level = .authenticated, .source = .ai_gateway_api_key },
     };
     const budget: u16 = 22;
@@ -1001,7 +899,7 @@ test "model menu holds its height while a query or a provider tab narrows it" {
     projection.query = "";
     projection.token_pass = true;
     const grouped = menuRowCount(projection, 120, 40);
-    projection.provider_index = @backingInt(model_cache_runtime.ModelProviderFilter.anthropic);
+    projection.provider_index = 1;
     try std.testing.expectEqual(grouped, menuRowCount(projection, 120, 40));
     for (0..grouped) |index| {
         var row = try composeModelMenuRow(alloc, projection, @intCast(index), 120, grouped);
@@ -1069,7 +967,7 @@ test "model menu status follows provenance and retryable failure precedence" {
     }
 }
 
-test "model menu header shows one tab per connection in the catalog" {
+test "model menu header names the active connection tab" {
     const alloc = std.testing.allocator;
     const items = [_]model_cache_runtime.ModelMenuItem{
         .{ .id = @constCast("claude"), .provider = "anthropic", .capabilities = .{} },
@@ -1082,23 +980,32 @@ test "model menu header shows one tab per connection in the catalog" {
         .{ .name = @constCast("openai"), .count = 1 },
         .{ .name = @constCast("deepseek"), .count = 1 },
     };
-    const projection: ModelMenuProjection = .{
+    var projection: ModelMenuProjection = .{
         .active = true,
         .load_state = .ready,
         .items = &items,
         .provider_tabs = &tabs,
     };
+    const rows = menuRowCount(projection, 80, 3);
 
-    var header = try composeModelMenuRow(alloc, projection, 0, 80, 3);
-    defer header.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, header.items, "[All]") != null);
-    try std.testing.expect(std.mem.find(u8, header.items, "anthropic") != null);
-    try std.testing.expect(std.mem.find(u8, header.items, "openai") != null);
-    try std.testing.expect(std.mem.find(u8, header.items, "deepseek") != null);
-    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(header.items) <= 80);
+    var all_header = try composeModelMenuRow(alloc, projection, 0, 80, rows);
+    defer all_header.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, all_header.items, "models") != null);
+    try std.testing.expect(std.mem.find(u8, all_header.items, "< All >") != null);
+
+    projection.provider_index = 1;
+    var anthropic_header = try composeModelMenuRow(alloc, projection, 0, 80, rows);
+    defer anthropic_header.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, anthropic_header.items, "< anthropic >") != null);
+
+    projection.provider_index = 3;
+    var deepseek_header = try composeModelMenuRow(alloc, projection, 0, 80, rows);
+    defer deepseek_header.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, deepseek_header.items, "< deepseek >") != null);
+    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(deepseek_header.items) <= 80);
 }
 
-test "model menu header draws no tabs when one connection is the whole list" {
+test "model menu header still names the All tab for one connection" {
     const alloc = std.testing.allocator;
     const items = [_]model_cache_runtime.ModelMenuItem{
         .{ .id = @constCast("gpt-5.6-sol"), .provider = "gateway", .capabilities = .{} },
@@ -1117,9 +1024,10 @@ test "model menu header draws no tabs when one connection is the whole list" {
 
     var header = try composeModelMenuRow(alloc, projection, 0, 120, 3);
     defer header.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, header.items, "Models 2") != null);
-    // One connection has nothing to switch to, so no tab is drawn at all.
-    try std.testing.expect(std.mem.find(u8, header.items, "[All]") == null);
+    try std.testing.expect(std.mem.find(u8, header.items, "models") != null);
+    // The shared title row always names the active tab, even when All is the
+    // only tab; Tab still has nowhere to go.
+    try std.testing.expect(std.mem.find(u8, header.items, "< All >") != null);
     try std.testing.expect(std.mem.find(u8, header.items, "gateway") == null);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(header.items) <= 120);
 }
@@ -1215,7 +1123,7 @@ test "model menu keeps only compact facts beside the model" {
 
     var title = try composeModelMenuRow(alloc, projection, 2, 100, rows);
     defer title.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, title.items, "anthropic/claude-opus-4.8") != null);
+    try std.testing.expect(std.mem.find(u8, title.items, "claude-opus-4.8") != null);
     try std.testing.expect(std.mem.find(u8, title.items, "1M context   128K output   Fast mode") != null);
     try std.testing.expect(std.mem.find(u8, title.items, "Anthropic") == null);
     try std.testing.expect(std.mem.find(u8, title.items, "Current") == null);

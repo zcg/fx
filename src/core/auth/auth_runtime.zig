@@ -2482,6 +2482,10 @@ pub const PickerView = struct {
     sign_in_code_mask_count: usize = 0,
     api_key_mask_count: usize = 0,
     api_key_inline: bool = false,
+    api_key_target: ApiKeyTarget = .gateway,
+    api_key_backend_label: []const u8 = credentials.stored_key_backend_label,
+    google_plan_label: []const u8 = "",
+    google_plan_current_label: []const u8 = "",
     /// The names of the profile's configured providers, in the order the picker
     /// offers them after the built-in ones. Borrowed from the profile runtime.
     configured_providers: []const []const u8 = &.{},
@@ -2490,6 +2494,45 @@ pub const PickerView = struct {
 
     pub fn activeSourceLabel(self: PickerView) []const u8 {
         return sourceLabelOrMissing(self.active_source);
+    }
+
+    pub fn googlePlanLabel(self: PickerView) []const u8 {
+        if (!self.available_sources.contains(.google_subscription)) {
+            return "Sign in with Google (AI Ultra)";
+        }
+        return if (self.google_plan_label.len > 0) self.google_plan_label else "Google AI Ultra plan";
+    }
+
+    pub fn googlePlanCurrentLabel(self: PickerView) []const u8 {
+        if (!self.available_sources.contains(.google_subscription)) {
+            return "Sign in with Google (AI Ultra)";
+        }
+        return if (self.google_plan_current_label.len > 0) self.google_plan_current_label else "Google AI Ultra plan · current";
+    }
+
+    pub fn selectedDetailLines(self: PickerView) []const []const u8 {
+        if (self.stage == .connections and
+            self.available_sources.contains(.google_subscription) and
+            self.selected_choice != null and
+            self.selected_choice.?.eql(.{ .action = .google_login }))
+        {
+            return &google_plan_linked_details;
+        }
+        return &.{};
+    }
+
+    pub fn methodDetailLines(
+        self: PickerView,
+        provider: model_provider.ProviderId,
+        method_slug: []const u8,
+    ) []const []const u8 {
+        if (provider == .google and
+            std.ascii.eqlIgnoreCase(method_slug, "plan") and
+            self.available_sources.contains(.google_subscription))
+        {
+            return &google_plan_linked_details;
+        }
+        return &.{};
     }
 
     /// The choice for a configured provider at `index`, or null when the index
@@ -3111,7 +3154,7 @@ pub const Runtime = struct {
         auth_mode: credentials.AuthMode,
     ) void {
         comptime {
-            if (@typeInfo(Self).@"struct".field_names.len != 40) {
+            if (@typeInfo(Self).@"struct".field_names.len != 47) {
                 @compileError("update Runtime.initInto for the changed field set");
             }
         }
@@ -3762,6 +3805,13 @@ pub const Runtime = struct {
             .sign_in_code_mask_count = @min(self.sign_in_code_input.items.len, max_manual_code_mask_glyphs),
             .api_key_mask_count = self.apiKeyMaskCount(),
             .api_key_inline = self.api_key_inline,
+            .api_key_target = self.api_key_target,
+            .api_key_backend_label = if (self.api_key_target == .google)
+                gemini_api_key.backendLabel()
+            else
+                credentials.stored_key_backend_label,
+            .google_plan_label = self.google_plan_label_buf[0..self.google_plan_label_len],
+            .google_plan_current_label = self.google_plan_current_label_buf[0..self.google_plan_current_label_len],
             .configured_providers = self.configured_provider_names.items,
             .add_provider = if (self.add_provider_draft) |*draft|
                 AddProviderProjection{

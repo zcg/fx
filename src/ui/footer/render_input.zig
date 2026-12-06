@@ -82,6 +82,8 @@ pub const ModelMenuProjection = struct {
     load_state: model_cache_runtime.ModelMenuLoadState = .loading,
     catalog_state: model_cache_runtime.ModelMenuCatalogState = .{},
     items: []const model_cache_runtime.ModelMenuItem = &.{},
+    /// Whether catalog display names replace the ids in the rows.
+    shows_display_names: bool = false,
     /// The tabs the menu offers, borrowed from the menu's own list.
     provider_tabs: []const model_cache_runtime.ProviderTab = &.{},
     provider_index: usize = 0,
@@ -449,6 +451,7 @@ pub fn modelMenuProjection(cache: *const model_cache_runtime.Runtime) ModelMenuP
         .load_state = cache.menu.load_state,
         .catalog_state = cache.menu.catalog_state,
         .items = cache.menu.items.items,
+        .shows_display_names = cache.menu.shows_display_names,
         .provider_tabs = cache.menu.provider_tabs.items,
         .provider_index = cache.menu.provider_index,
         .selected_index = cache.menu.selected_index,

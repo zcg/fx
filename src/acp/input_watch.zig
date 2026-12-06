@@ -12,6 +12,10 @@ const jsonrpc = @import("jsonrpc.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
 
+/// A descriptor value that names nothing. POSIX uses -1; a Windows descriptor
+/// is a handle, so the value is an invalid handle nothing dereferences.
+const no_fd: std.posix.fd_t = if (builtin.target.os.tag == .windows) @ptrFromInt(std.math.maxInt(usize)) else -1;
+
 const Allocator = std.mem.Allocator;
 
 pub const Watch = struct {
@@ -28,7 +32,7 @@ pub const Watch = struct {
     /// The task that runs `run`, from `start` until `stop` awaits it.
     task: ?std.Io.Future(void) = null,
     /// `stop` writes to it to wake the task.
-    stop_pipe: [2]std.posix.fd_t = .{ -1, -1 },
+    stop_pipe: [2]std.posix.fd_t = .{ no_fd, no_fd },
 
     /// Starts the task. The watch must stay where it is until `stop`. After
     /// the end of the input it only sets the flag. A reader that reads
@@ -42,6 +46,10 @@ pub const Watch = struct {
             return;
         }
         if (comptime builtin.single_threaded) return;
+        // The wake pipe is what lets the thread end a `poll` on the input, and
+        // a Windows console is a handle rather than a descriptor `poll` takes:
+        // the reader's own cancel checks, which run on each read, remain.
+        if (comptime builtin.target.os.tag == .windows) return;
         if (reader.fd == null) return;
         self.stop_pipe = std.Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch |err| {
             debug_trace.logf("acp", "input watch not started err={s}", .{@errorName(err)});
@@ -58,16 +66,16 @@ pub const Watch = struct {
     pub fn stop(self: *Watch) void {
         const task = if (self.task) |*task| task else return;
         const byte = [1]u8{0};
-        _ = std.c.write(self.stop_pipe[1], &byte, 1);
+        io_mod.writeFd(self.stop_pipe[1], &byte) catch {};
         task.await(io_mod.getIo());
         self.task = null;
         self.closeStopPipe();
     }
 
     fn closeStopPipe(self: *Watch) void {
-        _ = std.c.close(self.stop_pipe[0]);
-        _ = std.c.close(self.stop_pipe[1]);
-        self.stop_pipe = .{ -1, -1 };
+        io_mod.closeFd(self.stop_pipe[0]);
+        io_mod.closeFd(self.stop_pipe[1]);
+        self.stop_pipe = .{ no_fd, no_fd };
     }
 
     /// Reads until the input ends, a line cancels the request, the read ahead
@@ -174,6 +182,7 @@ fn waitsInSession(alloc: Allocator, request: *const jsonrpc.Message, session_id:
 }
 
 test "a $/cancel_request ends the wait of the request it names, and only that one" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var numbered = try jsonrpc.parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/new\",\"params\":{}}");
     defer jsonrpc.freeMessage(alloc, &numbered);
@@ -247,8 +256,8 @@ const PipeInput = struct {
 
     fn deinit(self: *PipeInput) void {
         self.reader.deinit();
-        _ = std.c.close(self.fds[0]);
-        if (self.fds[1] >= 0) _ = std.c.close(self.fds[1]);
+        io_mod.closeFd(self.fds[0]);
+        if (self.fds[1] >= 0) io_mod.closeFd(self.fds[1]);
     }
 
     fn read(raw: ?*anyopaque, destination: []u8) usize {
@@ -290,12 +299,7 @@ const PipeInput = struct {
 
     /// Blocks while the pipe is full, until a reader takes enough.
     fn send(self: *PipeInput, bytes: []const u8) !void {
-        var rest = bytes;
-        while (rest.len > 0) {
-            const written = std.c.write(self.fds[1], rest.ptr, rest.len);
-            if (written <= 0) return error.TestUnexpectedResult;
-            rest = rest[@intCast(written)..];
-        }
+        io_mod.writeFd(self.fds[1], bytes) catch return error.TestUnexpectedResult;
     }
 
     fn end(self: *PipeInput) void {
@@ -324,6 +328,7 @@ fn awaitOwnEnd(watch: *Watch) void {
 }
 
 test "the end of the input ends the wait, and the reader still returns each line read during it" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var input: PipeInput = undefined;
@@ -357,6 +362,7 @@ test "the end of the input ends the wait, and the reader still returns each line
 }
 
 test "an input that cannot be polled stops the watch before it reads, and the reader takes the input after the wait" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var input: PipeInput = undefined;
@@ -382,6 +388,7 @@ test "an input that cannot be polled stops the watch before it reads, and the re
 }
 
 test "a cancel ends the wait, also one the reader read with the request" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const cancel = "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{\"requestId\":2}}";
@@ -416,6 +423,7 @@ test "a cancel ends the wait, also one the reader read with the request" {
 }
 
 test "stop keeps the lines the watch read for the reader" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var input: PipeInput = undefined;
@@ -443,6 +451,7 @@ test "stop keeps the lines the watch read for the reader" {
 }
 
 test "stop ends a watch that read nothing and leaves the input to the reader" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var input: PipeInput = undefined;
@@ -463,6 +472,7 @@ test "stop ends a watch that read nothing and leaves the input to the reader" {
 }
 
 test "stop returns only once the watch's task has ended, also when the task is inside a read" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var input: PipeInput = undefined;
@@ -554,6 +564,7 @@ const CountingIo = struct {
 };
 
 test "the watch runs as a task of the Io, and stop awaits it" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var counting = CountingIo.install(.{});
@@ -593,6 +604,7 @@ fn openFileDescriptorCount() !usize {
 }
 
 test "an Io that cannot start the watch's task leaves no task and no open pipe, and stop does nothing" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -661,6 +673,7 @@ fn expectTestLines(input: *PipeInput, alloc: Allocator, count: usize) !void {
 }
 
 test "a cancel behind more than 64 KiB of other lines still ends the wait, and the reader takes every line" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const cancel = "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{\"requestId\":2}}";
@@ -702,6 +715,7 @@ fn sendThenEnd(input: *PipeInput, bytes: []const u8, last: []const u8) void {
 }
 
 test "past the read ahead's limit the watch stops reading, and the reader takes every line itself" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (builtin.single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const cancel = "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel_request\",\"params\":{\"requestId\":2}}";

@@ -1625,7 +1625,8 @@ pub fn CompletionRuntime(comptime App: type) type {
         }
 
         fn beginModelPickerOptions(app: *App, agent: *AppAgent, model: []const u8) !void {
-            const capabilities = pickerCapabilities(app, model);
+            const raw = model_capabilities.resolveForApp(App, app, model);
+            const capabilities = pickerCapabilitiesFrom(model, raw);
             const supports_effort = model_capabilities.reasoningEffortOptionCount(capabilities) > 0;
             const supports_fast = capabilities.supports_fast_mode;
             const supports_ultrafast = capabilities.supports_ultrafast_mode;
@@ -1808,6 +1809,27 @@ pub fn CompletionRuntime(comptime App: type) type {
         fn exactEffortCompletion(app: *App, model: ?[]const u8, raw_query: []const u8) ?types.ReasoningEffort {
             const capabilities = model_capabilities.resolveForApp(App, app, model orelse return null);
             if (model_capabilities.reasoningEffortOptionCount(capabilities) == 0) return null;
+            const query = std.mem.trim(u8, raw_query, " \t");
+            const effort = types.ReasoningEffort.parseDisplayLabel(query) orelse return null;
+            if (!model_capabilities.reasoningEffortSupported(capabilities, effort)) return null;
+            return effort;
+        }
+
+        /// The levels `capabilities` offers that match `query`.
+        fn effortCompletionValuesFrom(
+            capabilities: model_capabilities.Capabilities,
+            query: []const u8,
+            out: *[types.ReasoningEffort.max_options + 1]types.ReasoningEffort,
+        ) usize {
+            const count = model_capabilities.reasoningEffortOptionCount(capabilities);
+            var efforts: [effort_menu.max_options]types.ReasoningEffort = undefined;
+            for (efforts[0..count], 0..) |*effort, i| effort.* = model_capabilities.reasoningEffortAtIndex(capabilities, i);
+            return effort_menu.filterLevels(efforts[0..count], query, out);
+        }
+
+        /// The level the query names exactly, when `capabilities` offers it.
+        fn exactEffortCompletionFrom(capabilities: model_capabilities.Capabilities, raw_query: []const u8) ?types.ReasoningEffort {
+            if (capabilities.reasoning_efforts.len == 0) return null;
             const query = std.mem.trim(u8, raw_query, " \t");
             const effort = types.ReasoningEffort.parseDisplayLabel(query) orelse return null;
             if (!model_capabilities.reasoningEffortSupported(capabilities, effort)) return null;

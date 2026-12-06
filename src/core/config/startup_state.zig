@@ -70,6 +70,15 @@ pub const StartupState = struct {
     yolo_acknowledged: bool = false,
     permission_rules: types.PermissionRuleSet = .{},
     agent_step_limit: usize,
+    /// The bound a subagent turn gets. A configured `max_agent_steps` wins;
+    /// otherwise children stay finite even though main does not.
+    subagent_agent_step_limit: usize = agent_steps.default_subagent_max_agent_steps,
+    /// How many subagents main may run at once, 0 to 16; how deep the tree
+    /// may go is `subagent_max_depth`, and a host beyond it starts none.
+    subagent_max_children: usize = agent_steps.default_subagent_max_children,
+    /// How many levels of subagents a session may run below main, 0 to 2.
+    /// Depth 1 (the default) means a child cannot start one of its own.
+    subagent_max_depth: usize = agent_steps.default_subagent_max_depth,
     max_tool_result_bytes: usize = tool_result_limits.default_max_tool_result_bytes,
     auto_compact_percent: u8 = compactor.default_percent,
     context_limits: config_runtime.context_limits.Values = .{},
@@ -86,9 +95,11 @@ pub const StartupState = struct {
     fast_mode_source: config_runtime.ConfigSource = .compiled_default,
     slash_menu_categories: bool = true,
     collapse_tool_calls: bool = false,
+    show_full_commands: bool = true,
     auto_upgrade: bool = true,
     rex_resume_rule: bool = true,
     update_channel: update_target.Channel = .stable,
+    startup_scrollback: bool = true,
     prompt_history_enabled: bool = true,
     prompt_history_store_allowed: bool = true,
     config_diagnostics: []config_runtime.ConfigDiagnostic = &.{},
@@ -104,6 +115,9 @@ pub const StartupState = struct {
     /// Resolved review-model override for automatic permission review. Owned;
     /// empty keeps the reviewer's compiled default.
     review_model: []u8 = &.{},
+    /// The level the review model is asked for; `.auto` leaves it to that
+    /// model.
+    review_effort: types.ReasoningEffort = .auto,
     first_call_tool_choice: types.ToolChoice = .auto,
     statusline_context: bool = false,
     statusline_session: bool = false,
@@ -369,6 +383,13 @@ pub const StartupStatus = struct {
     auth: auth_runtime.StatusSnapshot = .{},
     permission_mode: PermissionMode,
     agent_step_limit: usize,
+    /// The bound a subagent turn gets. A configured `max_agent_steps` wins;
+    /// otherwise children stay finite even though main does not.
+    subagent_agent_step_limit: usize = agent_steps.default_subagent_max_agent_steps,
+    /// How many subagents a session may run at once, and how deep its tree
+    /// may go (`subagent_max_depth`; a host beyond it starts none).
+    subagent_max_children: usize = agent_steps.default_subagent_max_children,
+    subagent_max_depth: usize = agent_steps.default_subagent_max_depth,
     update_channel: update_target.Channel = .stable,
     config_diagnostics: []config_runtime.ConfigDiagnostic = &.{},
     /// Resolved `experimental.hooks`; `fx status` and `fx doctor` report the hooks state with it.

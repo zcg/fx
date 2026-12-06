@@ -506,6 +506,18 @@ fn authPickerInteractionHint(view: auth_runtime.PickerView, width: u16) ?[]const
         "enter  tab  esc",
         "enter tab esc",
     };
+    const google_browser_variants = [_][]const u8{
+        "enter reopens browser · tab pastes URL · esc cancels",
+        "enter browser  tab paste url  esc cancels",
+        "enter  tab  esc",
+        "enter tab esc",
+    };
+    const google_manual_variants = [_][]const u8{
+        "enter submits URL · tab returns to browser · esc cancels",
+        "enter submits  tab browser  esc cancels",
+        "enter  tab  esc",
+        "enter tab esc",
+    };
     const add_provider_variants: []const []const u8 = &.{
         "enter continues     esc cancels",
         "enter  esc",
@@ -523,6 +535,10 @@ fn authPickerInteractionHint(view: auth_runtime.PickerView, width: u16) ?[]const
                 &grok_manual_variants
             else
                 &grok_browser_variants,
+            .google_subscription => if (view.sign_in_code_visible)
+                &google_manual_variants
+            else
+                &google_browser_variants,
             else => return null,
         },
         .api_key => return null,

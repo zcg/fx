@@ -69,7 +69,6 @@ test {
     _ = @import("core/agent/runtime/request_image_budget.zig");
     _ = @import("core/agent/runtime/request_recovery.zig");
     _ = @import("core/agent/runtime/resend_strategy.zig");
-    _ = @import("core/agent/runtime/response_language.zig");
     _ = @import("core/agent/runtime/runtime_context.zig");
     _ = @import("core/agent/runtime/session_callbacks.zig");
     _ = @import("core/agent/runtime/telemetry.zig");

@@ -7,6 +7,7 @@
 //! `tests/tla/usage/UsageModel.tla`.
 
 const std = @import("std");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const io_mod = @import("../core/shared/io.zig");
 const report = @import("report.zig");
 const codex = @import("codex.zig");

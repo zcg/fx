@@ -1,9 +1,11 @@
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const request_fragment = @import("request_fragment.zig");
+const mod_program = @import("../shared/mod_program.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
+const durable_model = @import("../shared/durable_model.zig");
 const Allocator = std.mem.Allocator;
 
 pub const max_providers = 32;
@@ -19,6 +21,9 @@ const max_headers = 16;
 const max_header_name_bytes = 64;
 /// The longest an environment variable's name may be.
 const max_env_bytes = 128;
+/// A command-auth helper's argv: sixteen arguments of at most 1 KiB each.
+const max_command_args = 16;
+const max_command_arg_bytes = 1024;
 /// One day: longer than any wait a person sits through, and it keeps every
 /// bound far from overflow.
 pub const max_timeout_ms = 24 * 60 * 60 * 1000;
@@ -216,6 +221,10 @@ pub const Definition = struct {
     /// is fetched and cached; the declared metadata then supplies the fields the
     /// listing does not carry.
     model_listing: ModelListing = .listed,
+    /// Helper working folder when this connection came from a mod (`<mods>/<name>`).
+    working_dir: ?[]const u8 = null,
+    /// Installed mod name when this connection came from a mod; null for settings.json.
+    mod_name: ?[]const u8 = null,
 
     /// Caller owns the returned URL. base_url is already a validated API prefix.
     pub fn chat_url(self: Definition, alloc: Allocator) Allocator.Error![]u8 {
@@ -266,6 +275,17 @@ pub const Definition = struct {
         hash_part(&hash, @tagName(self.protocol));
         hash_part(&hash, self.base_url);
         hash_part(&hash, @tagName(self.auth));
+        switch (self.auth) {
+            .none => {},
+            .bearer => |env| hash_part(&hash, env),
+            .command => |argv| {
+                var count: [4]u8 = undefined;
+                std.mem.writeInt(u32, &count, @intCast(argv.len), .little);
+                hash.update(&count);
+                for (argv) |arg| hash_part(&hash, arg);
+            },
+        }
+        if (self.working_dir) |dir| hash_part(&hash, dir);
         return hash.finalResult();
     }
 };
@@ -590,11 +610,14 @@ fn parse_definition(owned: Allocator, id: []const u8, value: std.json.Value, at:
         .model_defaults = model_defaults,
         .model_metadata = model_metadata,
         .model_listing = listing,
+        .working_dir = if (mod_source) |src| try owned.dupe(u8, src.dir) else null,
+        .mod_name = if (mod_source) |src| try owned.dupe(u8, src.name) else null,
     };
 }
 
-fn parse_auth(value: std.json.Value, at: ?*FailurePath) ParseError!Auth {
-    try check_fields(value, &.{ "type", "env" }, at);
+/// `owned` is the registry's arena; the returned slices live there.
+fn parse_auth(owned: Allocator, value: std.json.Value, at: ?*FailurePath, mod_dir: ?[]const u8) ParseError!Auth {
+    try check_fields(value, &.{ "type", "env", "command" }, at);
     const kind = try required(value, "type");
     if (kind != .string) return error.InvalidAuth;
     if (std.mem.eql(u8, kind.string, "none")) {

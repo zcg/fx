@@ -6,9 +6,11 @@ const settings_store = @import("../config/settings_store.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const host = @import("../hosts/host.zig");
 const configured_provider_key = @import("../auth/configured_provider_key.zig");
+const configured_provider = @import("../config/configured_provider.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const host_target = @import("../hosts/target.zig");
 const io_mod = @import("../shared/io.zig");
+const profile_paths = @import("../shared/profile_paths.zig");
 const credentials = @import("../auth/credentials.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const sign_in_trace = @import("../auth/sign_in_trace.zig");
@@ -494,6 +496,7 @@ pub fn Runtime(comptime App: type) type {
                     .tone = .warning,
                     .body = switch (provider) {
                         .gateway => credentials.missing_interactive_credential_message,
+                        .google => credentials.missing_google_credential_message,
                         .codex => credentials.missing_chatgpt_interactive_credential_message,
                         .grok => credentials.missing_grok_interactive_credential_message,
                         .configured => "Configured provider authentication is unavailable. Set its API key in /provider or settings.json.",
@@ -1860,7 +1863,7 @@ pub fn Runtime(comptime App: type) type {
 
             const candidate = model_provider.parse(name) orelse return error.InvalidProviderName;
             const target = try candidate.bind(app.provider_selection.definitions);
-            try startProviderSwitch(app, agent, target, false, .after_setup, null);
+            try startProviderSwitch(app, agent, target, false, .after_setup, null, null);
         }
 
         /// Polled from the event loop so a save that blocks on a locked key store
@@ -2101,6 +2104,44 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
+        pub fn beginGoogleSignInForProviderPicker(app: *App, agent: *AppAgent) !void {
+            return beginGoogleSignIn(app, agent);
+        }
+
+        fn beginGoogleSignIn(app: *App, agent: *AppAgent) !void {
+            if (comptime provider_runtime.supported(App)) {
+                if (!renewsWaitingRequest(app, agent, .google)) {
+                    const decision = decideProviderSwitch(.{
+                        .current = provider_runtime.providerOf(app, agent),
+                        .target = .google,
+                        .target_credential_ready = false,
+                        .intent = .post_oauth,
+                        .stream_active = agent.stream.active,
+                        .queued_prompts = agent.worker.queuedPromptCount(),
+                    });
+                    if (decision == .busy) {
+                        try app.writeDomainNotice(.{
+                            .topic = "auth",
+                            .tone = .warning,
+                            .body = "Google sign-in is unavailable until active and queued work finishes.",
+                        }, true);
+                        return;
+                    }
+                }
+            }
+            try app.flushBeforeBlockingExternalWork();
+            const started = app.auth.openGoogleSignInPickerFromRoot(app.alloc);
+            if (started catch |err| {
+                cancelPromptRetryAfterAuth(app, agent);
+                debug_trace.logf("auth", "Google login failed err={s}", .{@errorName(err)});
+                try writeLoginError(app, .google_subscription, err);
+                return;
+            }) {
+                app.shell.render_requests.request(.footer);
+                if (io_mod.getenv("FX_NO_OPEN_BROWSER") == null) try openSignInBrowser(app);
+            }
+        }
+
         fn beginGrokSignIn(app: *App, agent: *AppAgent) !void {
             if (comptime provider_runtime.supported(App)) {
                 if (!renewsWaitingRequest(app, agent, .grok)) {
@@ -2183,7 +2224,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn switchProviderModel(app: *App, agent: *AppAgent, target: model_provider.ProviderId, model: []const u8) !void {
-            try startProviderSwitchToModel(app, agent, target, false, .manual, null, model);
+            try startProviderSwitchToModel(app, agent, target, false, .manual, null, model, null);
         }
 
         fn startProviderSwitch(
@@ -2195,7 +2236,7 @@ pub fn Runtime(comptime App: type) type {
             fallback: ?model_provider.ProviderId,
             explicit_preferred_source: ?credentials.Source,
         ) !void {
-            try startProviderSwitchToModel(app, agent, target, allow_login, intent, fallback, null);
+            try startProviderSwitchToModel(app, agent, target, allow_login, intent, fallback, null, explicit_preferred_source);
         }
 
         fn startProviderSwitchToModel(
@@ -2206,6 +2247,7 @@ pub fn Runtime(comptime App: type) type {
             intent: ProviderSwitchIntent,
             fallback: ?model_provider.ProviderId,
             selected_model: ?[]const u8,
+            explicit_preferred_source: ?credentials.Source,
         ) !void {
             if (comptime !provider_runtime.supported(App) or
                 !@hasDecl(App, "providerCatalog") or
@@ -2276,7 +2318,14 @@ pub fn Runtime(comptime App: type) type {
                 .intent = .{ .provider = .{ .target = target, .allow_login = allow_login, .origin = intent, .fallback = fallback } },
                 .catalog_provider = catalog_provider,
                 .models_path = app.model_cache.models_path,
-                .preferred_source = if (target == .gateway) settings.credential_source else null,
+                .preferred_source = if (explicit_preferred_source) |source|
+                    source
+                else if (target == .google and intent == .post_oauth)
+                    .google_subscription
+                else if ((target == .gateway or target == .google) and model_provider.authorizesCredential(target, settings.credential_source))
+                    settings.credential_source
+                else
+                    null,
                 .primary_model = selected_model orelse if (intent == .post_oauth and provider_runtime.providerOf(app, agent).eql(target)) provider_runtime.modelOf(app, agent) else null,
                 .preferred_model = if (intent == .post_oauth) settings.models.get(target) else io_mod.getenv("FX_MODEL") orelse settings.models.get(target),
             });
@@ -2674,8 +2723,8 @@ pub fn Runtime(comptime App: type) type {
                 return false;
             }
 
-            app.model_cache.adoptOwnedCatalog(access, target, &catalog);
-            app.provider_selection.adoptOwned(target, &owned_model);
+            app.model_cache.adoptOwnedCatalog(access, &catalog, false, target);
+            app.provider_selection.adoptOwned(target, @constCast(&owned_model));
             if (credential) |*value| _ = app.auth.adoptCredential(app.alloc, value);
 
             const body = try app.alloc.print(

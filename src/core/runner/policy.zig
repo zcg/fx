@@ -602,7 +602,11 @@ fn programProblem(arena: Allocator, path_env: ?[]const u8, program: []const u8) 
 
 fn isExecutableFile(path: []const u8) bool {
     const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{}) catch return false;
-    return stat.kind == .file and stat.permissions.toMode() & 0o111 != 0;
+    if (stat.kind != .file) return false;
+    // Windows has no executable bit: a regular file is run by its extension or
+    // its association, so this search cannot rule one out on the mode.
+    if (comptime !io_mod.modeIsEnforced) return true;
+    return stat.permissions.toMode() & 0o111 != 0;
 }
 
 fn invalid(self: *Policy, arena: Allocator, comptime format: []const u8, args: anytype) Allocator.Error!void {

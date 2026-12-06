@@ -62,7 +62,6 @@ const shimmer_runtime = @import("../../ui/transcript/shimmer_runtime.zig");
 const vt_emulator = @import("../terminal/engine.zig");
 const transcript_painter = @import("../../ui/transcript/painter.zig");
 const resume_projection = @import("../../ui/transcript/resume_projection.zig");
-const transcript_io = @import("../../ui/transcript/io.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const ui_render = @import("../../ui/render.zig");
 const shared_theme = @import("../shared/theme.zig");

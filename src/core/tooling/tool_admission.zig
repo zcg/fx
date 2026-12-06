@@ -1875,6 +1875,8 @@ fn requestPermissionOutcomeResolved(
         try formatVisionPathPermissionLabel(arena, authority)
     else
         null;
+    // A PreToolUse hook's answer for this call; `none` when no hook answered.
+    const hook_permission = hookPermissionOf(input);
     // A vision path follows the same rule as a file tool's path: a rule that
     // allows in-scope paths does not allow one outside the workspace, so a
     // vision call cannot read an outside image while every file tool is limited
@@ -1906,12 +1908,14 @@ fn requestPermissionOutcomeResolved(
                     null,
                     vision_path_label,
                     .approval_required,
+                    null,
                 ),
                 vision_path_authority,
             );
         }
     }
-    if (permission_mode == .yolo) {
+    // Full access approves without asking, unless a hook asks for a person.
+    if (permission_mode == .yolo and hook_permission != .ask) {
         return bindVisionPathExecutionAuthority(try permissionOutcomeForDecision(
             input,
             arena,

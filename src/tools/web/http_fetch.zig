@@ -1,9 +1,15 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
+const close_latch = @import("../../core/shared/close_latch.zig");
 const net_connect = @import("../../core/shared/net_connect.zig");
+const open_job = @import("../../core/shared/open_job.zig");
 const select_watch = @import("../../core/shared/select_watch.zig");
+const tls_roots = @import("../../core/shared/tls_roots.zig");
+const http_decompress = @import("../../core/shared/http_decompress.zig");
+const test_markers = @import("../../core/shared/test_markers.zig");
 const url_policy = @import("url_policy.zig");
 
 const Allocator = std.mem.Allocator;

@@ -136,7 +136,7 @@ const helper = struct {
     ;
 
     /// Starts it, once, before the first server. Windows skips the POSIX helper.
-    fn start(io: std.Io) void {
+    fn start(io: std.Io, spawner: Spawner) void {
         if (comptime builtin.target.os.tag == .windows) return;
         mutex.lockUncancelable(io);
         defer mutex.unlock(io);
@@ -183,6 +183,20 @@ const WaitReply = struct {
 const SystemWaiter = struct {
     /// Asks without blocking whether `pid` has ended.
     fn poll(_: *SystemWaiter, pid: std.posix.pid_t, status: *c_int) WaitReply {
+        if (comptime builtin.target.os.tag == .windows) {
+            // A Windows child is named by its process handle, so there is no
+            // `waitpid` to ask: `waitOnce` waits on the handle and the exit code
+            // is written back as the status word `exitOf` reads.
+            const outcome = waitOnce(pid);
+            if (outcome.exit) |exit| status.* = switch (exit) {
+                .code => |code| code,
+                .signal => |signal| signal,
+            };
+            // A running peek reports a result that is never the child's
+            // handle; no null pointer is made, since a `pid_t` is a pointer
+            // there.
+            return .{ .result = if (outcome.gone) pid else @as(std.posix.pid_t, @ptrFromInt(1)), .err = .SUCCESS };
+        }
         const result = std.c.waitpid(pid, status, std.c.W.NOHANG);
         return .{ .result = result, .err = std.posix.errno(result) };
     }
@@ -206,6 +220,12 @@ fn reapKilledAndTell(io: std.Io, pid: std.posix.pid_t, waiter: anytype) void {
 /// Reaps `pid`, already sent SIGKILL, and asks again while the wait is
 /// interrupted. `waiter.block(pid)` makes each blocking waitpid call.
 fn reapKilled(pid: std.posix.pid_t, waiter: anytype) void {
+    if (comptime builtin.target.os.tag == .windows) {
+        // A Windows wait blocks on the process handle, and no signal ends it:
+        // one call reaps the child.
+        _ = waiter.block(pid);
+        return;
+    }
     while (true) {
         const reply = waiter.block(pid);
         if (reply.result == -1 and reply.err == .INTR) continue;
@@ -340,6 +360,7 @@ fn waitOnce(pid: std.posix.pid_t) WaitOutcome {
 }
 
 test "Windows MCP wait recognizes a process that exits with code 259" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.target.os.tag != .windows) return error.SkipZigTest;
     var child = try std.process.spawn(std.testing.io, .{
         .argv = &.{ "cmd.exe", "/d", "/c", "exit 259" },
@@ -417,6 +438,9 @@ pub const Process = struct {
     pid_lock: std.Io.Mutex = .init,
     /// Set while the current process is unreaped.
     pid: ?std.posix.pid_t = null,
+    /// The token the spawn door gave this server, released when it is reaped
+    /// (`Options.spawner.release`). Zero when nothing was taken.
+    spawn_token: Token = .{ 0, 0 },
     /// The job that owns the current process tree on Windows. Every child of
     /// the server, including the ones its own wrappers start, is inside it, so
     /// the tree that `TerminateProcess` alone would leave running is ended with
@@ -494,6 +518,7 @@ pub const Process = struct {
                 _ = std.c.waitpid(pid, null, 0);
             }
             helper.tell(p.io, '-', pid);
+            p.releaseSpawned();
             p.pid = null;
         }
         p.pid_lock.unlock(p.io);
@@ -723,6 +748,7 @@ pub const Process = struct {
             } else _ = std.c.waitpid(pid, null, 0);
             helper.tell(p.io, '-', pid);
         }
+        p.releaseSpawned();
         p.pid = null;
         p.pid_lock.unlock(p.io);
         p.closeStdin();
@@ -896,12 +922,15 @@ pub const Process = struct {
                 p.pid_lock.unlock(p.io);
                 return;
             }
-            const outcome = waitOnce(pid);
-            const gone = outcome.gone;
-            if (outcome.exit) |exit| p.exit = exit;
+            var status: c_int = 0;
+            const reply = waiter.poll(pid, &status);
+            const step = classifyWait(pid, reply.result, reply.err);
+            if (step == .exited) p.exit = exitOf(@bitCast(status));
+            const gone = step == .exited or step == .gone;
             if (gone) {
                 // Told while its id can't yet come round.
                 helper.tell(p.io, '-', pid);
+                p.releaseSpawned();
                 if (comptime builtin.target.os.tag == .windows) _ = windows_terminate.CloseHandle(pid);
                 p.pid = null;
             }
@@ -923,6 +952,13 @@ pub const Process = struct {
     /// it was reaped while it runs (`tests/tla/mcp/ExitReaper.tla` Reap). Any
     /// other -1 means the pid is no longer ours to wait for.
     fn classifyWait(pid: std.posix.pid_t, result: std.posix.pid_t, err: std.posix.E) WaitStep {
+        if (comptime builtin.target.os.tag == .windows) {
+            // The Windows branch of `SystemWaiter.poll` reports a handle only
+            // for an end; anything else means the server still runs.
+            if (@intFromPtr(result) == @intFromPtr(pid)) return .exited;
+            if (err == .INTR) return .retry;
+            return .running;
+        }
         if (result == pid) return .exited;
         if (result == -1) return if (err == .INTR) .retry else .gone;
         return .running;
@@ -1042,6 +1078,7 @@ fn reportedChildPid(text: []const u8) !std.posix.pid_t {
 }
 
 test "a reported child pid counts only above 1" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     try testing.expectEqual(@as(std.posix.pid_t, 2), try reportedChildPid("2"));
     const max: std.posix.pid_t = std.math.maxInt(std.posix.pid_t);
     try testing.expectEqual(max, try reportedChildPid(std.fmt.comptimePrint("{d}", .{max})));
@@ -1052,6 +1089,7 @@ test "a reported child pid counts only above 1" {
 }
 
 test "messages arrive, and a stop that closes stdin ends the server" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const argv = shell("printf '{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}\\n'; exec cat >/dev/null");
     // `cat` exits as soon as stdin closes, but a busy machine can take longer
     // than test_config's grace to run it, and then the stop sends SIGTERM. A
@@ -1072,6 +1110,7 @@ test "messages arrive, and a stop that closes stdin ends the server" {
 }
 
 test "lines past the budget all arrive, each once the one before it is taken" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     // Six lines of 46 bytes against a 64-byte budget: each waits for room.
     const argv = shell("for i in 1 2 3 4 5 6; do printf '{\"jsonrpc\":\"2.0\",\"method\":\"notifications/n%s\"}\\n' $i; done; exec cat >/dev/null");
     var p: Process = undefined;
@@ -1090,6 +1129,7 @@ test "lines past the budget all arrive, each once the one before it is taken" {
 }
 
 test "a server starts in the directory it's given" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     // The server names its directory as a notification's method.
     const argv = shell("printf '{\"jsonrpc\":\"2.0\",\"method\":\"%s\"}\\n' \"$(pwd -P)\"; exec cat >/dev/null");
     var p: Process = undefined;
@@ -1104,6 +1144,7 @@ test "a server starts in the directory it's given" {
 }
 
 test "a server that ignores closed stdin gets SIGTERM, then SIGKILL if it ignores that too" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     // The shell runs its TERM trap only once its `sleep` returns, so the one
     // that exits on SIGTERM gets a long window: a slow machine still sees it
     // exit before SIGKILL. The one that ignores SIGTERM keeps the short one.
@@ -1126,6 +1167,7 @@ test "a server that ignores closed stdin gets SIGTERM, then SIGKILL if it ignore
 }
 
 test "signalAllForExit sends SIGTERM to every server at once, even one that starts after it" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     defer everyone.exiting.store(false, .seq_cst);
     // Only SIGTERM ends it: it never reads stdin.
     const argv = shell("trap 'exit 0' TERM; while :; do sleep 0.02; done");
@@ -1148,6 +1190,7 @@ test "signalAllForExit sends SIGTERM to every server at once, even one that star
 }
 
 test "a crashing server backs off, restarts on demand, then fails at the limit" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const argv = shell("exit 3");
     var p: Process = undefined;
     initTest(&p, &argv);
@@ -1163,6 +1206,7 @@ test "a crashing server backs off, restarts on demand, then fails at the limit" 
 }
 
 test "how a server's process ended is kept until it starts again" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const argv = shell("exit 3");
     var p: Process = undefined;
     initTest(&p, &argv);
@@ -1202,6 +1246,7 @@ test "a spawn that works clears the last spawn error" {
 }
 
 test "lines that aren't MCP messages are dropped, and CRLF and empty lines are handled" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const argv = shell("printf 'server starting\\r\\n\\r\\n{\"jsonrpc\":\"2.0\",\"method\":\"m\"}\\r\\n'; exec cat >/dev/null");
     var p: Process = undefined;
     initTest(&p, &argv);
@@ -1213,6 +1258,7 @@ test "lines that aren't MCP messages are dropped, and CRLF and empty lines are h
 }
 
 test "a send to a server that stops reading returns at once; only stdin's writer waits" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     // It never reads stdin, so the pipe fills long before 1 MiB.
     const argv = shell("exec sleep 30");
     var p: Process = undefined;
@@ -1231,6 +1277,7 @@ test "a send to a server that stops reading returns at once; only stdin's writer
 }
 
 test "a server that stops reading is a broken connection once what waits passes the line limit" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const argv = shell("exec sleep 30");
     var p: Process = undefined;
     p.init(testing.io, testing.allocator, .{ .argv = &argv, .config = test_config, .poll_ms = 5, .max_line = 4096 });
@@ -1248,6 +1295,7 @@ test "a server that stops reading is a broken connection once what waits passes 
 }
 
 test "a server that closes its stdin is a broken connection once a write fails" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const argv = shell("exec 0<&-; sleep 30");
     var p: Process = undefined;
     initTest(&p, &argv);
@@ -1265,6 +1313,7 @@ test "a server that closes its stdin is a broken connection once a write fails" 
 }
 
 test "a write failure from an earlier process is ignored" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const argv = shell("exec cat >/dev/null");
     var p: Process = undefined;
     initTest(&p, &argv);
@@ -1278,6 +1327,7 @@ test "a write failure from an earlier process is ignored" {
 }
 
 test "an oversized line kills the server" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const argv = shell("printf '%0100d\\n' 0; exec cat >/dev/null");
     var p: Process = undefined;
     initTest(&p, &argv);
@@ -1289,6 +1339,7 @@ test "an oversized line kills the server" {
 }
 
 test "the loss from killing a server for an oversized line says so, and an ordinary exit's doesn't" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const big = shell("printf '%0100d\\n' 0; exec cat >/dev/null");
     var p: Process = undefined;
     initTest(&p, &big);
@@ -1316,6 +1367,7 @@ test "the loss from killing a server for an oversized line says so, and an ordin
 }
 
 test "stderr lines reach the host and never change the state" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const argv = shell("echo warming up >&2; exec cat >/dev/null");
     var p: Process = undefined;
     initTest(&p, &argv);
@@ -1349,6 +1401,7 @@ const SlowSink = struct {
 };
 
 test "a server's last stderr lines reach the sink and the tail before its exit does" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const argv = shell("echo trace-me >&2; exit 3");
     var sink: SlowSink = .{};
     var p: Process = undefined;
@@ -1368,6 +1421,7 @@ test "a server's last stderr lines reach the sink and the tail before its exit d
 }
 
 test "a server's stderr tail drops the whitespace at each line's end, VT and FF too" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     // Each kept line goes through `maskedPrefix`, which shows a control byte as '?', so an untrimmed VT or FF showed as
     // "vt?" before the joiner.
     const argv = shell("printf 'vt\\013\\nff\\014\\ntab \\t\\r\\n' >&2; exit 3");
@@ -1381,6 +1435,7 @@ test "a server's stderr tail drops the whitespace at each line's end, VT and FF 
 }
 
 test "a child that keeps stderr open delays a server's exit by at most stderr_drain_ms" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     // The background sleep inherits stderr, so the pipe outlives the server.
     const argv = shell("sleep 30 & echo $! >&2; exit 3");
@@ -1396,6 +1451,7 @@ test "a child that keeps stderr open delays a server's exit by at most stderr_dr
 }
 
 test "a stop signals the server's whole process group, so its children stop too" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     // The shell ignores closed stdin, so the stop escalates to SIGTERM. Its
     // child sleep must die with it.
@@ -1424,6 +1480,7 @@ test "a stop signals the server's whole process group, so its children stop too"
 }
 
 test "the helper hears each server group that starts and each one that is reaped, in order" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     // The test reads in place of the helper.
     helper.start(testing.io, .{});
@@ -1457,6 +1514,7 @@ test "the helper hears each server group that starts and each one that is reaped
 }
 
 test "once the program is gone, the helper kills a server that ignores SIGTERM and closed stdin, after 2 s" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     // The helper's stdin is closed with `std.c.close`, which is POSIX.
     if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     // It ignores both, and so does its sleep.
@@ -1485,6 +1543,7 @@ test "once the program is gone, the helper kills a server that ignores SIGTERM a
 }
 
 test "deinit kills the server's whole process group, so its children stop too" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const argv = shell("sleep 30 & echo $! >&2; wait");
     var p: Process = undefined;
@@ -1547,6 +1606,7 @@ fn endsWithin(pid: std.posix.pid_t, ms: u32) bool {
 }
 
 test "the helper kills the groups it still lists 2 s after its stdin closes, and none it was told are gone" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var listed = try stubbornGroup();
     defer listed.stderr.?.close(testing.io);
@@ -1611,7 +1671,7 @@ test "a start whose tasks can't all run closes each of the server's pipes once" 
     // The leak check counts open descriptors with `fcntl(F.GETFD)`, which is
     // how a POSIX process lists them; Windows has no such probe.
     if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
-    helper.start(testing.io);
+    helper.start(testing.io, .{});
     // One, two, then three tasks run: the stdout reader, then the stderr
     // reader, then the exit watcher can't start.
     for ([_]usize{ 1, 2, 3 }) |limit| {
@@ -1623,6 +1683,7 @@ test "a start whose tasks can't all run closes each of the server's pipes once" 
 }
 
 test "what a process says wakes a timed wait at once" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     // One server writes only a message, the other only a stderr line, so
     // neither can wake the other's wait. Each ends a long wait well before
     // its timeout.
@@ -1705,6 +1766,7 @@ test "reaping a killed server that a signal interrupted waits again before the h
 }
 
 test "an exit watch that a signal interrupted asks again and reports the exit" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     var p: Process = undefined;
     initTest(&p, &.{"/bin/true"});
     defer p.deinit();

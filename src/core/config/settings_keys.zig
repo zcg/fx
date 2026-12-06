@@ -96,6 +96,10 @@ const Extra = struct {
     maximum: ?i64 = null,
     /// The most items a `strings` key may hold.
     max_items: ?usize = null,
+    /// The current name of a setting that was renamed. fx still reads the
+    /// older name, writes only the current one, and the current one wins for
+    /// any value both set.
+    renamed_to: ?[]const u8 = null,
     /// The key that replaced an older form fx still reads but no longer writes.
     superseded_by: ?[]const u8 = null,
 };
@@ -139,6 +143,10 @@ pub const Key = struct {
         return if (self.extra) |e| e.max_items else null;
     }
 
+    pub fn renamedTo(self: Key) ?[]const u8 {
+        return if (self.extra) |e| e.renamed_to else null;
+    }
+
     fn supersededBy(self: Key) ?[]const u8 {
         return if (self.extra) |e| e.superseded_by else null;
     }
@@ -158,9 +166,10 @@ pub const Key = struct {
         return false;
     }
 
-    /// Whether editors should mark the key as old: retired or superseded.
+    /// Whether editors should mark the key as old: retired, renamed, or
+    /// superseded.
     pub fn deprecated(self: Key) bool {
-        return self.where == .retired or self.supersededBy() != null;
+        return self.where == .retired or self.renamedTo() != null or self.supersededBy() != null;
     }
 };
 
@@ -207,8 +216,8 @@ pub const keys = [_]Key{
     .{ .name = "first_call_tool_choice", .where = .profile, .kind = .string, .extra = &.{ .values = &.{ "auto", "none" } }, .description = "Tool choice for the first request of a turn" },
     .{ .name = "grok_model", .where = .profile, .kind = .string, .extra = &.{ .superseded_by = "models.grok" }, .description = "Older form of models.grok" },
     .{ .name = "input_appearance", .where = .retired, .kind = .any, .description = retired_description },
-    .{ .name = "max_agent_steps", .where = .project_safe, .kind = .integer, .minimum = 0, .description = "Most agent steps in one turn of the conversation; 0 means no limit" },
-    .{ .name = "max_tool_result_bytes", .where = .project_safe, .kind = .integer, .minimum = 1024, .description = "Tool output budget in model context, in bytes" },
+    .{ .name = "max_agent_steps", .where = .project_safe, .kind = .integer, .extra = &.{ .minimum = 0 }, .description = "Most agent steps in one turn of the conversation; 0 means no limit" },
+    .{ .name = "max_tool_result_bytes", .where = .project_safe, .kind = .integer, .extra = &.{ .minimum = 1024 }, .description = "Tool output budget in model context, in bytes" },
     .{ .name = "maxxing_mode", .where = .retired, .kind = .any, .description = retired_description },
     .{ .name = "message_background", .where = .profile, .kind = .boolean, .description = "Fill the background behind your sent messages" },
     .{ .name = "model", .where = .profile, .kind = .string, .extra = &.{ .superseded_by = "models.gateway" }, .description = "Older form of models.gateway" },
@@ -231,16 +240,16 @@ pub const keys = [_]Key{
     .{ .name = "skill_match_fuzzy", .where = .profile, .kind = .refused, .description = "No longer supported; fx refuses a file that sets it, so remove it" },
     .{ .name = "skill_symlink_authorities", .where = .profile, .kind = .strings, .description = "Absolute directories that symlinked skills may resolve into" },
     .{ .name = "slash_menu_categories", .where = .profile, .kind = .boolean, .description = "Show command categories and skill sources in slash menu results" },
-    .{ .name = "sound", .where = .profile, .kind = .switches, .children = &sound_children, .child_descriptions = &sound_child_descriptions, .description = "Sounds" },
+    .{ .name = "sound", .where = .profile, .kind = .switches, .extra = &.{ .children = &sound_children, .child_descriptions = &sound_child_descriptions }, .description = "Sounds" },
     .{ .name = "startup_scrollback", .where = .profile, .kind = .boolean, .description = "Restore terminal output at startup" },
-    .{ .name = "subagent_max_children", .where = .profile, .kind = .integer, .minimum = 0, .maximum = 16, .description = "How many subagents may work at once; 0 turns subagents off" },
-    .{ .name = "subagent_max_depth", .where = .profile, .kind = .integer, .minimum = 0, .maximum = 2, .description = "How many levels of subagents may run below main; 0 turns subagents off, and 1 (the default) means a subagent cannot start one of its own" },
-    .{ .name = "subagent_max_agent_steps", .where = .profile, .kind = .integer, .minimum = 0, .description = "Most agent steps in one subagent run; 0 means no limit, and the parent can continue a run that stops" },
-    .{ .name = "statusLine", .where = .profile, .kind = .switches, .children = &status_line_children, .child_descriptions = &status_line_child_descriptions, .renamed_to = "status_line", .description = "Renamed to status_line" },
-    .{ .name = "status_line", .where = .profile, .kind = .switches, .children = &status_line_children, .child_descriptions = &status_line_child_descriptions, .description = "What the footer shows" },
+    .{ .name = "subagent_max_children", .where = .profile, .kind = .integer, .extra = &.{ .minimum = 0, .maximum = 16 }, .description = "How many subagents may work at once; 0 turns subagents off" },
+    .{ .name = "subagent_max_depth", .where = .profile, .kind = .integer, .extra = &.{ .minimum = 0, .maximum = 2 }, .description = "How many levels of subagents may run below main; 0 turns subagents off, and 1 (the default) means a subagent cannot start one of its own" },
+    .{ .name = "subagent_max_agent_steps", .where = .profile, .kind = .integer, .extra = &.{ .minimum = 0 }, .description = "Most agent steps in one subagent run; 0 means no limit, and the parent can continue a run that stops" },
+    .{ .name = "statusLine", .where = .profile, .kind = .switches, .extra = &.{ .children = &status_line_children, .child_descriptions = &status_line_child_descriptions, .renamed_to = "status_line" }, .description = "Renamed to status_line" },
+    .{ .name = "status_line", .where = .profile, .kind = .switches, .extra = &.{ .children = &status_line_children, .child_descriptions = &status_line_child_descriptions }, .description = "What the footer shows" },
     .{ .name = "theme", .where = .profile, .kind = .string, .description = "light, dark, or the name of a theme file in ~/.fx/themes" },
     .{ .name = "shell", .where = .profile, .kind = .string, .description = "On Windows, the shell fx runs commands in: pwsh, bash, or cmd. Defaults to the one detected at first use" },
-    .{ .name = "tool_placement", .where = .profile, .kind = .string_map, .map = true, .values = &.{ "direct", "toolbox" }, .description = "Where each built-in tool is offered: \"direct\" sends it with the tools, \"toolbox\" lists it in the toolbox menu" },
+    .{ .name = "tool_placement", .where = .profile, .kind = .string_map, .map = true, .extra = &.{ .values = &.{ "direct", "toolbox" } }, .description = "Where each built-in tool is offered: \"direct\" sends it with the tools, \"toolbox\" lists it in the toolbox menu" },
     .{ .name = "ultrafast_mode", .where = .profile, .kind = .boolean, .description = "Request the higher-priced Ultrafast tier for an eligible AI Gateway model" },
     .{ .name = "update_channel", .where = .profile, .kind = .string, .extra = &.{ .values = &.{ "stable", "dev" } }, .description = "Release channel for updates" },
     .{ .name = "web_fetch_worker_model", .where = .retired, .kind = .any, .description = retired_description },

@@ -1430,7 +1430,9 @@ fn answerKept(stream: Io.net.Stream, drop: Drop, requests: *std.atomic.Value(u32
             },
             .reset => {
                 // Once the client has read the answer: a reset, not an end.
-                try Io.sleep(testing.io, .fromMilliseconds(50), .awake);
+                // The test sets `answered` once it has, so nothing waits on a
+                // clock (RULES.md R7.3).
+                answered.wait(testing.io) catch {};
                 if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
                 try std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.LINGER, std.mem.asBytes(&std.posix.linger{ .onoff = 1, .linger = 0 }));
                 closed = true;

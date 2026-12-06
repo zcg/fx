@@ -693,6 +693,9 @@ pub const ProviderInput = struct {
     /// FX_REVIEW_EFFORT). `.auto` leaves the level to the reviewer's model, so
     /// a deployment that never sets it sends exactly what it sent before.
     reviewer_effort: types.ReasoningEffort = .auto,
+    /// The session's AI Gateway routing; a gateway review sends what
+    /// `GatewayRouting.apply` gives a side request.
+    gateway_routing: model_capabilities.GatewayRouting = .{},
     cancel_flag: ?*std.atomic.Value(bool) = null,
 };
 

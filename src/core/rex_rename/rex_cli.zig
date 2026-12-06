@@ -3,6 +3,7 @@
 //! path kills that group and reaps the child before the call returns.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const process_group = @import("../shared/process_group.zig");
 const testing_close_hold = @import("../shared/testing_close_hold.zig");
@@ -40,7 +41,8 @@ pub const Cli = struct {
             .stdin = .ignore,
             .stdout = .pipe,
             .stderr = .ignore,
-            .pgid = 0,
+            // A process group is a POSIX id; Windows has none to join.
+            .pgid = if (builtin.target.os.tag == .windows) null else 0,
         }, .{}) catch |err| {
             traceFailure("spawn", err);
             return null;
@@ -125,6 +127,15 @@ fn waitForExit(pid: std.process.Child.Id) void {
 /// Kills every process in the group that the child leads. The child was
 /// spawned with `pgid = 0`, so the group id is the child's pid.
 fn killGroup(pid: std.process.Child.Id) void {
+    if (comptime builtin.target.os.tag == .windows) {
+        // Windows has no process group to signal: the child is a handle, and
+        // its own tree is ended by `process_tree`'s Windows branch.
+        io_mod.killProcess(pid) catch |err| switch (err) {
+            error.ProcessNotFound, error.AccessDenied => {},
+            else => traceFailure("kill group", err),
+        };
+        return;
+    }
     std.posix.kill(-pid, std.posix.SIG.KILL) catch |err| switch (err) {
         // The group is gone. macOS returns EPERM for a group whose only
         // member has exited but is not reaped yet.

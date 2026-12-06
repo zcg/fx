@@ -6,7 +6,7 @@
 const std = @import("std");
 const io_mod = @import("io.zig");
 
-const private_file_permissions = std.Io.File.Permissions.fromMode(0o600);
+const private_file_permissions = io_mod.permissionsForMode(0o600);
 
 /// Creates `path` with owner-only permissions, writes `contents`, and syncs
 /// it. Fails with `error.PathAlreadyExists` when anything is at `path`.

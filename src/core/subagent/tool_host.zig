@@ -4243,7 +4243,7 @@ pub const Runtime = struct {
         if (admitted == .ready) {
             const child_id = admitted.ready.child_id;
             try self.markBusyLocked(child_id);
-            _ = self.managed.start(child_id) catch |err| {
+            _ = self.managed.start(child_id, 0) catch |err| {
                 debug_trace.eventf("mailbox", "start_failed", .{}, "child={s} work_id={s} error={s}", .{ child_id, operation_id, @errorName(err) });
                 self.clearBusyLocked(child_id);
                 // Admission checked the permit, but a slot can fill between

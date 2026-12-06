@@ -449,6 +449,9 @@ pub fn resolveForProvider(
                 break :blk .{};
             },
             .none => .{ .credential = .{ .token = try alloc.dupe(u8, ""), .source = .configured } },
+            // A command-auth connection resolves its token by running the
+            // helper, so the startup sign-in read carries no token for it.
+            .command => .{ .credential = .{ .token = try alloc.dupe(u8, ""), .source = .configured } },
         };
     }
     if (provider == .google) {

@@ -116,6 +116,13 @@ pub fn waitRetiredFor(timeout_ms: u32) bool {
     return true;
 }
 
+/// `waitRetired` for a test that must fail instead of hang: whether every retired runtime's servers are gone and its
+/// host is freed within `limit_ms`. Not in any other build.
+pub fn retiredGoneWithin(limit_ms: u32) bool {
+    if (!builtin.is_test) @compileError("retiredGoneWithin is for tests");
+    return waitRetiredFor(limit_ms);
+}
+
 pub const State = enum {
     idle,
     connecting,

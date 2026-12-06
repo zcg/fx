@@ -249,11 +249,96 @@ pub fn writeScript(
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const model = try buildModel(arena_state.allocator(), registry, launch_options);
+    // The bash, zsh, and fish scripts are templates in the cold blob. pwsh is
+    // this fork's own writer, so it keeps its generated shape.
     switch (shell) {
-        .bash => try writeBash(writer, &model),
-        .zsh => try writeZsh(writer, &model),
-        .fish => try writeFish(writer, &model),
         .pwsh => try writePwsh(writer, &model),
+        else => try writeTemplated(writer, shell, &model),
+    }
+}
+
+const Slot = enum {
+    words,
+    flags,
+    values,
+    takes_value,
+    takes_key,
+    keys,
+    takes_settable_key,
+    settable_keys,
+};
+
+const slot_markers = [_]struct { marker: []const u8, slot: Slot }{
+    .{ .marker = "@@WORDS@@", .slot = .words },
+    .{ .marker = "@@FLAGS@@", .slot = .flags },
+    .{ .marker = "@@VALUES@@", .slot = .values },
+    .{ .marker = "@@TAKES_VALUE@@", .slot = .takes_value },
+    .{ .marker = "@@TAKES_KEY@@", .slot = .takes_key },
+    .{ .marker = "@@KEYS@@", .slot = .keys },
+    .{ .marker = "@@TAKES_SETTABLE_KEY@@", .slot = .takes_settable_key },
+    .{ .marker = "@@SETTABLE_KEYS@@", .slot = .settable_keys },
+};
+
+/// The cold blob holds one template per template-backed shell, in `Shell`
+/// order. pwsh never reaches this writer.
+fn writeTemplated(w: *Writer, shell: Shell, model: *const Model) !void {
+    var rest = cold_blob.completion_scripts.slice(@backingInt(shell));
+    for (slot_markers) |entry| {
+        const at = std.mem.find(u8, rest, entry.marker) orelse unreachable;
+        try w.writeAll(rest[0..at]);
+        try writeSlot(w, shell, model, entry.slot);
+        rest = rest[at + entry.marker.len ..];
+    }
+    try w.writeAll(rest);
+}
+
+fn writeSlot(w: *Writer, shell: Shell, model: *const Model, slot: Slot) !void {
+    switch (slot) {
+        .words => for (model.nodes.items) |n| {
+            if (n.words.items.len == 0) continue;
+            try writeEntryCase(w, shell, n.path, n.words.items);
+        },
+        .flags => for (model.nodes.items) |n| {
+            if (n.flags.items.len == 0) continue;
+            try writeEntryCase(w, shell, n.path, n.flags.items);
+        },
+        .values => for (model.values.items) |entry| {
+            switch (shell) {
+                .bash => {
+                    try fmt_rt.print(w, "        {s}) echo '", .{entry.flag});
+                    try writeWords(w, entry.values);
+                    try w.writeAll("' ;;\n");
+                },
+                .zsh => {
+                    try fmt_rt.print(w, "        {s}) reply=(", .{entry.flag});
+                    try writeWords(w, entry.values);
+                    try w.writeAll(") ;;\n");
+                },
+                .fish => {
+                    try fmt_rt.print(w, "        case {s}\n            printf '%s\\n' ", .{entry.flag});
+                    try writeWords(w, entry.values);
+                    try w.writeByte('\n');
+                },
+                .pwsh => unreachable,
+            }
+        },
+        .takes_value => switch (shell) {
+            .bash, .zsh => try writeAlternatives(w, model.value_flags.items, false),
+            .fish => try writeWords(w, model.value_flags.items),
+            .pwsh => unreachable,
+        },
+        .takes_key => switch (shell) {
+            .bash, .zsh => try writeKeyPaths(w, model, true, .all),
+            .fish => try writeFishKeyPaths(w, model, .all),
+            .pwsh => unreachable,
+        },
+        .keys => try writeWords(w, model.setting_keys.items),
+        .takes_settable_key => switch (shell) {
+            .bash, .zsh => try writeKeyPaths(w, model, true, .settable),
+            .fish => try writeFishKeyPaths(w, model, .settable),
+            .pwsh => unreachable,
+        },
+        .settable_keys => try writeWords(w, model.settable_keys.items),
     }
 }
 
@@ -274,6 +359,8 @@ fn writeEntryCase(w: *Writer, shell: Shell, path: []const u8, entries: []const E
             try writeFishEntries(w, entries);
             try w.writeByte('\n');
         },
+        // pwsh has its own writer (`writePwsh`), so no template runs for it.
+        .pwsh => unreachable,
     }
 }
 
