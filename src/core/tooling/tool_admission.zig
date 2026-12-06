@@ -1206,6 +1206,9 @@ fn traceOrigin(review_turn: ?permission_auto_classifier.ReviewTurnContext) diagn
     return switch (turn.origin) {
         .root => .root,
         .subagent => .subagent,
+        // A codemode script runs inside its caller's turn; the metrics enum
+        // tracks the caller, not the sandbox.
+        .codemode => .root,
     };
 }
 

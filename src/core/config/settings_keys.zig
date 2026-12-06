@@ -85,6 +85,9 @@ const Extra = struct {
     children: []const []const u8 = &.{},
     /// What each of `children` does, in the same order.
     child_descriptions: []const []const u8 = &.{},
+    /// The kind of each child, in the same order. Empty means every child is
+    /// a switch; a group with a non-switch child lists all child kinds.
+    child_kinds: []const Kind = &.{},
     /// Child keys fx reads but no list, schema, or completion shows: the
     /// features that ship dark in `experiments.zig`.
     secret_children: []const []const u8 = &.{},
@@ -121,6 +124,10 @@ pub const Key = struct {
 
     pub fn children(self: Key) []const []const u8 {
         return if (self.extra) |e| e.children else &.{};
+    }
+
+    pub fn childKinds(self: Key) []const Kind {
+        return if (self.extra) |e| e.child_kinds else &.{};
     }
 
     pub fn childDescriptions(self: Key) []const []const u8 {
@@ -185,13 +192,17 @@ const status_line_child_descriptions = [_][]const u8{
     "Show the session title in the footer",
     "Show the workspace path and Git branch in the footer",
 };
-const experimental_children = [_][]const u8{ "hooks", "monitor", "sandbox_execution", "workspace_capture" };
+const experimental_children = [_][]const u8{ "hooks", "monitor", "sandbox_execution", "workspace_capture", "codemode", "codemode_derived_surface", "codemode_python" };
 const experimental_child_descriptions = [_][]const u8{
     "Run hooks from hook files; fx runs only hooks you trust",
     "Offer the monitor tool: the agent starts a command and its output arrives as messages",
     "Run shell commands in a Vercel Sandbox as rules in ~/.fx/sandbox/config.json say",
     "Record the repository's state at each turn's start and end in the session, for evals",
+    "Run JavaScript in a QuickJS sandbox so several tool calls land in one model call; on unless set false",
+    "Let codemode scripts name the registry-derived tool surface instead of the shipped names",
+    "Python interpreter for codemode run_script: an absolute path or a PATH command name; defaults to python3",
 };
+const experimental_child_kinds = [_]Kind{ .boolean, .boolean, .boolean, .boolean, .boolean, .boolean, .string };
 const retired_description = "No longer used; fx ignores it";
 
 pub const keys = [_]Key{
@@ -210,7 +221,7 @@ pub const keys = [_]Key{
     .{ .name = "effort", .where = .profile, .kind = .string_or_null, .description = "Reasoning effort: auto or a name the model supports; null means auto" },
     .{ .name = "enableAllProjectMcpServers", .where = .profile, .kind = .boolean, .workspace_only = true, .description = "Approve every server in this workspace's .mcp.json, also ones added later; set it with /trust, and keep one server off with fx mcp reject" },
     .{ .name = "enabledMcpjsonServers", .where = .profile, .kind = .strings, .workspace_only = true, .description = "Project MCP servers approved in this workspace; manage them with fx mcp approve and reject" },
-    .{ .name = "experimental", .where = .profile, .kind = .switches, .extra = &.{ .children = &experimental_children, .child_descriptions = &experimental_child_descriptions, .secret_children = &.{ "google", "mods" } }, .description = "Unfinished features, off by default" },
+    .{ .name = "experimental", .where = .profile, .kind = .switches, .extra = &.{ .children = &experimental_children, .child_descriptions = &experimental_child_descriptions, .child_kinds = &experimental_child_kinds, .secret_children = &.{ "google", "mods" } }, .description = "Experimental features" },
     .{ .name = "fast_mode", .where = .profile, .kind = .boolean, .description = "Use faster inference when the model supports it" },
     .{ .name = "fast_mode_model_bound", .where = .profile, .kind = .boolean, .description = "Managed by fx alongside fast_mode" },
     .{ .name = "first_call_tool_choice", .where = .profile, .kind = .string, .extra = &.{ .values = &.{ "auto", "none" } }, .description = "Tool choice for the first request of a turn" },

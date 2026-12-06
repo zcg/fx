@@ -101,7 +101,7 @@ const ChatMessage = types.ChatMessage;
 const PermissionGrant = types.PermissionGrant;
 const PermissionMode = types.PermissionMode;
 const ToolPermissionDecision = types.ToolPermissionDecision;
-const ToolExecutionResult = tool_contracts.ToolExecutionResult;
+pub const ToolExecutionResult = tool_contracts.ToolExecutionResult;
 const SessionRuntime = session_runtime.SessionRuntime;
 const WorkerRuntime = worker_runtime.WorkerRuntime;
 
@@ -197,6 +197,13 @@ pub const Context = struct {
     provider_strict: bool = false,
     first_call_tool_choice: types.ToolChoice = .auto,
     tool_registry: tool_dispatch.Registry = .{},
+    /// Selects the codemode sandbox's script-facing tool surface: the
+    /// shipped names, or the registry-derived face the experimental gate
+    /// turns on. It changes only which names a script may forward.
+    codemode_derived_surface: bool = false,
+    /// Interpreter for codemode run_script python, from the profile setting
+    /// experimental.codemode_python. Null keeps the bridge default python3.
+    codemode_python: ?[]const u8 = null,
     host_tool_provider: ?tool_dispatch.HostToolProvider = null,
     subagent_host: ?*subagent_tool_host.Runtime = null,
     subagent_caller_id: ?[]const u8 = null,
@@ -867,11 +874,22 @@ fn executeWorkspaceToolCallInner(
     }
 
     var command_backend = RunCommandBackendState{ .runtime = ctx };
+    // The host state is injected unconditionally, including when the
+    // experimental.codemode gate is off. Gate-off enforcement lives only in
+    // the advertisement layer (builtin_tools.gatedToolSet); the registry is
+    // what keeps a gated-off script from existing, so do not admit tools by
+    // this handle's presence alone.
+    var codemode_host = CodemodeHostState{
+        .runtime = ctx,
+        .derived_surface = ctx.codemode_derived_surface,
+        .script_call = call,
+    };
     var dispatch_metadata: DispatchMetadata = .{};
     var dispatch_ctx = typedDispatchContextForCall(ctx, arena, call);
     dispatch_metadata.attach(&dispatch_ctx);
     dispatch_ctx.execution_authority = authority;
     dispatch_ctx.captured_command_host = spec.captured_command_host;
+    dispatch_ctx.codemode_host = &codemode_host;
     dispatch_ctx.run_command_backend = .{
         .ctx = &command_backend,
         .execute_fn = executeRunCommandBackend,
@@ -992,11 +1010,19 @@ fn executeRegisteredTool(
     };
     var mcp_call_bridge = McpCallBridgeState{ .runtime = ctx };
     var toolbox_run = ToolboxRunState{ .runtime = ctx };
+    // Injected unconditionally; with the gate off, enforcement stays in the
+    // advertisement layer and this handle admits nothing by itself.
+    var codemode_host = CodemodeHostState{
+        .runtime = ctx,
+        .derived_surface = ctx.codemode_derived_surface,
+        .script_call = call,
+    };
     var dispatch_ctx = typedDispatchContextForCall(ctx, arena, call);
     dispatch_metadata.attach(&dispatch_ctx);
     var result_commit_token: ?result_commit.Token = null;
     dispatch_ctx.result_commit_sink = &result_commit_token;
     dispatch_ctx.execution_authority = authority;
+    dispatch_ctx.codemode_host = &codemode_host;
     dispatch_ctx.mcp_call_options = .{
         .observer = ctx.observer,
         .call_id = call.id,
@@ -1897,6 +1923,141 @@ const RunCommandBackendState = struct {
     execution_error: ?anyerror = null,
 };
 
+/// How a nested tool call a codemode script made ended.
+pub const NestedCallOutcome = enum { ok, denied, failure, cancelled };
+
+/// One recorded nested call exit. The name is the static script-facing
+/// tool name, so recording never allocates.
+pub const NestedCallRecord = struct {
+    name: []const u8 = "",
+    outcome: NestedCallOutcome = .ok,
+    /// Wall-clock milliseconds the nested call took, including admission
+    /// and any permission wait; a rolled-back clock clamps to 0.
+    /// ISSUE-11 skeleton field: recording is wired in the green change.
+    duration_ms: u64 = 0,
+};
+
+/// Fixed failure-body summary capacity; past it only the overflow flag.
+pub const max_nested_call_records: usize = 32;
+
+/// Fixed failure-body excerpt capacity for the most recent returned nested
+/// call's model-visible output. One slot, not per-record excerpts: the
+/// state is a per-call stack variable and the failure body shows one
+/// excerpt, so a single fixed buffer keeps the state bounded.
+pub const max_nested_output_excerpt_bytes: usize = 1024;
+
+/// The head-and-tail excerpt of the most recent returned nested call's
+/// model-visible output, kept in a fixed buffer like NestedArgumentError:
+/// the sandbox thread writes it without touching the host allocator the
+/// engine caps, and the failure-body renderer reads it right after eval
+/// returns. Cleared whenever the latest exit carries no output text, so
+/// one call's excerpt never bleeds into a later failure body.
+pub const NestedOutputExcerpt = struct {
+    bytes: [max_nested_output_excerpt_bytes]u8 = undefined,
+    text: []const u8 = "",
+    name: []const u8 = "",
+    outcome: NestedCallOutcome = .ok,
+    duration_ms: u64 = 0,
+
+    /// Stores one exit's output head and tail into the fixed buffer, or
+    /// clears the slot when the exit carries no output text. The shared
+    /// head-tail truncation keeps both ends visible, so the record line
+    /// naming this excerpt can be trusted for what the call produced and
+    /// where it stopped. Never fails: a write that cannot fit degrades to
+    /// an empty slot.
+    pub fn set(self: *NestedOutputExcerpt, name: []const u8, outcome: NestedCallOutcome, duration_ms: u64, text: []const u8) void {
+        self.name = name;
+        self.outcome = outcome;
+        self.duration_ms = duration_ms;
+        if (text.len == 0) {
+            self.text = "";
+            return;
+        }
+        var writer = std.Io.Writer.fixed(&self.bytes);
+        text_utils.writeHeadTailOmittedBounded(&writer, text, self.bytes.len, .down) catch {
+            self.text = "";
+            return;
+        };
+        self.text = writer.buffered();
+    }
+};
+
+/// The model-visible detail of a nested tool-call argument rejection:
+/// the unknown or missing field names and the expected field names, set
+/// by the codemode bridge before it returns error.InvalidToolArguments.
+/// Fixed-buffer like NestedCallRecord: the sandbox thread records
+/// without touching the host allocator the engine caps, and the host
+/// reads it right after the call returns. Truncation is the only
+/// degradation; nothing here changes which calls are accepted.
+pub const NestedArgumentError = struct {
+    bytes: [400]u8 = undefined,
+    text: []const u8 = "",
+
+    pub fn clear(self: *NestedArgumentError) void {
+        self.text = "";
+    }
+
+    pub fn set(self: *NestedArgumentError, message: []const u8) void {
+        const take = @min(message.len, self.bytes.len);
+        @memcpy(self.bytes[0..take], message[0..take]);
+        self.text = self.bytes[0..take];
+    }
+};
+
+pub const CodemodeHostState = struct {
+    /// Whether this call's sandbox forwards the registry-derived face
+    /// rather than the shipped four names.
+    derived_surface: bool = false,
+    runtime: Context,
+    script_call: ToolCall,
+    /// Counts nested tool calls a codemode script made through the bridge;
+    /// each gets a distinct nested call id.
+    call_sequence: usize = 0,
+    /// The codemode script's own wall-clock budget and the moment its call
+    /// started. The bridge samples the remaining budget at each nested call's
+    /// start and hands the registered shell path min(requested, remaining),
+    /// so a stalled command cannot outlive the script deadline; null keeps
+    /// the previous never-times-out nesting behavior (tests, direct runs).
+    ambient_budget_ms: ?usize = null,
+    ambient_started_ms: ?i64 = null,
+    /// The exits of nested tool calls the script made, for the failure
+    /// body. Fixed-size per-call state: the sandbox thread records without
+    /// allocation, the tool thread reads after eval returns, and the state
+    /// dies with the call so nothing leaks across calls.
+    nested_calls: [max_nested_call_records]NestedCallRecord = @splat(.{}),
+    /// The last nested-call argument rejection's detail, described above.
+    /// Cleared at the start of every bridge call; read by the host only
+    /// when that call returned error.InvalidToolArguments.
+    nested_argument_error: NestedArgumentError = .{},
+    nested_call_count: usize = 0,
+    nested_call_overflow: bool = false,
+    /// The last returned nested call's output excerpt, described above.
+    /// Cleared by every exit that carries no output text; past record
+    /// capacity it freezes so the excerpt never names a dropped record.
+    nested_output_excerpt: NestedOutputExcerpt = .{},
+    /// Records one nested call exit with its clamped duration, and the
+    /// model-visible output text that exit carries (null clears the
+    /// excerpt slot). Past capacity keeps the recorded entries, raises
+    /// the overflow flag, and leaves the excerpt frozen.
+    pub fn recordNestedCall(self: *CodemodeHostState, name: []const u8, outcome: NestedCallOutcome, duration_ms: u64, output_text: ?[]const u8) void {
+        if (self.nested_call_count >= max_nested_call_records) {
+            self.nested_call_overflow = true;
+            return;
+        }
+        self.nested_calls[self.nested_call_count] = .{ .name = name, .outcome = outcome, .duration_ms = duration_ms };
+        self.nested_call_count += 1;
+        self.nested_output_excerpt.set(name, outcome, duration_ms, output_text orelse "");
+    }
+
+    pub fn nestedCallCount(self: *const CodemodeHostState) usize {
+        return self.nested_call_count;
+    }
+
+    pub fn cancelled(self: CodemodeHostState) bool {
+        return self.runtime.worker.worker_cancel_requested.load(.seq_cst);
+    }
+};
+
 fn executeRunCommandBackend(
     maybe_ctx: ?*anyopaque,
     dispatch_ctx: tool_dispatch.DispatchContext,
@@ -2356,6 +2517,7 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .output_chunk_ctx = ctx.output_chunk_ctx,
         .on_output_chunk = ctx.on_output_chunk,
         .command_timeout_ms = ctx.command_timeout_ms,
+        .command_timeout_started_ms = ctx.command_timeout_started_ms,
         .ask_question_ctx = if (builtin_tools_built and ctx.interactive) ctx.worker else null,
         .ask_question_batch = if (builtin_tools_built and ctx.interactive) requestQuestionBatchWithWorker else null,
         .questions_go_to_parent = ctx.questions_go_to_parent,

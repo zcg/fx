@@ -138,6 +138,12 @@ pub const StartupState = struct {
     sandbox_execution: bool = false,
     /// `experimental.monitor`: offer the monitor tool.
     monitor: bool = false,
+    /// `experimental.codemode`: run JavaScript through the codemode tool
+    /// bridge. On unless the profile says false.
+    codemode: bool = true,
+    /// `experimental.codemode_derived_surface`: let codemode scripts name
+    /// the registry-derived tool surface.
+    codemode_derived_surface: bool = false,
     /// Resolved `sandbox_team` slug from the profile; empty when unset or rejected.
     sandbox_team: []u8 = &.{},
     /// Resolved `sandbox_project` name from the profile; empty when unset or rejected.
@@ -918,6 +924,8 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     state.workspace_capture = settings.experimental_workspace_capture orelse false;
     state.sandbox_execution = settings.experimental_sandbox_execution orelse false;
     state.monitor = settings.experimental_monitor orelse false;
+    state.codemode = settings.codemode_enabled orelse true;
+    state.codemode_derived_surface = settings.codemode_derived_surface_enabled orelse false;
     state.sandbox_team = try alloc.dupe(u8, settings.sandbox_team orelse "");
     state.sandbox_project = try alloc.dupe(u8, settings.sandbox_project orelse "");
     state.notification_attention_required = sound_on_override orelse settings.notification_attention_required orelse notification_sound.default_enabled;

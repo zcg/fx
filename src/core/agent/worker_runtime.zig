@@ -202,6 +202,8 @@ pub const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "workspace_capture", .reason = "a host service around each turn" },
     .{ .field = "sandbox_execution", .reason = "a host service: the sandbox policy the host loads" },
     .{ .field = "monitor", .reason = "a host service: whether the host offers the monitor tool" },
+    .{ .field = "codemode", .reason = "a host service: whether the host offers the codemode tool" },
+    .{ .field = "codemode_derived_surface", .reason = "a host service: which tool names a codemode script may forward" },
     .{ .field = "sandbox_team", .reason = "read only by the terminal's sandbox setup command" },
     .{ .field = "sandbox_project", .reason = "read only by the terminal's sandbox setup command" },
     .{ .field = "notification_attention_required", .reason = "a terminal preference" },

@@ -41,6 +41,7 @@ const terminal_contracts = @import("../terminal/contracts.zig");
 const tool_args = @import("tool_args.zig");
 const tool_presentation = @import("tool_presentation.zig");
 const result_commit = @import("result_commit.zig");
+const tool_runtime = @import("tool_runtime.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -329,8 +330,14 @@ pub const DispatchContext = struct {
     /// turn's arena, which keeps everything until the turn ends.
     scratch_allocator: Allocator = std.heap.c_allocator,
     command_timeout_ms: ?usize = null,
+    /// When set, command_timeout_ms is a script budget the codemode bridge
+    /// sampled at nested call start; the shell run takes min(requested, it).
+    command_timeout_started_ms: ?i64 = null,
     captured_command_host: command_environment.Host = .native,
     run_command_backend: ?RunCommandBackend = null,
+    /// Set for one codemode call: the state its nested bridge records exits
+    /// into and reads the script budget from. Null everywhere else.
+    codemode_host: ?*tool_runtime.CodemodeHostState = null,
     subagent_provider: ?subagent_tool_provider.Provider = null,
     vision_provider: ?VisionProvider = null,
     host_tool_provider: ?HostToolProvider = null,
@@ -482,6 +489,7 @@ pub const ExecutorKind = enum {
     subagent,
     ask_user_question,
     vision,
+    codemode,
     host,
     toolbox,
     /// An MCP tool from a server, registered while it is sent or run.
@@ -614,6 +622,12 @@ pub const Tool = struct {
     /// such a tool that is also concurrent without waiting for its intent to
     /// be stored.
     host_idempotent: bool = false,
+    /// Whether a codemode script may name this tool through tools.call. The
+    /// flag only widens which names the sandbox can forward: every nested call
+    /// still passes the full admission pipeline (see the codemode bridge), so
+    /// reachability never means review-free execution. Marking a tool here is
+    /// an explicit product decision, not a property derived from how it reads.
+    sandbox_reachable: bool = false,
     executor_kind: ExecutorKind = .read_file,
     activity_kind: core_types.ToolActivityKind = .read,
     requires_approval: bool = false,

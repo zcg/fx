@@ -556,6 +556,14 @@ pub fn Runtime(comptime App: type) type {
                 .provider_strict = selected_provider == .gateway and agent_settings.provider_strict,
                 .first_call_tool_choice = agent_settings.first_call_tool_choice,
                 .tool_registry = if (comptime @hasDecl(App, "toolRegistry")) app.toolRegistry(agent) else .{},
+                .codemode_derived_surface = if (comptime @hasDecl(App, "codemodeDerivedSurface"))
+                    app.codemodeDerivedSurface()
+                else
+                    false,
+                .codemode_python = if (comptime @hasDecl(App, "codemodePython"))
+                    app.codemodePython()
+                else
+                    null,
                 .subagent_host = if (comptime agents.hasAgentField(App, "session_persistence"))
                     app_session_runtime.Runtime(App).ownSubagentHost(agent)
                 else

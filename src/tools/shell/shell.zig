@@ -1055,10 +1055,21 @@ fn callRun(
     const placed_ctx = approved_run.ctx;
     // A run never places away from this machine on WASM (A4), so it has no reason line there.
     const reason_line = if (comptime host_target.is_wasm) null else try sandbox_runner.reasonLine(request_arena, approved_run.reason, @tagName(placed_ctx.placement));
-    const timeout_ms = if (input.timeout_ms) |value|
-        std.math.cast(usize, value) orelse return unavailable(ctx)
-    else
-        ctx.command_timeout_ms;
+    const timeout_ms = blk: {
+        const requested = if (input.timeout_ms) |value|
+            std.math.cast(usize, value) orelse return unavailable(ctx)
+        else
+            null;
+        // A started marker means the codemode bridge sampled the script's
+        // remaining wall clock at nested call start; the command gets
+        // min(requested, remaining) so it cannot outlive the script deadline.
+        // Direct runs keep requested-wins.
+        if (ctx.command_timeout_started_ms != null) {
+            if (ctx.command_timeout_ms) |remaining|
+                break :blk if (requested) |value| @min(value, remaining) else remaining;
+        }
+        break :blk requested orelse ctx.command_timeout_ms;
+    };
     var execution_id_buffer: [64]u8 = undefined;
     const execution_id = runtime.generatedId(&execution_id_buffer) catch |err|
         return runtimeFailure(ctx, err);
@@ -1092,6 +1103,9 @@ fn callRun(
         .output_chunk_ctx = ctx.output_chunk_ctx,
         .on_output_chunk = ctx.on_output_chunk,
         .yield_time_ms = input.yield_time_ms,
+        // A script-budget command whose timeout lands at or before the yield
+        // waits for the timeout kill instead of racing a running snapshot.
+        .yield_waits_for_timeout = ctx.command_timeout_started_ms != null,
         .cancel_flag = ctx.cancel_flag,
         .tool_yield_flag = ctx.tool_yield_flag,
     }) catch |err| {

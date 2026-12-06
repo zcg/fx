@@ -310,6 +310,9 @@ pub const ProvenBindings = struct {
 pub const ReviewOrigin = enum {
     root,
     subagent,
+    /// A tool call a codemode script made through the bridge. Its review sees
+    /// the same contextual view a subagent's does.
+    codemode,
 };
 
 const ReviewView = enum {
@@ -2386,6 +2389,7 @@ test "prepared mutations serialize exact action without operational packet field
 
 fn selectReviewView(request: ReviewRequest) ReviewView {
     if (request.review_turn.origin == .subagent) return .contextual;
+    if (request.review_turn.origin == .codemode) return .contextual;
     return switch (request.action) {
         .command, .shell_input => .contextual,
         .file_mutation => .normal,

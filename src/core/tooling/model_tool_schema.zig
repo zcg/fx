@@ -179,6 +179,22 @@ pub const ObjectSchema = struct {
         return p.properties[obj.props_start + index].name.slice(p.blob);
     }
 
+    pub fn propertyType(self: ObjectSchema, index: usize) JsonType {
+        const p = self.pool.?;
+        const obj = p.objects[self.object_index];
+        return p.properties[obj.props_start + index].json_type;
+    }
+
+    /// Whether `name` is one of this object's required properties.
+    pub fn isRequired(self: ObjectSchema, name: []const u8) bool {
+        const p = self.pool orelse return false;
+        var iter: PackedWordIter = .{ .bytes = p.objects[self.object_index].required.slice(p.blob) };
+        while (iter.next()) |word| {
+            if (std.mem.eql(u8, word, name)) return true;
+        }
+        return false;
+    }
+
     pub fn propertyDescription(self: ObjectSchema, index: usize) []const u8 {
         const p = self.pool.?;
         const obj = p.objects[self.object_index];

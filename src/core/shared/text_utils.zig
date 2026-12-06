@@ -164,6 +164,66 @@ pub fn writeHeadTailBounded(
     try writer.writeAll(text[tail_start..]);
 }
 
+/// The shared omission marker for head-tail truncation: one line naming
+/// the dropped byte count. The codemode shell bridge, the codemode tool
+/// paths, and the shared result preview all print this exact wording, so
+/// the model sees one truncation shape everywhere.
+pub const omitted_bytes_marker_template = "\n...[{d} bytes omitted]...\n";
+
+/// Widest rendered marker: fixed wording plus the 20 digits of the
+/// widest usize. Callers size their stack buffers from this constant.
+pub const omitted_bytes_marker_max_len: usize = 44;
+
+comptime {
+    var widest_buf: [48]u8 = undefined;
+    const widest = std.mem.print(&widest_buf, omitted_bytes_marker_template, .{std.math.maxInt(usize)}) catch unreachable;
+    std.debug.assert(widest.len == omitted_bytes_marker_max_len);
+}
+
+/// Formats the shared omission marker into 'buf' and returns the marker
+/// slice. 'buf' must hold at least omitted_bytes_marker_max_len bytes;
+/// callers pass a stack buffer sized from that constant.
+pub fn formatOmittedBytesMarker(buf: []u8, omitted: usize) []const u8 {
+    // Pinned by the comptime assertion below the template: the widest
+    // rendering is 44 bytes and every caller passes a 48-byte stack
+    // buffer, so the print below cannot fail on a valid call.
+    return std.mem.print(buf, omitted_bytes_marker_template, .{omitted}) catch unreachable;
+}
+
+/// Writes text truncated to max_bytes as head + shared omission marker +
+/// tail with rune-safe cut points, computing the marker's dropped count
+/// from the bytes this call actually leaves out, so the number is exact.
+/// The output never exceeds max_bytes. The caller chooses how the
+/// retained budget splits between head and tail when it is odd.
+pub fn writeHeadTailOmittedBounded(
+    writer: *std.Io.Writer,
+    text: []const u8,
+    max_bytes: usize,
+    head_rounding: HeadRounding,
+) !void {
+    if (text.len <= max_bytes) return writer.writeAll(text);
+    // The marker length depends on the dropped digit count, which depends
+    // on the retained split. Split with the widest marker, whose count is
+    // the whole text, so the final output stays within budget however many
+    // digits the exact count loses.
+    var widest_buf: [48]u8 = undefined;
+    const widest = formatOmittedBytesMarker(&widest_buf, text.len);
+    if (max_bytes <= widest.len) return writer.writeAll(widest[0..max_bytes]);
+    const retained_bytes = max_bytes - widest.len;
+    const head_bytes = switch (head_rounding) {
+        .down => retained_bytes / 2,
+        .up => (retained_bytes + 1) / 2,
+    };
+    const tail_bytes = retained_bytes - head_bytes;
+    const head_end = utf8BackwardBoundary(text, head_bytes);
+    const tail_start = utf8ForwardBoundary(text, text.len - tail_bytes);
+    var marker_buf: [48]u8 = undefined;
+    const marker = formatOmittedBytesMarker(&marker_buf, tail_start - head_end);
+    try writer.writeAll(text[0..head_end]);
+    try writer.writeAll(marker);
+    try writer.writeAll(text[tail_start..]);
+}
+
 pub fn utf8PrefixByBytes(text: []const u8, max_bytes: usize) []const u8 {
     return text[0..utf8BackwardBoundary(text, max_bytes)];
 }

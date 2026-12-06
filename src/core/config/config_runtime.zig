@@ -137,6 +137,15 @@ pub const Settings = struct {
     experimental_sandbox_execution: ?bool = null,
     /// `experimental.monitor`, profile-only: offer the monitor tool.
     experimental_monitor: ?bool = null,
+    /// Whether the experimental codemode tool bridge is on. Profile-only;
+    /// on unless set false. Read with codemodeEnabled.
+    codemode_enabled: ?bool = null,
+    /// Whether the codemode sandbox may name the registry-derived tool
+    /// surface. Profile-only; a missing value keeps the shipped names.
+    codemode_derived_surface_enabled: ?bool = null,
+    /// Interpreter for codemode run_script python: an absolute path or a PATH
+    /// command name. Owned by this Settings; freed in deinit. Null keeps python3.
+    codemode_python: ?[]const u8 = null,
     permission_rules: types.PermissionRuleSet = .{},
     has_permission_rules: bool = false,
     /// Owned absolute directories whose contents symlinked skills may resolve
@@ -157,6 +166,7 @@ pub const Settings = struct {
         if (self.providers) |*providers| providers.deinit(alloc);
         self.permission_rules.deinit(alloc);
         if (self.review_model) |value| alloc.free(value);
+        if (self.codemode_python) |value| alloc.free(value);
         if (self.sandbox_team) |value| alloc.free(value);
         if (self.sandbox_project) |value| alloc.free(value);
         if (self.theme) |value| alloc.free(value);
@@ -2561,6 +2571,23 @@ fn parseProfileOnlyFields(
             if (hooks_value != .bool) return error.InvalidExperimentalHooksType;
             settings.experimental_hooks = hooks_value.bool;
         }
+        if (experimental_value.object.get("codemode")) |codemode| {
+            if (codemode != .bool) return error.InvalidExperimentalCodemodeType;
+            settings.codemode_enabled = codemode.bool;
+        }
+        if (experimental_value.object.get("codemode_derived_surface")) |derived| {
+            if (derived != .bool) return error.InvalidExperimentalCodemodeDerivedSurfaceType;
+            settings.codemode_derived_surface_enabled = derived.bool;
+        }
+        if (experimental_value.object.get("codemode_python")) |python| {
+            if (python != .string) return error.InvalidExperimentalCodemodePythonType;
+            const trimmed = std.mem.trim(u8, python.string, " \t\r\n");
+            // Non-empty, no NUL, and no leading dash: the token is an argv
+            // program, never an option, and it comes from the user's profile.
+            if (trimmed.len == 0 or trimmed[0] == '-' or std.mem.findScalar(u8, trimmed, 0) != null)
+                return error.InvalidExperimentalCodemodePythonValue;
+            settings.codemode_python = try alloc.dupe(u8, trimmed);
+        }
     }
 
     if (root.object.get("effort")) |effort_value| {
@@ -2776,6 +2803,24 @@ fn parseProjectSafeFields(settings: *Settings, alloc: Allocator, root: std.json.
     }
 }
 
+/// Whether the codemode tool bridge is enabled. On unless the profile says
+/// false, so a fresh install gets the feature without editing settings.
+pub fn codemodeEnabled(settings: *const Settings) bool {
+    return settings.codemode_enabled orelse true;
+}
+
+/// Whether the codemode sandbox forwards the registry-derived tool surface.
+/// Off unless the profile turns it on.
+pub fn codemodeDerivedSurfaceEnabled(settings: *const Settings) bool {
+    return settings.codemode_derived_surface_enabled orelse false;
+}
+
+/// The interpreter codemode run_script uses for python. Null keeps the
+/// default python3; only the profile may name it, never a project file.
+pub fn codemodePython(settings: *const Settings) ?[]const u8 {
+    return settings.codemode_python;
+}
+
 fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) !void {
     try target.models.mergeOwnedFrom(alloc, &incoming.models);
     if (incoming.providers) |providers| {
@@ -2863,6 +2908,13 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) !void
     if (incoming.experimental_workspace_capture) |value| target.experimental_workspace_capture = value;
     if (incoming.experimental_sandbox_execution) |value| target.experimental_sandbox_execution = value;
     if (incoming.experimental_monitor) |value| target.experimental_monitor = value;
+    if (incoming.codemode_enabled) |value| target.codemode_enabled = value;
+    if (incoming.codemode_derived_surface_enabled) |value| target.codemode_derived_surface_enabled = value;
+    if (incoming.codemode_python) |value| {
+        if (target.codemode_python) |old| alloc.free(old);
+        target.codemode_python = value;
+        incoming.codemode_python = null;
+    }
 
     if (incoming.has_permission_rules) {
         target.permission_rules.deinit(alloc);

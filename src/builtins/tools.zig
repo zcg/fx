@@ -22,6 +22,8 @@ const grep_files_impl = @import("../tools/filesystem/grep_files.zig");
 const read_file_impl = @import("../tools/filesystem/read_file.zig");
 const write_file_impl = @import("../tools/filesystem/write_file.zig");
 const read_tool_result_impl = @import("../tools/session/read_tool_result.zig");
+const codemode_impl = @import("../tools/codemode/codemode_tool.zig");
+const codemode_host = @import("../tools/codemode/host.zig");
 const shell_impl = @import("../tools/shell/shell.zig");
 const monitor_impl = @import("../tools/monitor/monitor.zig");
 const install_skill_impl = @import("../tools/skills/install_skill.zig");
@@ -293,6 +295,13 @@ const packed_schemas = model_tool_schema.packMany(.{
         .properties = &read_tool_result_properties,
         .additional_properties = false,
     },
+    .codemode = model_tool_schema.ObjectSchemaSpec{
+        .properties = &.{
+            .{ .name = "script", .json_type = .string, .description = "JavaScript source. Call fx tools with the named form await tools.read_file({...}) or tools.call(\"tool_name\", {args}); tools.list() returns each tool's {name, description, parameters} so scripts can introspect argument shapes" },
+        },
+        .required = &.{"script"},
+        .additional_properties = false,
+    },
 });
 
 pub const toolbox = ToolSpec{
@@ -376,6 +385,7 @@ pub const glob_files = ToolSpec{
         .description = glob_files_description,
         .input_schema = packed_schemas.glob_files,
     },
+    .sandbox_reachable = true,
     .executor_kind = .glob_files,
     .activity_kind = .list,
     .requires_approval = false,
@@ -399,6 +409,7 @@ pub const grep_files = ToolSpec{
         .description = grep_files_description,
         .input_schema = packed_schemas.grep_files,
     },
+    .sandbox_reachable = true,
     .executor_kind = .grep_files,
     .activity_kind = .read,
     .requires_approval = false,
@@ -422,6 +433,7 @@ pub const read_file = ToolSpec{
         .description = read_file_description,
         .input_schema = packed_schemas.read_file,
     },
+    .sandbox_reachable = true,
     .executor_kind = .read_file,
     .activity_kind = .read,
     .requires_approval = false,
@@ -445,6 +457,7 @@ pub const write_file = ToolSpec{
         .description = write_file_description,
         .input_schema = packed_schemas.write_file,
     },
+    .sandbox_reachable = true,
     .executor_kind = .write_file,
     .activity_kind = .write,
     .requires_approval = true,
@@ -469,6 +482,7 @@ pub const edit_file = ToolSpec{
         .description = edit_file_description,
         .input_schema = packed_schemas.edit_file,
     },
+    .sandbox_reachable = true,
     .executor_kind = .edit_file,
     .activity_kind = .edit,
     .requires_approval = true,
@@ -493,6 +507,7 @@ pub const web_fetch = ToolSpec{
         .description = web_fetch_description,
         .input_schema = packed_schemas.web_fetch,
     },
+    .sandbox_reachable = true,
     .executor_kind = .web_fetch,
     .activity_kind = .read,
     .requires_approval = false,
@@ -745,6 +760,7 @@ pub const ask_user_question = ToolSpec{
         .description = ask_user_question_description,
         .input_schema = packed_schemas.ask_user_question,
     },
+    .sandbox_reachable = true,
     .executor_kind = .ask_user_question,
     .activity_kind = .ask,
     .requires_approval = false,
@@ -771,6 +787,7 @@ pub const vision = ToolSpec{
         .description = vision_description,
         .input_schema = packed_schemas.vision,
     },
+    .sandbox_reachable = true,
     .executor_kind = .vision,
     .activity_kind = .read,
     .requires_approval = true,
@@ -811,6 +828,7 @@ pub const read_tool_result = ToolSpec{
         .description = read_tool_result_description,
         .input_schema = packed_schemas.read_tool_result,
     },
+    .sandbox_reachable = true,
     .executor_kind = .read_tool_result,
     .activity_kind = .read,
     .requires_approval = false,
@@ -824,6 +842,73 @@ pub const read_tool_result = ToolSpec{
     .call = read_tool_result_impl.call,
     .reads_only_fn = read_tool_result_impl.readsOnly,
     .irreversible_fn = read_tool_result_impl.isIrreversible,
+};
+
+pub const codemode_description =
+    "JS sandbox for multi-step work in one call. Call await tools.read_file({...}); arguments are objects: tools.call(\"run_command\", {command: \"...\"}); results are JSON strings: parse before use. Confirm names via searchTools, never from memory; searchTools/describeTool/text/store/load are globals, not tools.X. No Node.js API: no import/require of fs or process, no top-level tool functions. tools.list() may be budgeted; searchTools(query) searches all; describeTool(name) returns one full schema. Defaults: 30s wall clock, 1MiB capture cap; text/console keep head+tail plus the omitted byte count; read_tool_result reads the full output. First non-empty line `// @options: {\"timeout_ms\": N, \"max_output_tokens\": N}` raises the budget (timeout " ++
+    std.fmt.comptimePrint("{d}..{d}", .{ codemode_host.min_options_timeout_ms, codemode_host.max_options_timeout_ms }) ++
+    " ms cap, output 4 bytes/token, 1MiB clamp); nested run_command gets min(requested, remaining budget) from its own start. Finish with text(summary); top-level return is invalid. store(key, value)/load(key) keep JSON values across calls; failed scripts drop their writes.";
+
+// ISSUE-23b: the description must state the nested command budget
+// truthfully (review C4 note 1) and must not grow (net word count).
+// T-29: T-27 changed the semantics to min(requested, remaining script
+// budget), sampled when the nested call starts, so the pin follows.
+test "codemode description states the nested command budget truthfully" {
+    // The whole-budget wording ("capped at it from its own start") is false
+    // since T-27: a nested run_command gets min(requested, remaining
+    // budget), and the command's own timeout counts from its own start.
+    try std.testing.expect(std.mem.find(u8, codemode_description, "also caps nested run_command") == null);
+    try std.testing.expect(std.mem.find(u8, codemode_description, "capped at it from its own start") == null);
+    try std.testing.expect(std.mem.find(u8, codemode_description, "min(requested, remaining budget) from its own start") != null);
+    // T-34 (ISSUE-34): the three recurring misuses are pinned up front, in
+    // the description the model reads before writing a script, not only in
+    // the after-the-fact error hints.
+    try std.testing.expect(std.mem.find(u8, codemode_description, "Confirm names via searchTools") != null);
+    try std.testing.expect(std.mem.find(u8, codemode_description, "never from memory") != null);
+    try std.testing.expect(std.mem.find(u8, codemode_description, "No Node.js API: no import/require of fs or process, no top-level tool functions") != null);
+    try std.testing.expect(std.mem.find(u8, codemode_description, "arguments are objects") != null);
+    try std.testing.expect(std.mem.find(u8, codemode_description, "tools.call(\"run_command\", {command: \"...\"})") != null);
+    // ISSUE-36 F-2: the script parameter description shows the object
+    // form and keeps no string-form concession wording.
+    const script_description = for (codemode.model_schema.input_schema.properties) |property| {
+        if (std.mem.eql(u8, property.name, "script")) break property.description;
+    } else unreachable;
+    try std.testing.expect(std.mem.find(u8, script_description, "tools.call(\"tool_name\", {args})") != null);
+    try std.testing.expect(std.mem.find(u8, script_description, "still works") == null);
+    // ISSUE-36 F-1: the model-facing cap is 1024 bytes and overlong text
+    // is cut at 1009, so the whole description must fit; the compressed
+    // 1023-byte, 131-word wording also stays below 169 words (C4).
+    try std.testing.expect(codemode_description.len <= model_tool_schema.description_max_bytes);
+    // T-13 (ISSUE-13): store/load are model-visible, and the success-only
+    // persistence rule is stated so the model knows failed writes drop.
+    try std.testing.expect(std.mem.find(u8, codemode_description, "store(key, value)/load(key) keep JSON values across calls") != null);
+    try std.testing.expect(std.mem.find(u8, codemode_description, "failed scripts drop their writes") != null);
+    // ISSUE-39/43: the two recurring shape traps are pinned up front:
+    // nested tool results are JSON strings, and the discovery helpers
+    // are globals that must not be called through tools.X.
+    try std.testing.expect(std.mem.find(u8, codemode_description, "results are JSON strings") != null);
+    try std.testing.expect(std.mem.find(u8, codemode_description, "are globals, not tools.X") != null);
+}
+
+pub const codemode = ToolSpec{
+    .name = "codemode",
+    .description = codemode_description,
+    .model_schema = .{
+        .name = "codemode",
+        .description = codemode_description,
+        .input_schema = packed_schemas.codemode,
+    },
+    .executor_kind = .codemode,
+    .activity_kind = .read,
+    .requires_approval = false,
+    .action_label = "Running script",
+    .completed_action_label = "Ran script",
+    .permission_target_kind = .none,
+    .decode = codemode_impl.decode,
+    .validate = codemode_impl.validate,
+    .call = codemode_impl.call,
+    .reads_only_fn = codemode_impl.readsOnly,
+    .irreversible_fn = codemode_impl.isIrreversible,
 };
 
 pub const all = [_]tool_dispatch.Tool{
@@ -957,6 +1042,41 @@ pub const advertisement_set = tool_set_contract.ToolSet{
     .order = advertisement_order[0..],
     .read_only_tool_names = read_only_tool_names[0..],
 };
+
+/// The registry and order the codemode gate adds to. The base set is shared;
+/// the gated set only appends the codemode tool so an off gate changes nothing.
+/// `build_options.codemode` is false where fx's own tools are not built (the
+/// N-API addon, both wasm surfaces), so those modules never analyze the
+/// sandbox or link QuickJS.
+pub const gated_all = if (build_options.codemode) all ++ [_]tool_dispatch.Tool{codemode} else all;
+
+const gated_names_only = if (build_options.codemode)
+    names_only ++ [_]tool_dispatch.Tool{nameOnly(codemode)}
+else
+    names_only;
+
+pub const gated_registry = tool_dispatch.Registry{
+    .tools = if (build_options.builtin_tools) gated_all[0..] else gated_names_only[0..],
+};
+
+pub const gated_advertisement_order = if (build_options.codemode)
+    advertisement_order ++ [_][]const u8{"codemode"}
+else
+    advertisement_order;
+
+pub const gated_advertisement_set = tool_set_contract.ToolSet{
+    .registry = gated_registry,
+    .order = gated_advertisement_order[0..],
+    .read_only_tool_names = read_only_tool_names[0..],
+};
+
+/// The single reader of the experimental.codemode gate: off keeps the base
+/// set untouched, on appends codemode. main.zig resolves the setting and
+/// passes the boolean here.
+pub fn gatedToolSet(enabled: bool) tool_set_contract.ToolSet {
+    if (comptime !build_options.codemode) return advertisement_set;
+    return if (enabled) gated_advertisement_set else advertisement_set;
+}
 
 pub fn lookup(name: []const u8) ?ToolSpec {
     const spec = registry.lookup(name) orelse return null;

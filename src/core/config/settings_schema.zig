@@ -147,11 +147,13 @@ fn writeKey(jw: *std.json.Stringify, key: settings_keys.Key) !void {
             try field(jw, "type", "object");
             try jw.objectField("properties");
             try jw.beginObject();
-            for (key.children(), key.childDescriptions()) |child, description| {
+            for (key.children(), key.childDescriptions(), 0..) |child, description, index| {
                 try jw.objectField(child);
                 try jw.beginObject();
                 try field(jw, "description", description);
-                try field(jw, "type", "boolean");
+                const kinds = key.childKinds();
+                const child_kind = if (index < kinds.len) kinds[index] else .boolean;
+                try field(jw, "type", if (child_kind == .string) "string" else "boolean");
                 try jw.endObject();
             }
             try jw.endObject();

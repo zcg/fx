@@ -114,6 +114,10 @@ pub const StartCapturedInput = struct {
     output_chunk_ctx: ?*anyopaque = null,
     on_output_chunk: ?command_runner.CommandOutputCallback = null,
     yield_time_ms: u32 = contract.default_yield_time_ms,
+    /// Set by the codemode nested wiring: when the command's timeout lands
+    /// at or before the yield, the wait keeps going instead of yielding, so
+    /// the outcome is the timeout kill rather than a running snapshot.
+    yield_waits_for_timeout: bool = false,
     cancel_flag: ?*std.atomic.Value(bool) = null,
     /// When set, `startCaptured` stops waiting before `yield_time_ms` and
     /// returns the command running (`steerYieldDue`). It never stops it.
@@ -1168,8 +1172,19 @@ pub const Runtime = struct {
             quiet_wait = step.wait;
             if (step.end == .ceiling) {
                 quiet_crossed = step.crossed;
-                yield_test_controls.holdTimedYield();
-                break;
+                // A timeout at or before the yield would race the running
+                // snapshot against the timeout kill. When the wiring opts in,
+                // wait for the kill instead, so the outcome is the
+                // deterministic timeout failure.
+                const timeout_at_yield = input.yield_waits_for_timeout and
+                    if (input.timeout_ms) |timeout|
+                        timeout <= input.yield_time_ms
+                    else
+                        false;
+                if (!timeout_at_yield) {
+                    yield_test_controls.holdTimedYield();
+                    break;
+                }
             }
             if (steerYieldDue(input.tool_yield_flag, started_ms, now_ms, yield_grace_ms)) {
                 quiet_crossed = quiet_notice.crossedAt(quiet_wait, now_ms, last_output_ms, limit_ms);
