@@ -683,6 +683,17 @@ fn failingLine(script: []const u8, stack: []const u8) []const u8 {
 const synchronous_result_hint = "tool results are synchronous JSON strings, not promises; use JSON.parse(r) first";
 
 fn annotatedExceptionMessage(alloc: Allocator, base: []const u8, stack: []const u8, script: []const u8, nested_result_seen: bool, face: []const bindings.Tool) ![]u8 {
+    // No module loader is installed for the sandbox: dynamic import() rejects
+    // with the engine's module text, and import.meta is module-only syntax.
+    // Name the rule, so a model stops guessing at a path or a package name.
+    if (std.mem.find(u8, base, "could not load module") != null or
+        std.mem.find(u8, base, "import.meta only valid in module code") != null)
+    {
+        return alloc.print(
+            "{s}. QuickJS sandbox: no module loader; import()/require load nothing. Reach the outside through tools.call(\"name\", args) or tools.<name>(args)",
+            .{base},
+        );
+    }
     if (std.mem.startsWith(u8, base, "SyntaxError:")) {
         const position = enginePosition(stack);
         // ISSUE-31 A: a residual JSON escape (backslash-quote at code token
@@ -906,6 +917,24 @@ fn throwStoreError(context: *c.JSContext, key_value: c.JSValue, json_len: usize,
     );
 }
 
+/// Appends one console argument. An Error renders as its `Name: message`
+/// text, which is what pi's console prints: JSON.stringify would report
+/// "{}" and tell the model nothing about what threw. Every other value,
+/// including an Error nested inside an object, renders as before.
+fn appendConsoleValue(host: *Host, ctx: *c.JSContext, value: c.JSValueConst) ?AppendOutcome {
+    if (c.JS_IsError(value)) {
+        var len: usize = 0;
+        // ToString on an Error is Error.prototype.toString: "Name: message".
+        const ptr = c.JS_ToCStringLen(ctx, &len, value) orelse return null;
+        defer c.JS_FreeCString(ctx, ptr);
+        return appendCapped(host, &host.console_buf, &host.console_dropped_bytes, ptr[0..len]);
+    }
+    var len: usize = 0;
+    const ptr = renderCValue(host, ctx, value, &len) orelse return null;
+    defer c.JS_FreeCString(ctx, ptr);
+    return appendCapped(host, &host.console_buf, &host.console_dropped_bytes, ptr[0..len]);
+}
+
 fn consoleLogCallback(ctx: ?*c.JSContext, _: c.JSValue, argc: c_int, argv: [*c]c.JSValue) callconv(.c) c.JSValue {
     const context = ctx orelse return js_exception;
     const host: *Host = @ptrCast(@alignCast(c.JS_GetContextOpaque(context) orelse return js_exception));
@@ -919,10 +948,8 @@ fn consoleLogCallback(ctx: ?*c.JSContext, _: c.JSValue, argc: c_int, argv: [*c]c
                 .out_of_memory => return c.JS_ThrowOutOfMemory(context),
             }
         }
-        var len: usize = 0;
-        const ptr = renderCValue(host, context, argv[@intCast(index)], &len) orelse return js_exception;
-        defer c.JS_FreeCString(context, ptr);
-        switch (appendCapped(host, &host.console_buf, &host.console_dropped_bytes, ptr[0..len])) {
+        const outcome = appendConsoleValue(host, context, argv[@intCast(index)]) orelse return js_exception;
+        switch (outcome) {
             .complete => {},
             .truncated => truncated = true,
             .out_of_memory => return c.JS_ThrowOutOfMemory(context),
@@ -1318,10 +1345,16 @@ fn toolsCallCallback(ctx: ?*c.JSContext, _: c.JSValue, argc: c_int, argv: [*c]c.
     // model does not need to remember JSON.stringify for every call.
     // JS_JSONStringify uses the real JSON implementation, so a script
     // cannot shadow it, and the single defer owns the one held value.
-    var args_value = argv[1];
+    // A call with no argument at all reaches the tool as {}, so its own
+    // field errors name the missing field instead of a JSON parse failure.
+    const missing_args = c.JS_IsUndefined(argv[1]) or c.JS_IsNull(argv[1]);
+    const empty_args = if (missing_args) c.JS_NewObject(context) else js_undefined;
+    if (c.JS_IsException(empty_args)) return js_exception;
+    defer if (missing_args) c.JS_FreeValue(context, empty_args);
+    var args_value = if (missing_args) empty_args else argv[1];
     var args_from_object = false;
-    if (c.JS_IsObject(argv[1])) {
-        args_value = c.JS_JSONStringify(context, argv[1], js_undefined, js_undefined);
+    if (c.JS_IsObject(args_value)) {
+        args_value = c.JS_JSONStringify(context, args_value, js_undefined, js_undefined);
         if (c.JS_IsException(args_value)) return js_exception;
         args_from_object = true;
     }
@@ -1539,6 +1572,48 @@ test "codemode console.info, warn, error, and debug write like console.log" {
     // as console.log; one stream for every level.
     try std.testing.expectEqualStrings("i 1\n{\"a\":1}\ne\n\n", result.console);
     try std.testing.expectEqualStrings("", result.text);
+}
+
+test "codemode console renders an Error as its name and message" {
+    var host = Host.init(std.testing.allocator, .{});
+    defer host.deinit();
+
+    var result = try host.eval(
+        \\console.log(new Error("boom"));
+        \\console.warn(new TypeError("bad"));
+        \\console.error({e: new Error("nested")});
+        \\"ok";
+    );
+    defer result.deinit();
+    try std.testing.expectEqualStrings("ok", result.value);
+    // Top-level Errors print like pi's console; an Error nested in an object
+    // keeps the JSON rendering every other object gets.
+    try std.testing.expectEqualStrings("Error: boom\nTypeError: bad\n{\"e\":{}}\n", result.console);
+}
+
+test "codemode module errors name the missing module loader" {
+    const first = try annotatedExceptionMessage(
+        std.testing.allocator,
+        "ReferenceError: could not load module 'left-pad'",
+        "",
+        "await import('left-pad');",
+        false,
+        bindings.tools[0..],
+    );
+    defer std.testing.allocator.free(first);
+    try std.testing.expect(std.mem.find(u8, first, "no module loader") != null);
+    try std.testing.expect(std.mem.find(u8, first, "tools.call(\"name\", args)") != null);
+
+    const second = try annotatedExceptionMessage(
+        std.testing.allocator,
+        "SyntaxError: import.meta only valid in module code",
+        "",
+        "import.meta;",
+        false,
+        bindings.tools[0..],
+    );
+    defer std.testing.allocator.free(second);
+    try std.testing.expect(std.mem.find(u8, second, "no module loader") != null);
 }
 
 test "codemode text renders object arguments as JSON" {
@@ -1815,6 +1890,39 @@ const CountBackend = struct {
         return allocator.dupe(u8, "{\"ok\":true}");
     }
 };
+
+/// Records the argument JSON of the last nested call, so a test can prove
+/// what the sandbox handed the tool for a call with no arguments.
+const ArgsBackend = struct {
+    args: [64]u8 = undefined,
+    args_len: usize = 0,
+    calls: usize = 0,
+    fn call(raw_ctx: ?*anyopaque, allocator: Allocator, _: bindings.Tool, args_json: []const u8) anyerror![]u8 {
+        const self: *ArgsBackend = @ptrCast(@alignCast(raw_ctx.?));
+        self.calls += 1;
+        self.args_len = @min(args_json.len, self.args.len);
+        @memcpy(self.args[0..self.args_len], args_json[0..self.args_len]);
+        return allocator.dupe(u8, "{\"ok\":true}");
+    }
+};
+
+test "codemode tools.call without arguments sends an empty object" {
+    var host = Host.init(std.testing.allocator, .{});
+    defer host.deinit();
+    var fake = ArgsBackend{};
+    host.setToolBackend(.{ .ctx = &fake, .call = ArgsBackend.call });
+
+    var result = try host.eval(
+        \\var first = await tools.call("read_file");
+        \\var second = await tools.call("read_file", null);
+        \\first.length + second.length;
+    );
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    // Both the missing and the null argument reach the tool as an empty
+    // object, so the tool's own field error decides what to report.
+    try std.testing.expectEqualStrings("{}", fake.args[0..fake.args_len]);
+}
 
 /// Simulates the ambient budget killing a nested command: the call starts
 /// before the deadline, blocks past it, then returns the timeout error the

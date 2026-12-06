@@ -71,6 +71,9 @@ pub const ToolDetailRecord = struct {
     command_display: ?[]u8 = null,
     command_action_label: ?[]u8 = null,
     result: ?[]u8 = null,
+    /// Whether the result was cut by the tool's own cap. A compact codemode
+    /// card names the saved full output only for such a result.
+    result_truncated: bool = false,
     /// The notice lines of a shell run's result, joined by newlines, as the person sees them
     /// (`ToolResultMemory.notice`). Only the call's own end sets it.
     notice: ?[]u8 = null,

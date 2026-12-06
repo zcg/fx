@@ -70,6 +70,9 @@ pub const Input = struct {
     /// The saved result handle, when the full output was externalized. A
     /// collapsed card names it so the reader can open the rest.
     result_handle: ?[]const u8 = null,
+    /// Whether the tool cut the result. A clean preview of a cut result still
+    /// needs the handle note, because the preview is not the whole output.
+    result_truncated: bool = false,
     /// The tool's result body, when the call has one. The nested-call summary
     /// it may carry is parsed unless `detail_json` supplies the calls, and the
     /// rest of it is the output.
@@ -125,17 +128,26 @@ pub fn render(alloc: Allocator, input: Input) !?Card {
     const script_lines = scriptLineCount(script);
     const shown_script_lines = if (input.expanded) script_lines else @min(script_lines, collapsed_script_lines);
     if (shown_script_lines > 0) {
+        var hidden_script_rows: usize = 0;
         try appendScript(
             alloc,
             &out,
             &rows,
             firstScriptLines(script, shown_script_lines),
+            // A panel spends one row on each border, so the cap covers the
+            // ten script rows plus that chrome before it hides content.
+            if (input.expanded) null else collapsed_script_lines + 2,
+            &hidden_script_rows,
             input.styles,
             provenance,
             width,
         );
-        if (script_lines > shown_script_lines) {
-            const note = try alloc.print("... ({d} more lines; Ctrl+O for all)", .{script_lines - shown_script_lines});
+        // A generated script is often one long line: the panel wraps it into
+        // many rows, so the collapsed cap counts rendered rows, not source
+        // lines, and the note names every row it hid.
+        if (!input.expanded) hidden_script_rows += script_lines - shown_script_lines;
+        if (hidden_script_rows > 0) {
+            const note = try alloc.print("... ({d} more lines; Ctrl+O for all)", .{hidden_script_rows});
             defer alloc.free(note);
             try appendPlainRow(alloc, &out, &rows, note, input.styles, provenance, width);
         }
@@ -186,7 +198,7 @@ pub fn render(alloc: Allocator, input: Input) !?Card {
 
     // The body is right below in Ctrl+O, and a small inline result needs no
     // pointer; only a collapsed card with spilled output names the handle.
-    if (!input.expanded and externalized) if (input.result_handle) |handle| {
+    if (!input.expanded and (externalized or input.result_truncated)) if (input.result_handle) |handle| {
         if (handle.len > 0) {
             const note = try alloc.print("Full output: {f}", .{text_utils.terminalSafe(handle)});
             defer alloc.free(note);
@@ -248,6 +260,8 @@ fn appendScript(
     out: *std.ArrayList(u8),
     rows: *std.ArrayList(LineProvenance),
     code: []const u8,
+    max_rows: ?usize,
+    hidden_rows: *usize,
     styles: Styles,
     provenance: LineProvenance,
     width: u16,
@@ -258,8 +272,14 @@ fn appendScript(
     }, width, styles.code_highlight_theme);
     defer alloc.free(panel);
     var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, panel, "\n"), '\n');
+    var shown: usize = 0;
     while (lines.next()) |line| {
+        if (max_rows) |limit| if (shown >= limit) {
+            hidden_rows.* += 1;
+            continue;
+        };
         try appendStyledRow(alloc, out, rows, line, styles.reset_style, provenance, width);
+        shown += 1;
     }
 }
 
@@ -277,10 +297,13 @@ fn appendCallRow(
     const kind = callKind(call.outcome, script_settled);
     const name = try alloc.print("{f}", .{text_utils.terminalSafe(call.name)});
     defer alloc.free(name);
-    const args_limit: usize = if (expanded) 200 else 80;
+    const args_limit: usize = if (expanded) std.math.maxInt(usize) else 80;
     const safe_args = try alloc.print("{f}", .{text_utils.terminalSafeTextLine(call.args)});
     defer alloc.free(safe_args);
-    const args_text = if (display_width.visibleWidthIgnoringAnsi(safe_args) > args_limit)
+    const no_args = safe_args.len == 0 or std.mem.eql(u8, std.mem.trim(u8, safe_args, " "), "{}");
+    const args_text = if (no_args)
+        try alloc.dupe(u8, "")
+    else if (display_width.visibleWidthIgnoringAnsi(safe_args) > args_limit)
         try alloc.print("{s}...", .{display_width.prefixByWidthIgnoringAnsi(safe_args, args_limit - 3)})
     else
         try alloc.dupe(u8, safe_args);
@@ -1126,6 +1149,61 @@ test "a stored result wrapper is stripped from the card" {
     try std.testing.expect(std.mem.find(u8, plain, "<tool_result_preview") == null);
     try std.testing.expect(std.mem.find(u8, plain, "PREVIEW_LINE") != null);
     try std.testing.expect(std.mem.find(u8, plain, "Full output: result-1.txt") != null);
+}
+
+test "a one-line script collapses by rendered rows" {
+    const alloc = std.testing.allocator;
+    const script = try std.mem.concat(alloc, u8, &.{ "const x = \"", text_utils.repeat("x", 2000), "\";" });
+    defer alloc.free(script);
+    var card = (try render(alloc, .{
+        .entry_id = test_entry_id,
+        .script = script,
+        .outcome = .completed,
+        .cols = 80,
+        .styles = test_styles,
+    })) orelse return error.TestExpectedCard;
+    defer card.deinit(alloc);
+    try expectFits(80, card.bytes);
+    const plain = try stripAnsi(alloc, card.bytes);
+    defer alloc.free(plain);
+    try std.testing.expect(std.mem.count(u8, plain, "\n") <= 20);
+    try std.testing.expect(std.mem.find(u8, plain, "more lines; Ctrl+O for all") != null);
+}
+
+test "a clean preview of a cut result still names its full output" {
+    const alloc = std.testing.allocator;
+    var card = (try render(alloc, .{
+        .entry_id = test_entry_id,
+        .script = "text(\"PREVIEW\");",
+        .result = "PREVIEW\n",
+        .result_handle = "result-2.txt",
+        .result_truncated = true,
+        .outcome = .completed,
+        .cols = 80,
+        .styles = test_styles,
+    })) orelse return error.TestExpectedCard;
+    defer card.deinit(alloc);
+    const plain = try stripAnsi(alloc, card.bytes);
+    defer alloc.free(plain);
+    try std.testing.expect(std.mem.find(u8, plain, "PREVIEW") != null);
+    try std.testing.expect(std.mem.find(u8, plain, "Full output: result-2.txt") != null);
+}
+
+test "a clean small result keeps no full-output note" {
+    const alloc = std.testing.allocator;
+    var card = (try render(alloc, .{
+        .entry_id = test_entry_id,
+        .script = "text(\"SMALL\");",
+        .result = "SMALL\n",
+        .result_handle = "result-3.txt",
+        .outcome = .completed,
+        .cols = 80,
+        .styles = test_styles,
+    })) orelse return error.TestExpectedCard;
+    defer card.deinit(alloc);
+    const plain = try stripAnsi(alloc, card.bytes);
+    defer alloc.free(plain);
+    try std.testing.expect(std.mem.find(u8, plain, "Full output:") == null);
 }
 
 test "a settled script marks its still-running nested call stopped" {

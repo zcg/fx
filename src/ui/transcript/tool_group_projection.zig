@@ -363,6 +363,7 @@ fn codemodeGroupBlock(
         .detail_json = record.detail_json,
         .outcome = record.outcome,
         .result_handle = record.result_handle,
+        .result_truncated = record.result_truncated,
         .expanded = false,
         .cols = cols,
         .styles = styles,

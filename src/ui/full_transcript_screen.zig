@@ -311,6 +311,9 @@ const StoredResult = struct {
     required_replay_unavailable: bool = false,
     retained_command_complete: bool = false,
     line_prefix: []const u8 = "  ",
+    /// Skip a codemode body's own nested-call summary, which the card above
+    /// already rendered as rows. Relative to the presentation range's start.
+    start_offset: usize = 0,
 
     fn deinit(self: StoredResult, alloc: Allocator) void {
         if (self.retained_command_fallback) |bytes| alloc.free(bytes);
@@ -5404,10 +5407,11 @@ const StoredResultSourceStream = struct {
         var reader = try openStoredResultReader(alloc, capability, stored);
         errdefer reader.deinit();
         const range = try storedResultPresentationRange(alloc, &reader);
+        const skip = @min(stored.start_offset, range.end - range.start);
         return .{
             .reader = reader,
             .range = range,
-            .offset = range.start,
+            .offset = range.start + skip,
             .terminal_safe = .{ .prefix = stored.line_prefix },
         };
     }
@@ -7301,6 +7305,34 @@ fn detailHasAdjacentFullDiff(
     return false;
 }
 
+/// The byte offset where a successful codemode body's output starts, after
+/// the nested-call summary the card has already drawn as rows. Zero when the
+/// preview is not that shape, or is too short to find the summary's end, so
+/// the caller never loses the head of a failure body.
+fn codemodeStoredOutputStart(preview: ?[]const u8) usize {
+    const body = preview orelse return 0;
+    const title = "Nested tool calls (not undone):";
+    if (!std.mem.startsWith(u8, body, title)) return 0;
+    var cursor = title.len;
+    if (cursor < body.len and body[cursor] == '\n') cursor += 1;
+    while (cursor < body.len) {
+        const line_end = std.mem.findScalarPos(u8, body, cursor, '\n') orelse return 0;
+        const line = std.mem.trim(u8, body[cursor..line_end], " \t\r");
+        if (line.len == 0) return line_end + 1;
+        if (!std.mem.startsWith(u8, line, "- ")) return 0;
+        cursor = line_end + 1;
+    }
+    return 0;
+}
+
+test "a codemode stored body skips the summary the card draws" {
+    const body = "Nested tool calls (not undone):\n- read_file: ok (1ms)\n\nOUT\n";
+    const offset = codemodeStoredOutputStart(body);
+    try std.testing.expect(offset > 0);
+    try std.testing.expect(std.mem.startsWith(u8, body[offset..], "OUT"));
+    try std.testing.expectEqual(@as(usize, 0), codemodeStoredOutputStart("codemode script failed: boom"));
+}
+
 /// Draws the pi-style codemode card under its row when the call ran a script.
 /// Writes the leading blank row only on success, so a malformed or missing
 /// script falls through to the ordinary detail body. The script is parsed in
@@ -7335,6 +7367,7 @@ fn appendCodemodeCard(
         // card does not repeat its preview here.
         .result = if (detail.result_handle != null) null else detail.result,
         .result_handle = detail.result_handle,
+        .result_truncated = detail.result_truncated,
         .detail_json = detail.detail_json,
         .outcome = detail.outcome,
         .expanded = true,
@@ -7432,7 +7465,9 @@ fn appendDetailContent(
             stored.owner_entry_id = detail.entry_id;
             // A codemode card's body sits at two spaces, so its saved tail
             // continues that column instead of the ordinary four-space detail.
-            stored.line_prefix = if (std.mem.eql(u8, detail.tool_name, "codemode")) "  " else detail_indent;
+            const is_codemode = std.mem.eql(u8, detail.tool_name, "codemode");
+            stored.line_prefix = if (is_codemode) "  " else detail_indent;
+            if (is_codemode) stored.start_offset = codemodeStoredOutputStart(detail.result);
             try builder.appendStoredResult(stored);
         };
         return .{ .attached = true, .ends_with_newline = true };

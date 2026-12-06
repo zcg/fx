@@ -5361,6 +5361,7 @@ const PendingToolDetailStart = struct {
 
 const PendingToolDetailTerminal = struct {
     result: ?[]u8 = null,
+    result_truncated: bool = false,
     notice: ?[]u8 = null,
     result_handle: ?[]u8 = null,
     command_artifact_handle: ?[]u8 = null,
@@ -8107,6 +8108,7 @@ pub const TranscriptRuntime = struct {
         if (result) |value| pending.result = try alloc.dupe(u8, value);
         if (result_memory) |memory| {
             if (memory.notice) |text| pending.notice = try alloc.dupe(u8, text);
+            pending.result_truncated = memory.truncated;
         }
         const result_handle = if (result_memory) |memory| memory.output_handle else null;
         if (result_handle) |handle| pending.result_handle = try alloc.dupe(u8, handle);
@@ -8170,6 +8172,7 @@ pub const TranscriptRuntime = struct {
             detail.result = owned;
             pending.result = null;
         }
+        detail.result_truncated = pending.result_truncated;
         if (pending.notice) |owned| {
             if (detail.notice) |old| alloc.free(old);
             detail.notice = owned;

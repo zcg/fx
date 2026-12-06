@@ -232,8 +232,10 @@ pub const Runtime = struct {
         try self.checkPendingError();
         self.thinking = false;
         _ = self.shell.applyToolLifecycle(self.alloc, event) catch |err| {
-            if (err != error.UnknownToolLifecycleIdentity or !self.restarted_below_prompt) return self.failWith(err);
-            debug_trace.logf("ask", "tool event for a call that started above the prompt has no row here", .{});
+            // An unplaceable lifecycle event is a stale or out-of-band
+            // producer, not a reason to abort a one-shot answer.
+            if (err != error.UnknownToolLifecycleIdentity) return self.failWith(err);
+            debug_trace.logf("ask", "dropped unplaceable tool lifecycle kind={s}", .{@tagName(event)});
             return;
         };
         if (self.command_rows) |rows| switch (event) {

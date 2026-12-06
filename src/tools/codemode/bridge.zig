@@ -996,7 +996,7 @@ const run_script_properties = [_]model_tool_schema.Property{
 };
 pub const run_script_model_schema = model_tool_schema.FunctionSchema{
     .name = "run_script",
-    .description = "Run code with an fx-picked interpreter. python: the body runs inline via python3 -c. shell: the command line.",
+    .description = "Run code with an fx-picked interpreter. python: the body runs inline via the platform Python. shell: the command line.",
     .input_schema = model_tool_schema.ObjectSchema.pack(.{
         .properties = &run_script_properties,
         .required = &.{ "language", "code" },
