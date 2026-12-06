@@ -127,6 +127,21 @@ fn publishNestedProgress(
     );
 }
 
+/// Clears the progress channels a nested call cannot name. The outer
+/// Codemode lifecycle owns the only row this work is shown in, so these
+/// callbacks would carry the nested call id into a reducer that never
+/// admitted it.
+fn silenceNestedLifecycleProgress(check: *tool_runtime.Context) void {
+    check.tool_progress_ctx = null;
+    check.on_tool_progress = null;
+    check.web_search_progress_ctx = null;
+    check.on_web_search_progress = null;
+    check.web_fetch_progress_ctx = null;
+    check.on_web_fetch_progress = null;
+    check.mcp_progress_ctx = null;
+    check.on_mcp_progress = null;
+}
+
 fn applyAmbientBudget(check: *tool_runtime.Context, state: *const tool_runtime.CodemodeHostState) void {
     const budget = state.ambient_budget_ms orelse return;
     const now_ms = io_mod.milliTimestamp();
@@ -212,6 +227,11 @@ fn call(
     }
 
     var check = ctx;
+    // A nested call has no lifecycle row of its own. A progress callback it
+    // inherits from the outer tool would publish under the nested call id,
+    // which the transcript has never seen, so the UI would reject it. The
+    // codemode bridge publishes this call's state through `state` instead.
+    silenceNestedLifecycleProgress(&check);
     // Cap every nested shell run at the script's remaining wall clock: a
     // stalled command is killed at the budget instead of blocking the
     // synchronous callback until it recovers on its own.
@@ -1866,6 +1886,41 @@ test "schemas errors when a whitelisted name is missing from the registry" {
     const partial = tool_dispatch.Registry{ .tools = builtin_tools.registry.tools[0..1] };
     try std.testing.expectError(error.SchemaMissing, schemas(arena, partial, &bindings.tools));
 }
+
+test "nested calls silence progress channels they cannot name" {
+    // Each of these callbacks would name the nested call id as a lifecycle
+    // row. Only the outer codemode call has one, so nested progress must use
+    // the codemode's own structured publisher.
+    var fixture = TestCodemodeRuntime{};
+    defer fixture.deinit(std.testing.allocator);
+    var check = fixture.context();
+    var marker: u8 = 0;
+    check.tool_progress_ctx = @ptrCast(&marker);
+    check.on_tool_progress = testToolProgress;
+    check.web_search_progress_ctx = @ptrCast(&marker);
+    check.on_web_search_progress = testWebSearchProgress;
+    check.web_fetch_progress_ctx = @ptrCast(&marker);
+    check.on_web_fetch_progress = testWebFetchProgress;
+    check.mcp_progress_ctx = @ptrCast(&marker);
+    check.on_mcp_progress = testToolProgress;
+
+    silenceNestedLifecycleProgress(&check);
+
+    try std.testing.expect(check.tool_progress_ctx == null);
+    try std.testing.expect(check.on_tool_progress == null);
+    try std.testing.expect(check.web_search_progress_ctx == null);
+    try std.testing.expect(check.on_web_search_progress == null);
+    try std.testing.expect(check.web_fetch_progress_ctx == null);
+    try std.testing.expect(check.on_web_fetch_progress == null);
+    try std.testing.expect(check.mcp_progress_ctx == null);
+    try std.testing.expect(check.on_mcp_progress == null);
+}
+
+fn testToolProgress(_: *anyopaque, _: types.ToolLifecycleId, _: []const u8) void {}
+
+fn testWebSearchProgress(_: *anyopaque, _: []const u8, _: types.WebSearchProgress) void {}
+
+fn testWebFetchProgress(_: *anyopaque, _: []const u8, _: types.WebFetchProgress) void {}
 
 test "bridge caps nested commands with the script budget fields" {
     // ISSUE-28: the nested command receives the script's REMAINING wall
