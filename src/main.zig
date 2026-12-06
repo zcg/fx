@@ -761,18 +761,10 @@ const App = struct {
     /// Whether the credential's team has Token Pass: the check that asks.
     token_pass_check: token_pass_check.State = .{},
     workspace_root: []u8 = &.{},
-    /// Resolved experimental.codemode gate, cached after the first read.
-    codemode_gate: ?bool = null,
-    /// Resolved experimental.codemode_derived_surface gate, cached after the
-    /// first read.
-    codemode_derived_surface_gate: ?bool = null,
-    /// Resolved experimental.codemode_python interpreter, cached after the
+    /// Resolved codemode_python interpreter, cached after the
     /// first read. Null keeps python3.
     codemode_python_gate: ?[]const u8 = null,
     codemode_python_resolved: bool = false,
-    /// Whether the cached gates were resolved before bootstrap named the real
-    /// workspace root, when a workspace-scoped override can still miss.
-    codemode_gate_from_cwd: bool = false,
     workspace_identity: statusline_identity.Runtime = .{},
     workspace_host: WorkspaceHostRuntime = .{},
     workspace: app_workspace_runtime.State = .{},
@@ -1029,7 +1021,7 @@ const App = struct {
 
         if (launch.modifiers.profile_name) |name| {
             if (comptime host_profile.tools) {
-                try ProfileAppRuntime.applyLaunchProfile(&app, name, builtin_context.prompt_policy.system_prompt, builtin_tools.gatedToolSet(app.codemodeGate()));
+                try ProfileAppRuntime.applyLaunchProfile(&app, name, builtin_context.prompt_policy.system_prompt, builtin_tools.gatedToolSet());
             }
         }
         const launch_profile = &app.main_agent.profile.profile;
@@ -1093,7 +1085,7 @@ const App = struct {
         // toolbox.
         if (launch.modifiers.profile_name != null) {
             if (comptime host_profile.tools) {
-                try ProfileAppRuntime.narrowProfileTools(&app, &app.main_agent, builtin_tools.gatedToolSet(app.codemodeGate()));
+                try ProfileAppRuntime.narrowProfileTools(&app, &app.main_agent, builtin_tools.gatedToolSet());
             }
         }
         if (comptime host_profile.durable_sessions or host_profile.js_host_sessions) {
@@ -2616,48 +2608,6 @@ const App = struct {
         return self.mcp.serverNames(alloc);
     }
 
-    /// Whether the codemode tool is offered. Read on demand from merged
-    /// profile settings and cached for the app's life: a half-open gate
-    /// mid-session would advertise a tool dispatch cannot answer. On when the
-    /// profile says nothing.
-    fn codemodeGate(self: *const App) bool {
-        if (self.codemode_gate) |enabled| {
-            // A gate resolved before bootstrap named the real workspace root
-            // is re-read once, so a workspace-scoped override applies.
-            if (!self.codemode_gate_from_cwd or self.workspace_root.len == 0) return enabled;
-            // The derived-surface and interpreter caches were resolved from
-            // the same cwd-scoped settings, so they go with the gate.
-            if (self.codemode_python_gate) |value| self.alloc.free(@constCast(value));
-            @constCast(self).codemode_python_gate = null;
-            @constCast(self).codemode_python_resolved = false;
-            @constCast(self).codemode_derived_surface_gate = null;
-        }
-        const from_cwd = self.workspace_root.len == 0;
-        const root = if (from_cwd) "." else self.workspace_root;
-        const enabled = blk: {
-            var settings = config_runtime.loadMergedSettings(self.alloc, root) catch break :blk true;
-            defer settings.deinit(self.alloc);
-            break :blk config_runtime.codemodeEnabled(&settings);
-        };
-        @constCast(self).codemode_gate = enabled;
-        @constCast(self).codemode_gate_from_cwd = from_cwd;
-        return enabled;
-    }
-
-    /// Whether codemode scripts may name the registry-derived tool surface.
-    /// Off when the profile says nothing.
-    pub fn codemodeDerivedSurface(self: *const App) bool {
-        if (self.codemode_derived_surface_gate) |enabled| return enabled;
-        const root = if (self.workspace_root.len == 0) "." else self.workspace_root;
-        const enabled = blk: {
-            var settings = config_runtime.loadMergedSettings(self.alloc, root) catch break :blk false;
-            defer settings.deinit(self.alloc);
-            break :blk config_runtime.codemodeDerivedSurfaceEnabled(&settings);
-        };
-        @constCast(self).codemode_derived_surface_gate = enabled;
-        return enabled;
-    }
-
     /// The python interpreter codemode run_script uses. Null keeps python3.
     pub fn codemodePython(self: *const App) ?[]const u8 {
         if (self.codemode_python_resolved) return self.codemode_python_gate;
@@ -2675,7 +2625,7 @@ const App = struct {
 
     fn effectiveToolSet(self: *const App, agent: *const agents.Agent) tool_set_contract.ToolSet {
         if (comptime host_profile.tools) {
-            return agent.profile_tools orelse builtin_tools.gatedToolSet(self.codemodeGate());
+            return agent.profile_tools orelse builtin_tools.gatedToolSet();
         }
         return browser_workspace_tools.selectToolSet(
             false,
@@ -2694,7 +2644,7 @@ const App = struct {
     /// fx's tools before any agent profile narrows them: what a profile that
     /// sets tools chooses from.
     pub fn baseToolSet(self: *const App) tool_set_contract.ToolSet {
-        if (comptime host_profile.tools) return builtin_tools.gatedToolSet(self.codemodeGate());
+        if (comptime host_profile.tools) return builtin_tools.gatedToolSet();
         return browser_workspace_tools.selectToolSet(false, self.workspaceHostInfo() != null);
     }
 
@@ -4473,7 +4423,7 @@ const App = struct {
     /// Applies profile `name` to instance `agent`.
     pub fn applyInstanceProfile(self: *App, agent: *agents.Agent, name: []const u8) !void {
         if (comptime host_profile.tools) {
-            try ProfileAppRuntime.applyProfile(self, agent, name, builtin_context.prompt_policy.system_prompt, builtin_tools.gatedToolSet(self.codemodeGate()));
+            try ProfileAppRuntime.applyProfile(self, agent, name, builtin_context.prompt_policy.system_prompt, builtin_tools.gatedToolSet());
             try ProfileAppRuntime.reportProfile(self, agent, "instance");
         }
     }
@@ -4482,7 +4432,7 @@ const App = struct {
     /// `--profile` would have: its tools, prompt, and permission mode.
     pub fn applyFirstInstanceProfile(self: *App, name: []const u8) !void {
         if (comptime host_profile.tools) {
-            try ProfileAppRuntime.applyLaunchProfile(self, name, builtin_context.prompt_policy.system_prompt, builtin_tools.gatedToolSet(self.codemodeGate()));
+            try ProfileAppRuntime.applyLaunchProfile(self, name, builtin_context.prompt_policy.system_prompt, builtin_tools.gatedToolSet());
             try ProfileAppRuntime.applyLaunchMode(self);
         }
     }
@@ -5811,19 +5761,9 @@ test "native app preserves the built-in tool set without workspace metadata" {
     try std.testing.expectEqual(builtin_tools.registry.tools.len, registry.tools.len);
 
     const advertised = app.toolAdvertisementSet(app.screenAgent());
-    const gated = builtin_tools.gatedToolSet(true);
+    const gated = builtin_tools.gatedToolSet();
     try std.testing.expect(advertised.order.ptr == gated.order.ptr);
     try std.testing.expectEqual(gated.order.len, advertised.order.len);
-}
-
-/// The tool set a headless entry uses: the codemode gate resolved from the
-/// profile, so `fx ask`, `fx pr`, and `fx issue` run the same tools the screen
-/// does. A settings read that fails keeps the default, which is on.
-fn entryToolSet() tool_set_contract.ToolSet {
-    const alloc = std.heap.c_allocator;
-    var settings = config_runtime.loadMergedSettings(alloc, ".") catch return builtin_tools.gatedToolSet(true);
-    defer settings.deinit(alloc);
-    return builtin_tools.gatedToolSet(config_runtime.codemodeEnabled(&settings));
 }
 
 fn fullEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
@@ -5856,7 +5796,7 @@ fn fullEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
         .max_history_turns = max_history_turns,
         .context_registry = default_context_registry,
         .mode_registry = builtin_modes.registry,
-        .tool_set = entryToolSet(),
+        .tool_set = builtin_tools.gatedToolSet(),
         .inspect_mcp_profile_config = builtin_mcp.inspectProfileConfig,
         .inspect_mcp_local_config = builtin_mcp.inspectLocalConfig,
         .load_mcp_host = builtin_mcp.loadHost,

@@ -6489,6 +6489,7 @@ pub const TranscriptRuntime = struct {
                 alloc,
                 progress.id,
                 progress.text,
+                progress.detail,
             ),
             .terminal => |terminal| self.applyTerminalLifecycle(
                 alloc,
@@ -7171,6 +7172,7 @@ pub const TranscriptRuntime = struct {
         alloc: Allocator,
         id: types.ToolLifecycleId,
         text: []const u8,
+        detail: ?types.ToolDetailPayload,
     ) !?types.ToolActivityKind {
         const record = self.notebook.lifecycle_state.recordPtr(id) orelse {
             if (self.notebook.lifecycle_state.isFenced(id.turn_id)) {
@@ -7187,6 +7189,16 @@ pub const TranscriptRuntime = struct {
         if (record.phase == .terminal) {
             traceLateLifecycleEvent(id, "progress");
             return null;
+        }
+        if (detail) |payload| {
+            if (payload.kind == .codemode) {
+                if (self.toolDetailPtr(record.entry_id)) |saved| {
+                    const copied = try alloc.dupe(u8, payload.json);
+                    if (saved.detail_json) |old| alloc.free(old);
+                    saved.detail_json = copied;
+                    self.markTranscriptContentDirtyFrom(record.entry_id);
+                }
+            }
         }
         const line = try lifecycleLine(alloc, text);
         defer alloc.free(line);

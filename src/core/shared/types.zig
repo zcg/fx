@@ -313,6 +313,17 @@ pub const CommandPlacement = enum {
     }
 };
 
+/// Structured detail a tool can attach to its own live row. The bytes are
+/// JSON owned by the producer for the duration of the push; the transcript
+/// copies what it keeps. Kinds are additive so a host that does not know one
+/// still shows the row's text.
+pub const ToolDetailPayload = struct {
+    kind: Kind = .codemode,
+    json: []const u8,
+
+    pub const Kind = enum { codemode };
+};
+
 pub const ToolLifecycleEvent = union(enum) {
     provisional: struct {
         id: ToolLifecycleId,
@@ -359,6 +370,11 @@ pub const ToolLifecycleEvent = union(enum) {
     progress: struct {
         id: ToolLifecycleId,
         text: []const u8,
+        /// Optional structured detail for this call's own row. A host that
+        /// does not know the kind keeps rendering `text`; the transcript
+        /// stores the JSON with the row for a richer view. Borrowed for this
+        /// push only.
+        detail: ?ToolDetailPayload = null,
     },
     terminal: struct {
         id: ToolLifecycleId,

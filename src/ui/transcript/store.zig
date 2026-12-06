@@ -2143,6 +2143,11 @@ pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !T
     else
         null;
     errdefer if (arguments_json) |value| alloc.free(value);
+    const detail_json = if (source.detail_json) |value|
+        try alloc.dupe(u8, value)
+    else
+        null;
+    errdefer if (detail_json) |value| alloc.free(value);
     const command_display = if (source.command_display) |value|
         try alloc.dupe(u8, value)
     else
@@ -2205,6 +2210,7 @@ pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !T
         .captured_command = source.captured_command,
         .activity_kind = source.activity_kind,
         .arguments_json = arguments_json,
+        .detail_json = detail_json,
         .command_display = command_display,
         .command_action_label = command_action_label,
         .result = result,

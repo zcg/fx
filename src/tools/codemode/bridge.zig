@@ -12,6 +12,7 @@ const builtin_tools = @import("../../builtins/tools.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const model_tool_schema = @import("../../core/tooling/model_tool_schema.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const windows_shell = @import("../../core/shared/windows_shell.zig");
 const host_mod = @import("host.zig");
@@ -58,6 +59,74 @@ fn argumentError(raw_ctx: ?*anyopaque) ?[]const u8 {
 /// at that cap instead of blocking the synchronous callback past the
 /// script deadline. No recorded budget (tests, direct runs) keeps the
 /// previous never-times-out nesting behavior.
+/// Publishes the script's nested calls to the transcript row that owns this
+/// call, as one structured progress event. The event text keeps the compact
+/// row readable when a host ignores the payload; the JSON lets the codemode
+/// card draw every call with its arguments, state, duration, and error.
+/// `push` copies the event, so the short-lived arena can go away here.
+fn publishNestedProgress(
+    state: *const tool_runtime.CodemodeHostState,
+    name: []const u8,
+    args_summary: []const u8,
+    outcome: tool_runtime.NestedCallOutcome,
+    duration_ms: u64,
+    error_text: ?[]const u8,
+) void {
+    _ = error_text;
+    const publisher = state.runtime.nested_tool_lifecycle orelse return;
+    const lifecycle_id = state.runtime.output_chunk_lifecycle_id orelse return;
+    var text_buf: [256]u8 = undefined;
+    const verb = switch (outcome) {
+        .running => "Running",
+        .ok => "Ran",
+        .denied => "Denied",
+        .failed => "Failed",
+        .cancelled => "Cancelled",
+    };
+    const text = if (outcome == .running)
+        std.mem.print(&text_buf, "{s} {s} {s}", .{ verb, name, args_summary }) catch name
+    else
+        std.mem.print(&text_buf, "{s} {s} ({d}ms)", .{ verb, name, duration_ms }) catch name;
+
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var out: std.Io.Writer.Allocating = .init(arena);
+    out.writer.writeAll("{\"overflow\":") catch return;
+    out.writer.writeAll(if (state.nested_call_overflow) "true" else "false") catch return;
+    out.writer.writeAll(",\"calls\":[") catch return;
+    var snapshots: [tool_runtime.max_nested_call_records]tool_runtime.NestedCallSnapshot = undefined;
+    const calls = state.nestedCallSnapshots(&snapshots);
+    for (calls, 0..) |snapshot, index| {
+        if (index > 0) out.writer.writeByte(',') catch return;
+        out.writer.writeAll("{\"name\":") catch return;
+        text_utils.writeJsonString(&out.writer, snapshot.name) catch return;
+        out.writer.writeAll(",\"args\":") catch return;
+        text_utils.writeJsonString(&out.writer, snapshot.args_summary) catch return;
+        out.writer.writeAll(",\"status\":") catch return;
+        text_utils.writeJsonString(&out.writer, tool_runtime.nestedOutcomeDisplayLabel(snapshot.outcome)) catch return;
+        if (snapshot.outcome != .running) {
+            out.writer.print(",\"duration_ms\":{d}", .{snapshot.duration_ms}) catch return;
+        }
+        if (snapshot.error_text.len > 0) {
+            out.writer.writeAll(",\"error\":") catch return;
+            text_utils.writeJsonString(&out.writer, snapshot.error_text) catch return;
+        }
+        out.writer.writeByte('}') catch return;
+    }
+    out.writer.writeAll("]}") catch return;
+
+    publisher.push(.{ .progress = .{
+        .id = lifecycle_id,
+        .text = text,
+        .detail = .{ .kind = .codemode, .json = out.written() },
+    } }) catch |err| debug_trace.logf(
+        "codemode.bridge",
+        "nested progress not shown err={s}",
+        .{@errorName(err)},
+    );
+}
+
 fn applyAmbientBudget(check: *tool_runtime.Context, state: *const tool_runtime.CodemodeHostState) void {
     const budget = state.ambient_budget_ms orelse return;
     const now_ms = io_mod.milliTimestamp();
@@ -125,6 +194,18 @@ fn call(
         .arguments_json = canonical.arguments_json,
     };
 
+    // The record opens as `running` before admission, so a surface reading
+    // the records during a permission wait sees the call the script is
+    // blocked on instead of a gap. Canonicalization failures return above,
+    // so a call that never runs is never recorded.
+    const args_summary = nestedArgsSummary(arena, tool.name, canonical.arguments_json);
+    const nested_slot = state.startNestedCall(
+        arena,
+        tool.name,
+        args_summary,
+    );
+    publishNestedProgress(state, tool.name, args_summary, .running, 0, null);
+
     var check = ctx;
     // Cap every nested shell run at the script's remaining wall clock: a
     // stalled command is killed at the budget instead of blocking the
@@ -162,7 +243,17 @@ fn call(
     );
     if (outcome.decision.isDenied() or outcome.tool_failure != null) {
         const reason = try deniedReason(arena, tool.name, outcome);
-        state.recordNestedCall(tool.name, if (outcome.tool_failure != null) .failure else .denied, nestedDurationMs(started_ms, io_mod.milliTimestamp()), reason);
+        const denied_outcome: tool_runtime.NestedCallOutcome = if (outcome.tool_failure != null) .failed else .denied;
+        const denied_duration = nestedDurationMs(started_ms, io_mod.milliTimestamp());
+        state.finishNestedCall(
+            arena,
+            nested_slot,
+            denied_outcome,
+            denied_duration,
+            reason,
+            reason,
+        );
+        publishNestedProgress(state, tool.name, args_summary, denied_outcome, denied_duration, reason);
         return deniedResult(allocator, reason);
     }
 
@@ -177,7 +268,17 @@ fn call(
         .max_tool_result_bytes = ctx.max_tool_result_bytes,
         .classification_complete = true,
     }) catch |err| {
-        state.recordNestedCall(tool.name, mapNestedOutcome(null, err), nestedDurationMs(started_ms, io_mod.milliTimestamp()), null);
+        const failure_outcome = mapNestedOutcome(null, err);
+        const failure_duration = nestedDurationMs(started_ms, io_mod.milliTimestamp());
+        state.finishNestedCall(
+            arena,
+            nested_slot,
+            failure_outcome,
+            failure_duration,
+            @errorName(err),
+            null,
+        );
+        publishNestedProgress(state, tool.name, args_summary, failure_outcome, failure_duration, @errorName(err));
         return err;
     };
     // Ownership (ISSUE-29 item 2): result.command_replay_capture is always
@@ -199,17 +300,59 @@ fn call(
     // Wait-for-completion, then discard: a cancel that arrived during the
     // nested call must not hand the script a usable value.
     if (state.cancelled()) {
-        state.recordNestedCall(tool.name, .cancelled, nestedDurationMs(started_ms, io_mod.milliTimestamp()), null);
+        const cancel_duration = nestedDurationMs(started_ms, io_mod.milliTimestamp());
+        state.finishNestedCall(
+            arena,
+            nested_slot,
+            .cancelled,
+            cancel_duration,
+            null,
+            null,
+        );
+        publishNestedProgress(state, tool.name, args_summary, .cancelled, cancel_duration, null);
         return error.Cancelled;
     }
 
     // F2: a normal return can carry status .failure (missing file, non-zero
     // exit) or observe cancellation; record the real outcome, not .ok.
-    state.recordNestedCall(tool.name, mapNestedOutcome(result, null), nestedDurationMs(started_ms, io_mod.milliTimestamp()), result.model_output);
+    const nested_outcome = mapNestedOutcome(result, null);
+    const nested_duration = nestedDurationMs(started_ms, io_mod.milliTimestamp());
+    const nested_error: ?[]const u8 = if (nested_outcome == .failed) result.status_detail else null;
+    state.finishNestedCall(
+        arena,
+        nested_slot,
+        nested_outcome,
+        nested_duration,
+        nested_error,
+        result.model_output,
+    );
+    publishNestedProgress(state, tool.name, args_summary, nested_outcome, nested_duration, nested_error);
     if (isShellBackedFaceName(tool.name)) {
         return shellResult(allocator, arena, result);
     }
     return allocator.dupe(u8, result.model_output);
+}
+
+/// The one-line fragment a nested call's record shows for its arguments:
+/// the command a run_command face runs, the path a file face opens, and a
+/// compact argument preview for every other face. The record flattens the
+/// text, makes it terminal-safe, and shortens it, so this only picks the
+/// most useful part of the call's JSON.
+fn nestedArgsSummary(arena: std.mem.Allocator, script_name: []const u8, arguments_json: []const u8) []const u8 {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, arguments_json, .{}) catch return arguments_json;
+    if (parsed != .object) return arguments_json;
+    const field: ?[]const u8 = if (std.mem.eql(u8, script_name, "run_command"))
+        "command"
+    else if (std.mem.eql(u8, script_name, "read_file") or
+        std.mem.eql(u8, script_name, "write_file") or
+        std.mem.eql(u8, script_name, "edit_file"))
+        "path"
+    else
+        null;
+    const name = field orelse return arguments_json;
+    const value = parsed.object.get(name) orelse return arguments_json;
+    if (value != .string) return arguments_json;
+    return value.string;
 }
 
 const CanonicalCall = struct {
@@ -367,7 +510,7 @@ pub const RunScriptEnv = struct {
     temp_base: []const u8 = "",
     shell: CommandShell = .posix,
     /// The python interpreter command, from the profile setting
-    /// experimental.codemode_python. One program path (spaces allowed) or
+    /// codemode_python. One program path (spaces allowed) or
     /// several words such as `py -3`; each word is quoted for the shell
     /// command line, so a path with spaces keeps the argv shape. Production
     /// resolves the platform default through resolveInterpreter.
@@ -1760,7 +1903,7 @@ test "bridge caps nested commands with the script budget fields" {
 // ---------------------------------------------------------------------------
 
 /// Maps a nested call exit to its recorded outcome (plan v2 section 1):
-/// a returned status failure is a failure, cancellation - observed on the
+/// a returned status failure is an error, cancellation - observed on the
 /// result or caught as error.Cancelled - is cancelled, and only a plain
 /// success is ok. Admission denial records .denied at its own exit.
 fn mapNestedOutcome(
@@ -1769,11 +1912,11 @@ fn mapNestedOutcome(
 ) tool_runtime.NestedCallOutcome {
     if (err) |e| {
         if (e == error.Cancelled) return .cancelled;
-        return .failure;
+        return .failed;
     }
     if (result) |r| {
         if (r.cancelled) return .cancelled;
-        if (r.status == .failure) return .failure;
+        if (r.status == .failure) return .failed;
     }
     return .ok;
 }
@@ -1792,12 +1935,12 @@ fn nestedDurationMs(start_ms: i64, end_ms: i64) u64 {
 // and cancellations accurately instead of labeling them ok or failure.
 test "nested outcome mapping records returned failures and cancellations" {
     // A normal return with status .failure (missing file, non-zero exit)
-    // records .failure, not .ok.
+    // records .error, not .ok.
     try std.testing.expectEqual(
-        tool_runtime.NestedCallOutcome.failure,
+        tool_runtime.NestedCallOutcome.failed,
         mapNestedOutcome(.{ .model_output = "", .status = .failure }, null),
     );
-    // error.Cancelled from dispatch records .cancelled, not .failure.
+    // error.Cancelled from dispatch records .cancelled, not .failed.
     try std.testing.expectEqual(
         tool_runtime.NestedCallOutcome.cancelled,
         mapNestedOutcome(.{ .model_output = "" }, error.Cancelled),
@@ -1835,9 +1978,46 @@ test "nested duration never wraps to a huge value" {
     try std.testing.expectEqual(@as(u64, 86_400_000), nestedDurationMs(0, 86_400_000));
 }
 
+// The record's argument summary names what the call does: the command for
+// run_command, the path for the file faces, and a compact preview for every
+// other face. Runs on the call arena the bridge already owns.
+test "codemode nested argument summary picks the command and the path" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings(
+        "git status --short",
+        nestedArgsSummary(arena, "run_command", "{\"action\":\"run\",\"command\":\"git status --short\"}"),
+    );
+    try std.testing.expectEqualStrings(
+        "src/main.zig",
+        nestedArgsSummary(arena, "read_file", "{\"path\":\"src/main.zig\"}"),
+    );
+    try std.testing.expectEqualStrings(
+        "notes.md",
+        nestedArgsSummary(arena, "write_file", "{\"path\":\"notes.md\",\"content\":\"x\"}"),
+    );
+    try std.testing.expectEqualStrings(
+        "src/core/tooling/tool_runtime.zig",
+        nestedArgsSummary(arena, "edit_file", "{\"path\":\"src/core/tooling/tool_runtime.zig\"}"),
+    );
+    // Every other face keeps its arguments as the preview.
+    try std.testing.expectEqualStrings(
+        "{\"pattern\":\"todo\"}",
+        nestedArgsSummary(arena, "grep_files", "{\"pattern\":\"todo\"}"),
+    );
+    // A bare string call is not an object, and a non-string field is not a
+    // usable fragment: both fall back to the whole argument text.
+    try std.testing.expectEqualStrings("\"ls\"", nestedArgsSummary(arena, "run_command", "\"ls\""));
+    try std.testing.expectEqualStrings(
+        "{\"command\":7}",
+        nestedArgsSummary(arena, "run_command", "{\"command\":7}"),
+    );
+}
+
 // Plan v2 group 6 (review F7): a nested call that never takes effect
 // records nothing. canonicalNestedCall errors return before admission and
-// before recordNestedCall, matching the ISSUE-9 review note.
+// before startNestedCall, matching the ISSUE-9 review note.
 test "a nested call that fails canonicalization records nothing" {
     const allocator = std.testing.allocator;
     var fixture = TestCodemodeRuntime{};

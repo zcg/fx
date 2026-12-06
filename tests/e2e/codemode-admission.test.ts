@@ -598,7 +598,7 @@ test("run_script python runs through the configured codemode_python interpreter"
     JSON.stringify({
       sandbox: "none",
       permission_mode: "auto",
-      experimental: { codemode: true, codemode_derived_surface: true, codemode_python: interp },
+      codemode_python: interp,
     }) + "\n",
   );
   const script = "const r = await tools.call(\"run_script\", { language: \"python\", code: \"print('PY_BODY_35')\" });\ntext(\"RESULT:\" + (typeof r === \"string\" ? r : JSON.stringify(r)));\n";

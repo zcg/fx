@@ -17,6 +17,8 @@ const build_checkpoint = @import("render_engine/build_checkpoint.zig");
 const transcript_blocks = @import("render_engine/transcript_blocks.zig");
 const command_output_runtime = @import("transcript/command_output_runtime.zig");
 const tool_group_projection = @import("transcript/tool_group_projection.zig");
+const codemode_card = @import("transcript/codemode_card.zig");
+const json_decode = @import("../core/shared/json_decode.zig");
 const types = @import("../core/shared/types.zig");
 const vt_emulator = @import("../core/terminal/engine.zig");
 
@@ -7269,6 +7271,46 @@ fn detailHasAdjacentFullDiff(
     return false;
 }
 
+/// Draws the pi-style codemode card under its row when the call ran a script.
+/// Writes the leading blank row only on success, so a malformed or missing
+/// script falls through to the ordinary detail body. The script is parsed in
+/// a short-lived arena; the rendered card is allocated from `alloc`.
+fn appendCodemodeCard(
+    out: *std.Io.Writer.Allocating,
+    alloc: Allocator,
+    detail: *const ToolDetailRecord,
+    styles: transcript_blocks.Styles,
+    cols: u16,
+) !bool {
+    if (!std.mem.eql(u8, detail.tool_name, "codemode")) return false;
+    const arguments_json = detail.arguments_json orelse return false;
+    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    const parsed = json_decode.parseFromSliceLeaky(std.json.Value, scratch, arguments_json, .{}) catch return false;
+    const script = switch (parsed) {
+        .object => |object| switch (object.get("script") orelse return false) {
+            .string => |value| value,
+            else => return false,
+        },
+        else => return false,
+    };
+    var card = (codemode_card.render(alloc, .{
+        .entry_id = detail.entry_id,
+        .script = script,
+        .result = detail.result,
+        .detail_json = detail.detail_json,
+        .outcome = detail.outcome,
+        .expanded = true,
+        .cols = cols,
+        .styles = styles,
+    }) catch return false) orelse return false;
+    defer card.deinit(alloc);
+    try out.writer.writeByte('\n');
+    try out.writer.writeAll(card.bytes);
+    return true;
+}
+
 /// A tool's detail under its line: the arguments the line doesn't show, the
 /// time it happened (`clock`), then its whole result.
 fn appendDetailContent(
@@ -7334,14 +7376,22 @@ fn appendDetailContent(
         null
     else
         authoritative_stored_result;
+    const has_codemode_card = std.mem.eql(u8, detail.tool_name, "codemode") and
+        detail.arguments_json != null;
     const has_detail = has_semantic_arguments or
         clock != null or
         stored_result != null or
         detail.result != null or
+        detail.detail_json != null or
         command_block_index != null or
         active_partial or
-        deferred_command_source;
+        deferred_command_source or
+        has_codemode_card;
     if (!has_detail) return .{};
+
+    if (try appendCodemodeCard(out, alloc, detail, styles, builder.projection_cols)) {
+        return .{ .attached = true, .ends_with_newline = true };
+    }
 
     try out.writer.writeByte('\n');
     var ends_with_newline = has_semantic_arguments or clock != null;

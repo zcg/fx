@@ -148,11 +148,6 @@ pub const UserSettingsPatch = struct {
     experimental_sandbox_execution: ?bool = null,
     /// `experimental.monitor`, the profile-only switch for the monitor tool.
     experimental_monitor: ?bool = null,
-    /// `experimental.codemode`, the profile-only switch for the QuickJS tool bridge.
-    codemode_enabled: ?bool = null,
-    /// `experimental.codemode_derived_surface`, the profile-only switch for
-    /// the registry-derived script surface.
-    codemode_derived_surface_enabled: ?bool = null,
     /// `experimental.mods` and `experimental.google`, the secret switches in
     /// `experiments.zig`.
     experimental_mods: ?bool = null,
@@ -212,8 +207,6 @@ pub const UserSettingsPatch = struct {
             self.message_background == null and
             self.experimental_sandbox_execution == null and
             self.experimental_monitor == null and
-            self.codemode_enabled == null and
-            self.codemode_derived_surface_enabled == null and
             self.experimental_mods == null and
             self.experimental_google == null and
             self.tool_placement == null and
@@ -1544,16 +1537,6 @@ fn applyUserPatchToRoot(
             break :blk root.object.getPtr("experimental").?;
         };
         application.changed = try putBool(arena, &experimental.object, "sandbox_execution", enabled) or application.changed;
-    }
-
-    if (patch.codemode_enabled != null or patch.codemode_derived_surface_enabled != null) {
-        const experimental = try ensureGroup(arena, &root.object, "experimental", &application.changed);
-        if (patch.codemode_enabled) |enabled| {
-            application.changed = try putBool(arena, experimental, "codemode", enabled) or application.changed;
-        }
-        if (patch.codemode_derived_surface_enabled) |enabled| {
-            application.changed = try putBool(arena, experimental, "codemode_derived_surface", enabled) or application.changed;
-        }
     }
 
     for ([_]struct { name: []const u8, enabled: ?bool }{

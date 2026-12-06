@@ -556,10 +556,7 @@ pub fn Runtime(comptime App: type) type {
                 .provider_strict = selected_provider == .gateway and agent_settings.provider_strict,
                 .first_call_tool_choice = agent_settings.first_call_tool_choice,
                 .tool_registry = if (comptime @hasDecl(App, "toolRegistry")) app.toolRegistry(agent) else .{},
-                .codemode_derived_surface = if (comptime @hasDecl(App, "codemodeDerivedSurface"))
-                    app.codemodeDerivedSurface()
-                else
-                    false,
+                .codemode_derived_surface = true,
                 .codemode_python = if (comptime @hasDecl(App, "codemodePython"))
                     app.codemodePython()
                 else

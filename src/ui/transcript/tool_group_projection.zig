@@ -15,6 +15,7 @@ const json_decode = @import("../../core/shared/json_decode.zig");
 const json_depth = @import("../../core/shared/json_depth.zig");
 const command_lex = @import("../../core/shell_command/command_lex.zig");
 const tooling_presentation = @import("../../core/tooling/tool_presentation.zig");
+const codemode_card = @import("codemode_card.zig");
 const toolbox = @import("../../core/tooling/toolbox.zig");
 const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
 const subagent_domain = @import("../../core/subagent/domain.zig");
@@ -323,6 +324,49 @@ test "a question fx stopped before the person answered says so after a resume" {
 fn isSubagentUpdateRow(detail: ?*const ToolDetailRecord) bool {
     const record = detail orelse return false;
     return record.subagent_report;
+}
+
+fn isCodemodeDetail(detail: ?*const ToolDetailRecord) bool {
+    const record = detail orelse return false;
+    return std.mem.eql(u8, record.tool_name, "codemode");
+}
+
+/// The standalone compact card a codemode call draws instead of a group
+/// child. Null when the call recorded no script, or for any other tool. The
+/// script is parsed in a short-lived arena; the card owns its own bytes and
+/// provenance, and transfers them to the caller.
+fn codemodeGroupBlock(
+    alloc: std.mem.Allocator,
+    detail: ?*const ToolDetailRecord,
+    entry_id: u32,
+    cols: u16,
+    styles: transcript_blocks.Styles,
+) !?GroupBlock {
+    const record = detail orelse return null;
+    if (!isCodemodeDetail(record)) return null;
+    const arguments_json = record.arguments_json orelse return null;
+    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    const parsed = json_decode.parseFromSliceLeaky(std.json.Value, scratch, arguments_json, .{}) catch return null;
+    const script = switch (parsed) {
+        .object => |object| switch (object.get("script") orelse return null) {
+            .string => |value| value,
+            else => return null,
+        },
+        else => return null,
+    };
+    const card = (codemode_card.render(alloc, .{
+        .entry_id = entry_id,
+        .script = script,
+        .result = record.result,
+        .detail_json = record.detail_json,
+        .outcome = record.outcome,
+        .expanded = false,
+        .cols = cols,
+        .styles = styles,
+    }) catch return null) orelse return null;
+    return .{ .bytes = card.bytes, .lines = card.lines };
 }
 
 /// What a status row does to a run of rows that have no presentation group,
@@ -10595,6 +10639,9 @@ fn fillProjection(
         const entry_id = toolStatusEntryId(entry) orelse continue;
         const detail = detailForEntry(details, detail_indices, entry_id, stats);
         if (statusNamesAsk(entry, detail)) continue;
+        // A codemode card stands on its own row: its script, nested calls, and
+        // output would be lost inside a one-line group child.
+        if (isCodemodeDetail(detail)) continue;
         const group_id = presentationGroupId(detail) orelse continue;
 
         const result = try presentation_group_by_id.getOrPut(alloc, group_id);
@@ -10747,6 +10794,11 @@ fn fillProjection(
         const detail = detailForEntry(details, detail_indices, entry_id, stats);
         if (statusNamesAsk(entries[index], detail)) {
             if (try stoppedQuestionRow(alloc, detail, entry_id, cols, style)) |row| try projection.setOwnedGroup(alloc, index, row);
+            index += 1;
+            continue;
+        }
+        if (try codemodeGroupBlock(alloc, detail, entry_id, cols, styles)) |row| {
+            try projection.setOwnedGroup(alloc, index, row);
             index += 1;
             continue;
         }
@@ -18204,4 +18256,31 @@ test "B1879 U3: checkStoryRows structured batch close agents arm produces bounde
         120, // cols
     };
     try checkStoryRows(&unwrapped_plain);
+}
+
+test "a codemode call draws its script, nested calls, and output in the compact transcript" {
+    const alloc = std.testing.allocator;
+    const entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran script echo CARD\n", .class = .tool_status } },
+    };
+    const arguments_json =
+        "{\"script\":\"const r = await tools.call(\\\"run_command\\\", {command: \\\"echo CARD\\\"});\\ntext(\\\"OUT\\\");\"}";
+    const result = "Nested tool calls (not undone):\n- run_command: ok (3ms)\n\nCARD\n";
+    const details = [_]ToolDetailRecord{.{
+        .entry_id = 1,
+        .tool_name = @constCast("codemode"),
+        .activity_kind = .read,
+        .arguments_json = @constCast(arguments_json),
+        .result = @constCast(result),
+        .outcome = .completed,
+    }};
+    var projection = try build(alloc, &entries, &details, 120);
+    defer projection.deinit(alloc);
+    const row = projection.entry_actions.items[0].override.bytes;
+    errdefer std.debug.print("codemode card:\n{s}\n", .{row});
+    try std.testing.expect(std.mem.find(u8, row, "Codemode") != null);
+    try std.testing.expect(std.mem.find(u8, row, "tools.call") != null);
+    try std.testing.expect(std.mem.find(u8, row, "run_command") != null);
+    try std.testing.expect(std.mem.find(u8, row, "CARD") != null);
+    try std.testing.expect(std.mem.find(u8, row, "tool call") == null);
 }

@@ -202,7 +202,7 @@ pub const Context = struct {
     /// turns on. It changes only which names a script may forward.
     codemode_derived_surface: bool = false,
     /// Interpreter for codemode run_script python, from the profile setting
-    /// experimental.codemode_python. Null keeps the bridge default python3.
+    /// codemode_python. Null keeps the bridge default python3.
     codemode_python: ?[]const u8 = null,
     host_tool_provider: ?tool_dispatch.HostToolProvider = null,
     subagent_host: ?*subagent_tool_host.Runtime = null,
@@ -878,11 +878,9 @@ fn executeWorkspaceToolCallInner(
     }
 
     var command_backend = RunCommandBackendState{ .runtime = ctx };
-    // The host state is injected unconditionally, including when the
-    // experimental.codemode gate is off. Gate-off enforcement lives only in
-    // the advertisement layer (builtin_tools.gatedToolSet); the registry is
-    // what keeps a gated-off script from existing, so do not admit tools by
-    // this handle's presence alone.
+    // The host state is injected unconditionally. Codemode is always
+    // advertised where fx's own tools are built, and this handle only serves
+    // the nested calls of that one script; it never admits a tool by itself.
     var codemode_host = CodemodeHostState{
         .runtime = ctx,
         .derived_surface = ctx.codemode_derived_surface,
@@ -1927,18 +1925,94 @@ const RunCommandBackendState = struct {
     execution_error: ?anyerror = null,
 };
 
-/// How a nested tool call a codemode script made ended.
-pub const NestedCallOutcome = enum { ok, denied, failure, cancelled };
+/// How a nested tool call a codemode script made ended. `running` is the
+/// state a record carries from the call's start until its exit updates it.
+/// `failed` is a failure of the nested tool itself (`error` is a Zig
+/// keyword, so the tag spells it this way); an admission refusal is
+/// `denied`, and an abandoned call is `cancelled`.
+pub const NestedCallOutcome = enum { running, ok, denied, failed, cancelled };
 
-/// One recorded nested call exit. The name is the static script-facing
-/// tool name, so recording never allocates.
+/// The label a model-facing summary prints for one outcome. A failed
+/// nested call has always read as "failure" in those summaries, and that
+/// text stays byte-identical.
+pub fn nestedOutcomeModelLabel(outcome: NestedCallOutcome) []const u8 {
+    return switch (outcome) {
+        .running => "running",
+        .ok => "ok",
+        .denied => "denied",
+        .failed => "failure",
+        .cancelled => "cancelled",
+    };
+}
+
+/// The label a surface outside the model (a UI card) shows for one
+/// outcome: the same words except that a failed call reads as "error".
+pub fn nestedOutcomeDisplayLabel(outcome: NestedCallOutcome) []const u8 {
+    return switch (outcome) {
+        .running => "running",
+        .ok => "ok",
+        .denied => "denied",
+        .failed => "error",
+        .cancelled => "cancelled",
+    };
+}
+
+/// Fixed capacity of one record's argument summary. The summary lives in
+/// the record's own buffer, so the sandbox thread never hands the host a
+/// slice of an arena that dies before the tool reads the records.
+pub const max_nested_call_args_summary_bytes: usize = 96;
+
+/// Fixed capacity of one record's optional error text, in the same buffer
+/// discipline as the argument summary.
+pub const max_nested_call_error_bytes: usize = 128;
+
+/// One recorded nested call, written at the call's start (`running`, with
+/// its argument summary) and updated at its exit (outcome, duration, error
+/// text). The name is the static script-facing tool name; the argument
+/// summary and error text are copied into fixed buffers as terminal-safe
+/// one-line text, so no field borrows the call arena.
 pub const NestedCallRecord = struct {
     name: []const u8 = "",
     outcome: NestedCallOutcome = .ok,
+    args_bytes: [max_nested_call_args_summary_bytes]u8 = @splat(0),
+    args_len: usize = 0,
+    error_bytes: [max_nested_call_error_bytes]u8 = @splat(0),
+    error_len: usize = 0,
     /// Wall-clock milliseconds the nested call took, including admission
-    /// and any permission wait; a rolled-back clock clamps to 0.
-    /// ISSUE-11 skeleton field: recording is wired in the green change.
+    /// and any permission wait; a rolled-back clock clamps to 0. 0 while
+    /// the call is still running.
     duration_ms: u64 = 0,
+
+    /// The short terminal-safe summary of the call's arguments: the
+    /// command for run_command, the path for the file faces, or a compact
+    /// argument preview otherwise.
+    pub fn argsSummary(self: *const NestedCallRecord) []const u8 {
+        return self.args_bytes[0..self.args_len];
+    }
+
+    /// The optional short terminal-safe text naming why the call failed or
+    /// was denied; empty for every other outcome.
+    pub fn errorText(self: *const NestedCallRecord) []const u8 {
+        return self.error_bytes[0..self.error_len];
+    }
+
+    pub fn isRunning(self: *const NestedCallRecord) bool {
+        return self.outcome == .running;
+    }
+
+    /// Copies one fragment into `dest` as one line of terminal-safe text,
+    /// shortened with `...` past its capacity. A write that cannot be
+    /// encoded (allocation failure) degrades to an empty string: the
+    /// metadata never fails the nested call it describes.
+    fn writeSummary(alloc: Allocator, dest: []u8, dest_len: *usize, raw: []const u8) void {
+        dest_len.* = 0;
+        if (raw.len == 0) return;
+        var encoded = text_utils.encodeTerminalSafeInline(alloc, raw, dest.len) catch return;
+        defer encoded.deinit(alloc);
+        const take = @min(encoded.bytes.len, dest.len);
+        @memcpy(dest[0..take], encoded.bytes[0..take]);
+        dest_len.* = take;
+    }
 };
 
 /// Fixed failure-body summary capacity; past it only the overflow flag.
@@ -2008,6 +2082,20 @@ pub const NestedArgumentError = struct {
     }
 };
 
+/// A stable read view of one recorded nested call for surfaces outside the
+/// tool call, such as a UI card: the script-facing name, the outcome, the
+/// short argument summary, the clamped duration, and the optional error
+/// text. Every slice borrows the record's fixed buffers or its static name,
+/// so a snapshot never allocates and never outlives the CodemodeHostState
+/// that produced it. A snapshot taken before an exit reports `.running`.
+pub const NestedCallSnapshot = struct {
+    name: []const u8,
+    outcome: NestedCallOutcome,
+    args_summary: []const u8,
+    duration_ms: u64,
+    error_text: []const u8,
+};
+
 pub const CodemodeHostState = struct {
     /// Whether this call's sandbox forwards the registry-derived face
     /// rather than the shipped four names.
@@ -2039,28 +2127,197 @@ pub const CodemodeHostState = struct {
     /// Cleared by every exit that carries no output text; past record
     /// capacity it freezes so the excerpt never names a dropped record.
     nested_output_excerpt: NestedOutputExcerpt = .{},
-    /// Records one nested call exit with its clamped duration, and the
-    /// model-visible output text that exit carries (null clears the
-    /// excerpt slot). Past capacity keeps the recorded entries, raises
-    /// the overflow flag, and leaves the excerpt frozen.
-    pub fn recordNestedCall(self: *CodemodeHostState, name: []const u8, outcome: NestedCallOutcome, duration_ms: u64, output_text: ?[]const u8) void {
+    /// Opens one nested call's record as `running` and returns its slot,
+    /// or null when the fixed capacity is spent: a call past capacity
+    /// raises the overflow flag, records nothing, and leaves the excerpt
+    /// frozen. Callers record at the call's start so a reader can see the
+    /// call while it runs, then update the slot at its exit.
+    pub fn startNestedCall(self: *CodemodeHostState, alloc: Allocator, name: []const u8, raw_args_summary: []const u8) ?usize {
         if (self.nested_call_count >= max_nested_call_records) {
             self.nested_call_overflow = true;
-            return;
+            return null;
         }
-        self.nested_calls[self.nested_call_count] = .{ .name = name, .outcome = outcome, .duration_ms = duration_ms };
+        const index = self.nested_call_count;
+        const record = &self.nested_calls[index];
+        record.* = .{ .name = name, .outcome = .running };
+        NestedCallRecord.writeSummary(alloc, &record.args_bytes, &record.args_len, raw_args_summary);
         self.nested_call_count += 1;
-        self.nested_output_excerpt.set(name, outcome, duration_ms, output_text orelse "");
+        return index;
+    }
+
+    /// Closes the record `startNestedCall` opened with the exit's outcome,
+    /// its clamped duration, optional error text, and the model-visible
+    /// output the exit carries (null clears the excerpt slot). A null slot
+    /// means the call was past capacity, so nothing is recorded and the
+    /// excerpt stays frozen.
+    pub fn finishNestedCall(
+        self: *CodemodeHostState,
+        alloc: Allocator,
+        slot: ?usize,
+        outcome: NestedCallOutcome,
+        duration_ms: u64,
+        error_text: ?[]const u8,
+        output_text: ?[]const u8,
+    ) void {
+        const index = slot orelse return;
+        if (index >= self.nested_call_count) return;
+        const record = &self.nested_calls[index];
+        record.outcome = outcome;
+        record.duration_ms = duration_ms;
+        NestedCallRecord.writeSummary(alloc, &record.error_bytes, &record.error_len, error_text orelse "");
+        self.nested_output_excerpt.set(record.name, outcome, duration_ms, output_text orelse "");
     }
 
     pub fn nestedCallCount(self: *const CodemodeHostState) usize {
         return self.nested_call_count;
     }
 
+    /// The recorded nested calls, in the order the script made them. The
+    /// slice borrows the state's fixed array.
+    pub fn nestedCallRecords(self: *const CodemodeHostState) []const NestedCallRecord {
+        return self.nested_calls[0..self.nested_call_count];
+    }
+
+    /// One recorded call as the stable read view a surface outside the tool
+    /// call (a UI card) consumes, or null past the recorded count. Every
+    /// slice borrows the record's fixed buffers or its static name, so the
+    /// snapshot neither allocates nor outlives the state.
+    pub fn nestedCallSnapshot(self: *const CodemodeHostState, index: usize) ?NestedCallSnapshot {
+        if (index >= self.nested_call_count) return null;
+        const record = &self.nested_calls[index];
+        return .{
+            .name = record.name,
+            .outcome = record.outcome,
+            .args_summary = record.argsSummary(),
+            .duration_ms = record.duration_ms,
+            .error_text = record.errorText(),
+        };
+    }
+
+    /// Fills `out` with the recorded calls in order and returns the filled
+    /// prefix. No allocation: this is the read accessor a UI card calls
+    /// while the call that owns this state is still running.
+    pub fn nestedCallSnapshots(self: *const CodemodeHostState, out: []NestedCallSnapshot) []NestedCallSnapshot {
+        const count = @min(out.len, self.nested_call_count);
+        for (0..count) |index| {
+            out[index] = self.nestedCallSnapshot(index) orelse unreachable;
+        }
+        return out[0..count];
+    }
+
     pub fn cancelled(self: CodemodeHostState) bool {
         return self.runtime.worker.worker_cancel_requested.load(.seq_cst);
     }
 };
+
+/// A state whose runtime is never read by the record APIs under test.
+fn nestedRecordTestState() CodemodeHostState {
+    return .{
+        .runtime = undefined,
+        .script_call = .{ .id = "codemode-record-test", .name = "codemode", .arguments_json = "{}" },
+    };
+}
+
+test "codemode nested call records a terminal-safe running summary at its start" {
+    const allocator = std.testing.allocator;
+    var state = nestedRecordTestState();
+    const slot = state.startNestedCall(
+        allocator,
+        "run_command",
+        "echo ok\r\n\tAPI_KEY=\"value\" \x1b[31mred\x1b[0m",
+    );
+    try std.testing.expectEqual(@as(?usize, 0), slot);
+    try std.testing.expectEqual(@as(usize, 1), state.nestedCallCount());
+    const record = &state.nestedCallRecords()[0];
+    try std.testing.expect(record.isRunning());
+    try std.testing.expectEqual(NestedCallOutcome.running, record.outcome);
+    try std.testing.expectEqual(@as(u64, 0), record.duration_ms);
+    const summary = record.argsSummary();
+    // One line, and no byte a terminal would act on.
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, summary, "\n"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, summary, "\r"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, summary, "\x1b"));
+    try std.testing.expect(std.mem.find(u8, summary, "echo ok") != null);
+    try std.testing.expect(std.mem.find(u8, summary, "API_KEY") != null);
+    // The running record borrows no error text.
+    try std.testing.expectEqualStrings("", record.errorText());
+}
+
+test "codemode nested call updates a running record to ok and to error" {
+    const allocator = std.testing.allocator;
+    var state = nestedRecordTestState();
+    const ok_slot = state.startNestedCall(allocator, "read_file", "{\"path\":\"src/main.zig\"}");
+    state.finishNestedCall(allocator, ok_slot, .ok, 12, null, "file body");
+    const ok_record = &state.nestedCallRecords()[0];
+    try std.testing.expectEqual(NestedCallOutcome.ok, ok_record.outcome);
+    try std.testing.expectEqual(@as(u64, 12), ok_record.duration_ms);
+    try std.testing.expectEqualStrings("{\"path\":\"src/main.zig\"}", ok_record.argsSummary());
+    try std.testing.expectEqualStrings("", ok_record.errorText());
+    try std.testing.expectEqualStrings("file body", state.nested_output_excerpt.text);
+
+    const error_slot = state.startNestedCall(allocator, "run_command", "false");
+    // Between the start and the exit the record is visibly running.
+    try std.testing.expect(state.nestedCallRecords()[1].isRunning());
+    state.finishNestedCall(allocator, error_slot, .failed, 3, "exit status 1\nsecond line", null);
+    const error_record = &state.nestedCallRecords()[1];
+    try std.testing.expectEqual(NestedCallOutcome.failed, error_record.outcome);
+    try std.testing.expectEqual(@as(u64, 3), error_record.duration_ms);
+    // A multi-line reason flattens to one terminal-safe line.
+    try std.testing.expectEqualStrings("exit status 1 second line", error_record.errorText());
+    // The model-facing vocabulary keeps saying "failure" for an error.
+    try std.testing.expectEqualStrings("failure", nestedOutcomeModelLabel(.failed));
+    try std.testing.expectEqualStrings("error", nestedOutcomeDisplayLabel(.failed));
+    // A null output clears the excerpt slot instead of keeping the older one.
+    try std.testing.expectEqualStrings("", state.nested_output_excerpt.text);
+}
+
+test "codemode nested call overflow keeps the recorded window and drops the rest" {
+    const allocator = std.testing.allocator;
+    var state = nestedRecordTestState();
+    for (0..max_nested_call_records) |index| {
+        const slot = state.startNestedCall(allocator, "read_file", "summary");
+        try std.testing.expectEqual(@as(?usize, index), slot);
+        state.finishNestedCall(allocator, slot, .ok, index, null, "output");
+    }
+    try std.testing.expect(!state.nested_call_overflow);
+    const dropped = state.startNestedCall(allocator, "read_file", "past capacity");
+    try std.testing.expectEqual(@as(?usize, null), dropped);
+    try std.testing.expect(state.nested_call_overflow);
+    try std.testing.expectEqual(@as(usize, max_nested_call_records), state.nestedCallCount());
+    // The dropped exit updates nothing, including the excerpt.
+    const excerpt_before = state.nested_output_excerpt.text;
+    state.finishNestedCall(allocator, dropped, .failed, 1, "never recorded", null);
+    try std.testing.expectEqualStrings(excerpt_before, state.nested_output_excerpt.text);
+    const last = &state.nestedCallRecords()[max_nested_call_records - 1];
+    try std.testing.expectEqual(NestedCallOutcome.ok, last.outcome);
+    try std.testing.expectEqualStrings("", last.errorText());
+}
+
+test "codemode nested call snapshots expose the record shape without allocating" {
+    const allocator = std.testing.allocator;
+    var state = nestedRecordTestState();
+    var long: [300]u8 = @splat('x');
+    @memcpy(long[0..8], "nested-c");
+    const slot = state.startNestedCall(allocator, "run_command", &long);
+    state.finishNestedCall(allocator, slot, .denied, 0, "denied: read-only session", null);
+
+    const snapshot = state.nestedCallSnapshot(0) orelse return error.TestExpectedSnapshot;
+    try std.testing.expectEqualStrings("run_command", snapshot.name);
+    try std.testing.expectEqual(NestedCallOutcome.denied, snapshot.outcome);
+    try std.testing.expectEqualStrings("denied: read-only session", snapshot.error_text);
+    try std.testing.expectEqual(@as(u64, 0), snapshot.duration_ms);
+    // Past the fixed capacity the summary is shortened, never truncated
+    // mid-escape or left unmarked.
+    try std.testing.expectEqual(@as(usize, max_nested_call_args_summary_bytes), snapshot.args_summary.len);
+    try std.testing.expect(std.mem.endsWith(u8, snapshot.args_summary, "..."));
+    try std.testing.expect(std.mem.startsWith(u8, snapshot.args_summary, "nested-c"));
+
+    var out: [4]NestedCallSnapshot = undefined;
+    const filled = state.nestedCallSnapshots(&out);
+    try std.testing.expectEqual(@as(usize, 1), filled.len);
+    try std.testing.expectEqualStrings("run_command", filled[0].name);
+    try std.testing.expect(state.nestedCallSnapshot(1) == null);
+}
 
 fn executeRunCommandBackend(
     maybe_ctx: ?*anyopaque,

@@ -192,17 +192,14 @@ const status_line_child_descriptions = [_][]const u8{
     "Show the session title in the footer",
     "Show the workspace path and Git branch in the footer",
 };
-const experimental_children = [_][]const u8{ "hooks", "monitor", "sandbox_execution", "workspace_capture", "codemode", "codemode_derived_surface", "codemode_python" };
+const experimental_children = [_][]const u8{ "hooks", "monitor", "sandbox_execution", "workspace_capture" };
 const experimental_child_descriptions = [_][]const u8{
     "Run hooks from hook files; fx runs only hooks you trust",
     "Offer the monitor tool: the agent starts a command and its output arrives as messages",
     "Run shell commands in a Vercel Sandbox as rules in ~/.fx/sandbox/config.json say",
     "Record the repository's state at each turn's start and end in the session, for evals",
-    "Run JavaScript in a QuickJS sandbox so several tool calls land in one model call; on unless set false",
-    "Let codemode scripts name the registry-derived tool surface instead of the shipped names",
-    "Python interpreter for codemode run_script: an absolute path or a PATH command name; defaults to the platform Python",
 };
-const experimental_child_kinds = [_]Kind{ .boolean, .boolean, .boolean, .boolean, .boolean, .boolean, .string };
+const experimental_child_kinds = [_]Kind{ .boolean, .boolean, .boolean, .boolean };
 const retired_description = "No longer used; fx ignores it";
 
 pub const keys = [_]Key{
@@ -212,6 +209,7 @@ pub const keys = [_]Key{
     .{ .name = "auto_upgrade", .where = .profile, .kind = .boolean, .description = "Download and install updates in the background" },
     .{ .name = "cache_warming", .where = .profile, .kind = .boolean, .description = "Keep a waiting Claude conversation's prompt cache alive for up to 30 minutes" },
     .{ .name = "codex_model", .where = .profile, .kind = .string, .extra = &.{ .superseded_by = "models.codex" }, .description = "Older form of models.codex" },
+    .{ .name = "codemode_python", .where = .profile, .kind = .string, .description = "Python interpreter for codemode run_script: an absolute path or a PATH command name; defaults to the platform Python" },
     .{ .name = "collapse_tool_calls", .where = .profile, .kind = .boolean, .description = "Show a summary for each group of tool calls" },
     .{ .name = "show_full_commands", .where = .profile, .kind = .boolean, .description = "Show the command a shell call ran instead of only its program names" },
     .{ .name = "context", .where = .project_safe, .kind = .boolean, .description = "Load project instructions such as AGENTS.md" },
@@ -221,7 +219,7 @@ pub const keys = [_]Key{
     .{ .name = "effort", .where = .profile, .kind = .string_or_null, .description = "Reasoning effort: auto or a name the model supports; null means auto" },
     .{ .name = "enableAllProjectMcpServers", .where = .profile, .kind = .boolean, .workspace_only = true, .description = "Approve every server in this workspace's .mcp.json, also ones added later; set it with /trust, and keep one server off with fx mcp reject" },
     .{ .name = "enabledMcpjsonServers", .where = .profile, .kind = .strings, .workspace_only = true, .description = "Project MCP servers approved in this workspace; manage them with fx mcp approve and reject" },
-    .{ .name = "experimental", .where = .profile, .kind = .switches, .extra = &.{ .children = &experimental_children, .child_descriptions = &experimental_child_descriptions, .child_kinds = &experimental_child_kinds, .secret_children = &.{ "google", "mods" } }, .description = "Experimental features" },
+    .{ .name = "experimental", .where = .profile, .kind = .switches, .extra = &.{ .children = &experimental_children, .child_descriptions = &experimental_child_descriptions, .child_kinds = &experimental_child_kinds, .secret_children = &.{ "google", "mods", "codemode", "codemode_derived_surface" } }, .description = "Experimental features" },
     .{ .name = "fast_mode", .where = .profile, .kind = .boolean, .description = "Use faster inference when the model supports it" },
     .{ .name = "fast_mode_model_bound", .where = .profile, .kind = .boolean, .description = "Managed by fx alongside fast_mode" },
     .{ .name = "first_call_tool_choice", .where = .profile, .kind = .string, .extra = &.{ .values = &.{ "auto", "none" } }, .description = "Tool choice for the first request of a turn" },

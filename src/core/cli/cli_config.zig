@@ -137,8 +137,6 @@ const Writable = enum {
     @"experimental.hooks",
     @"experimental.monitor",
     @"experimental.sandbox_execution",
-    @"experimental.codemode",
-    @"experimental.codemode_derived_surface",
     fast_mode,
     max_agent_steps,
     max_tool_result_bytes,
@@ -281,8 +279,6 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
         .@"experimental.hooks" => patch.experimental_hooks = enabled,
         .@"experimental.monitor" => patch.experimental_monitor = enabled,
         .@"experimental.sandbox_execution" => patch.experimental_sandbox_execution = enabled,
-        .@"experimental.codemode" => patch.codemode_enabled = enabled,
-        .@"experimental.codemode_derived_surface" => patch.codemode_derived_surface_enabled = enabled,
         .fast_mode => patch.fast_mode = enabled,
         .message_background => patch.message_background = enabled,
         .@"prompt_history.enabled" => patch.prompt_history_enabled = enabled,
@@ -694,19 +690,19 @@ pub const Effective = union(enum) {
 /// The keys `fx config` reads from the resolved state instead of the files.
 /// A test checks that each plain key is here or in `files_only_keys`.
 pub const resolved_keys = [_][]const u8{
-    "auto_compact_percent",           "auto_upgrade",                          "cache_warming",
-    "collapse_tool_calls",            "context",                               "effort",
-    "show_full_commands",             "fast_mode",                             "first_call_tool_choice",
-    "max_agent_steps",                "max_tool_result_bytes",                 "permission_mode",
-    "prompt_history.enabled",         "provider",                              "provider_order",
-    "provider_strict",                "review_effort",                         "review_model",
-    "session_titles",                 "slash_menu_categories",                 "sound.attention_required",
-    "sound.max",                      "sound.turn_end",                        "startup_scrollback",
-    "status_line.context",            "status_line.session",                   "status_line.workspace",
-    "experimental.codemode",          "experimental.codemode_derived_surface", "experimental.codemode_python",
-    "experimental.hooks",             "experimental.monitor",                  "experimental.sandbox_execution",
-    "experimental.workspace_capture", "subagent_max_children",                 "subagent_max_depth",
-    "theme",                          "ultrafast_mode",                        "update_channel",
+    "auto_compact_percent",           "auto_upgrade",                   "cache_warming",
+    "collapse_tool_calls",            "context",                        "effort",
+    "show_full_commands",             "fast_mode",                      "first_call_tool_choice",
+    "max_agent_steps",                "max_tool_result_bytes",          "permission_mode",
+    "prompt_history.enabled",         "provider",                       "provider_order",
+    "provider_strict",                "review_effort",                  "review_model",
+    "session_titles",                 "slash_menu_categories",          "sound.attention_required",
+    "sound.max",                      "sound.turn_end",                 "startup_scrollback",
+    "status_line.context",            "status_line.session",            "status_line.workspace",
+    "codemode_python",                "experimental.hooks",             "experimental.monitor",
+    "experimental.sandbox_execution", "experimental.workspace_capture", "subagent_max_children",
+    "subagent_max_depth",             "theme",                          "ultrafast_mode",
+    "update_channel",
 };
 
 /// Keys `fx config` shows as the files set them: objects fx checks with its
@@ -738,8 +734,6 @@ pub fn effectiveValue(
     if (eql(u8, key, "context")) return boolean(state.context_enabled);
     if (eql(u8, key, "effort")) return string(state.effort.label());
     if (eql(u8, key, "experimental.monitor")) return boolean(state.monitor);
-    if (eql(u8, key, "experimental.codemode")) return boolean(state.codemode);
-    if (eql(u8, key, "experimental.codemode_derived_surface")) return boolean(state.codemode_derived_surface);
     if (eql(u8, key, "experimental.sandbox_execution")) return boolean(state.sandbox_execution);
     if (eql(u8, key, "experimental.workspace_capture")) return boolean(state.workspace_capture);
     if (eql(u8, key, "fast_mode")) return boolean(state.fast_mode);

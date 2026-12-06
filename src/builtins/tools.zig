@@ -1044,11 +1044,10 @@ pub const advertisement_set = tool_set_contract.ToolSet{
     .read_only_tool_names = read_only_tool_names[0..],
 };
 
-/// The registry and order the codemode gate adds to. The base set is shared;
-/// the gated set only appends the codemode tool so an off gate changes nothing.
-/// `build_options.codemode` is false where fx's own tools are not built (the
-/// N-API addon, both wasm surfaces), so those modules never analyze the
-/// sandbox or link QuickJS.
+/// The registry and order that include codemode. The base set stays intact for
+/// modules that do not build fx's own tools; `build_options.codemode` is false
+/// for the N-API addon and both wasm surfaces, so those modules never analyze
+/// the sandbox or link QuickJS.
 pub const gated_all = if (build_options.codemode) all ++ [_]tool_dispatch.Tool{codemode} else all;
 
 const gated_names_only = if (build_options.codemode)
@@ -1071,12 +1070,11 @@ pub const gated_advertisement_set = tool_set_contract.ToolSet{
     .read_only_tool_names = read_only_tool_names[0..],
 };
 
-/// The single reader of the experimental.codemode gate: off keeps the base
-/// set untouched, on appends codemode. main.zig resolves the setting and
-/// passes the boolean here.
-pub fn gatedToolSet(enabled: bool) tool_set_contract.ToolSet {
+/// The tool set fx offers. Codemode is part of it wherever fx's own tools are
+/// built; there is no reduced face and no runtime switch that hides it.
+pub fn gatedToolSet() tool_set_contract.ToolSet {
     if (comptime !build_options.codemode) return advertisement_set;
-    return if (enabled) gated_advertisement_set else advertisement_set;
+    return gated_advertisement_set;
 }
 
 pub fn lookup(name: []const u8) ?ToolSpec {

@@ -16,6 +16,28 @@ const context_limits = @import("../../core/config/context_limits.zig");
 
 const Allocator = std.mem.Allocator;
 
+/// The stable read view of one recorded nested call, re-exported for the
+/// surfaces that render codemode's nested activity. See
+/// `tool_runtime.NestedCallSnapshot`: every slice borrows the state's fixed
+/// buffers or a static name, so a consumer reads them while the tool call
+/// owning the state is still alive.
+pub const NestedCallSnapshot = tool_runtime.NestedCallSnapshot;
+
+/// The fixed cap on recorded nested calls per codemode call.
+pub const max_nested_call_records = tool_runtime.max_nested_call_records;
+
+/// The label a UI card shows for one recorded outcome: the model summary's
+/// words, except that a failed call reads as "error" instead of "failure".
+pub const nestedOutcomeDisplayLabel = tool_runtime.nestedOutcomeDisplayLabel;
+
+/// Fills `out` with the nested calls this codemode call has recorded, in
+/// order, and returns the filled prefix. No allocation: the accessor lets a
+/// UI snapshot the records while the script runs, including a call that is
+/// still `.running` during its permission wait.
+pub fn nestedCallSnapshots(state: *const tool_runtime.CodemodeHostState, out: []NestedCallSnapshot) []NestedCallSnapshot {
+    return state.nestedCallSnapshots(out);
+}
+
 /// Typed input for the built-in codemode tool.
 pub const Input = struct {
     script: []u8,
@@ -134,7 +156,7 @@ fn formatFailureBody(
             // ahead of the 4KiB-preview-cropped streams below.
             out.appendSlice(allocator, "\n\n") catch break :blk;
             var title_buf: [128]u8 = undefined;
-            const title = std.mem.print(&title_buf, "Last nested output before failure ({s}, {s}, {d}ms):", .{ last_output.name, @tagName(last_output.outcome), last_output.duration_ms }) catch break :blk;
+            const title = std.mem.print(&title_buf, "Last nested output before failure ({s}, {s}, {d}ms):", .{ last_output.name, tool_runtime.nestedOutcomeModelLabel(last_output.outcome), last_output.duration_ms }) catch break :blk;
             out.appendSlice(allocator, title) catch break :blk;
             out.appendSlice(allocator, "\n") catch break :blk;
             out.appendSlice(allocator, last_output.text) catch break :blk;
@@ -213,7 +235,7 @@ fn appendNestedCallSummary(
     try out.appendSlice(allocator, "\n");
     for (nested_calls) |record| {
         var line_buf: [128]u8 = undefined;
-        const line = std.mem.print(&line_buf, "- {s}: {s} ({d}ms)\n", .{ record.name, @tagName(record.outcome), record.duration_ms }) catch return error.OutOfMemory;
+        const line = std.mem.print(&line_buf, "- {s}: {s} ({d}ms)\n", .{ record.name, tool_runtime.nestedOutcomeModelLabel(record.outcome), record.duration_ms }) catch return error.OutOfMemory;
         try out.appendSlice(allocator, line);
     }
     if (nested_overflow) {
@@ -667,7 +689,7 @@ test "failure body appends capture cap markers only when bytes dropped" {
 test "success body puts the nested call summary at the head" {
     const records = [_]tool_runtime.NestedCallRecord{
         .{ .name = "read_file", .outcome = .ok, .duration_ms = 123 },
-        .{ .name = "run_command", .outcome = .failure, .duration_ms = 45 },
+        .{ .name = "run_command", .outcome = .failed, .duration_ms = 45 },
     };
     const body = try formatSuccessBody(std.testing.allocator, "", "", "done", &records, false, 0);
     defer std.testing.allocator.free(body);
@@ -686,7 +708,7 @@ test "success body puts the nested call summary at the head" {
 test "success body summary covers every outcome and the overflow note" {
     const records = [_]tool_runtime.NestedCallRecord{
         .{ .name = "read_file", .outcome = .ok, .duration_ms = 123 },
-        .{ .name = "run_command", .outcome = .failure, .duration_ms = 45 },
+        .{ .name = "run_command", .outcome = .failed, .duration_ms = 45 },
         .{ .name = "glob_files", .outcome = .denied, .duration_ms = 0 },
         .{ .name = "grep_files", .outcome = .cancelled, .duration_ms = 7 },
     };

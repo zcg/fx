@@ -786,9 +786,7 @@ const AskContext = struct {
     cfg: Config,
     deps: RunDeps,
     workspace_root: []const u8,
-    /// Resolved experimental.codemode_derived_surface, cached for the run.
-    codemode_derived_surface_gate: ?bool = null,
-    /// Resolved experimental.codemode_python interpreter, cached for the run.
+    /// Resolved codemode_python interpreter, cached for the run.
     codemode_python_gate: ?[]const u8 = null,
     codemode_python_resolved: bool = false,
     workspace_access: workspace_access.WorkspaceAccess = .{},
@@ -1329,7 +1327,7 @@ const AskContext = struct {
             .permission_grants = &.{},
             .permission_rules = self.permission_rules,
             .tool_registry = self.toolRegistry(),
-            .codemode_derived_surface = self.codemodeDerivedSurface(),
+            .codemode_derived_surface = true,
             .codemode_python = self.codemodePython(),
             .subagent_host = self.subagent_host,
             .subagent_caller_id = self.activeSessionId(),
@@ -1417,19 +1415,6 @@ const AskContext = struct {
 
     fn toolRegistry(self: *const AskContext) tool_dispatch.Registry {
         return self.deps.tool_set.registry;
-    }
-
-    /// Whether codemode scripts may name the registry-derived tool surface.
-    /// Read on demand from merged profile settings and cached for the run.
-    fn codemodeDerivedSurface(self: *AskContext) bool {
-        if (self.codemode_derived_surface_gate) |enabled| return enabled;
-        const enabled = blk: {
-            var settings = config_runtime.loadMergedSettings(self.alloc, self.workspace_root) catch break :blk false;
-            defer settings.deinit(self.alloc);
-            break :blk config_runtime.codemodeDerivedSurfaceEnabled(&settings);
-        };
-        self.codemode_derived_surface_gate = enabled;
-        return enabled;
     }
 
     /// The python interpreter codemode run_script uses, cached for the run.

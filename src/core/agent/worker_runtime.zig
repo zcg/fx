@@ -6399,9 +6399,16 @@ pub fn dupeToolLifecycleEvent(
             const call_id = try alloc.dupe(u8, progress.id.call_id);
             errdefer alloc.free(call_id);
             const text = try alloc.dupe(u8, progress.text);
+            errdefer alloc.free(text);
+            const detail: ?types.ToolDetailPayload = if (progress.detail) |payload| .{
+                .kind = payload.kind,
+                .json = try alloc.dupe(u8, payload.json),
+            } else null;
+            errdefer if (detail) |payload| alloc.free(@constCast(payload.json));
             break :blk .{ .progress = .{
                 .id = .{ .turn_id = progress.id.turn_id, .call_id = call_id },
                 .text = text,
+                .detail = detail,
             } };
         },
         .terminal => |terminal| blk: {
@@ -6466,6 +6473,7 @@ pub fn freeToolLifecycleEvent(
         .progress => |progress| {
             alloc.free(@constCast(progress.id.call_id));
             alloc.free(@constCast(progress.text));
+            if (progress.detail) |payload| alloc.free(@constCast(payload.json));
         },
         .terminal => |terminal| {
             alloc.free(@constCast(terminal.id.call_id));
@@ -6490,6 +6498,24 @@ fn freeMcpToolName(alloc: std.mem.Allocator, name: ?types.McpToolName) void {
     const value = name orelse return;
     alloc.free(@constCast(value.server));
     alloc.free(@constCast(value.tool));
+}
+
+test "a copied progress event keeps the codemode detail payload" {
+    const alloc = std.testing.allocator;
+    const event: types.ToolLifecycleEvent = .{ .progress = .{
+        .id = .{ .turn_id = 1, .call_id = "codemode-1" },
+        .text = "Running run_command echo",
+        .detail = .{ .kind = .codemode, .json = "{\"calls\":[]}" },
+    } };
+    const copy = try dupeToolLifecycleEvent(alloc, event);
+    defer freeToolLifecycleEvent(alloc, copy);
+    try std.testing.expectEqual(types.ToolDetailPayload.Kind.codemode, copy.progress.detail.?.kind);
+    try std.testing.expectEqualStrings("{\"calls\":[]}", copy.progress.detail.?.json);
+    try std.testing.checkAllAllocationFailures(@import("../shared/testing_allocator.zig").no_resize, struct {
+        fn run(a: std.mem.Allocator, value: types.ToolLifecycleEvent) !void {
+            freeToolLifecycleEvent(a, try dupeToolLifecycleEvent(a, value));
+        }
+    }.run, .{event});
 }
 
 test "a copied terminal event keeps the notice of its shell result, and a failed copy frees it" {

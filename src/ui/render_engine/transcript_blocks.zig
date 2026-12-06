@@ -64,6 +64,10 @@ pub const ToolDetailRecord = struct {
     captured_command: bool = false,
     activity_kind: ?types.ToolActivityKind = null,
     arguments_json: ?[]u8 = null,
+    /// Structured live detail a tool attached to its row (for example the
+    /// Codemode script and its nested calls), as JSON. Live memory only, like
+    /// `command_placement`: a resumed session shows the saved call instead.
+    detail_json: ?[]u8 = null,
     command_display: ?[]u8 = null,
     command_action_label: ?[]u8 = null,
     result: ?[]u8 = null,
@@ -131,6 +135,7 @@ pub const ToolDetailRecord = struct {
     pub fn deinit(self: *ToolDetailRecord, alloc: std.mem.Allocator) void {
         alloc.free(self.tool_name);
         if (self.arguments_json) |value| alloc.free(value);
+        if (self.detail_json) |value| alloc.free(value);
         if (self.command_display) |value| alloc.free(value);
         if (self.command_action_label) |value| alloc.free(value);
         if (self.result) |value| alloc.free(value);
@@ -1163,6 +1168,17 @@ pub fn renderCodeBlockForTranscript(
     cols: u16,
 ) ![]u8 {
     return renderCodeBlockForTranscriptWithTheme(alloc, block, cols, .dark);
+}
+
+/// The same panel with the transcript's own highlight theme, for a card that
+/// draws in a light terminal.
+pub fn renderCodeBlockForTranscriptThemed(
+    alloc: Allocator,
+    block: assistant_presentation.CodeBlockPayload,
+    cols: u16,
+    theme: CodeHighlightTheme,
+) ![]u8 {
+    return renderCodeBlockForTranscriptWithTheme(alloc, block, cols, theme);
 }
 
 fn renderCodeBlockForTranscriptWithTheme(

@@ -17,7 +17,7 @@ const streams = @import("../core/agent/stream_provider.zig");
 const types = @import("../core/shared/types.zig");
 const model_provider = @import("../core/config/model_provider.zig");
 const definitions = @import("../core/config/configured_provider.zig");
-const json_depth = @import("json_depth.zig");
+const json_depth = @import("../core/shared/json_depth.zig");
 
 const Allocator = std.mem.Allocator;
 
