@@ -118,7 +118,7 @@ fn prepareExternallyBackedInlineResult(
     errdefer alloc.free(handle);
     const model_output = try alloc.dupe(u8, durable_output);
     errdefer alloc.free(model_output);
-    const preview = try previewText(alloc, durable_output, preview_bytes);
+    const preview = try previewText(alloc, tool_name, durable_output, preview_bytes);
     errdefer alloc.free(preview);
     switch (target) {
         .legacy_dir => |dir| try storeLargeResultAtHandle(
@@ -156,7 +156,7 @@ fn prepareStoredResult(
 ) !PreparedResult {
     const handle = try targetHandle(alloc, target, tool_call_id, tool_name, durable_output);
     errdefer alloc.free(handle);
-    const preview = try previewText(alloc, durable_output, preview_bytes);
+    const preview = try previewText(alloc, tool_name, durable_output, preview_bytes);
     errdefer alloc.free(preview);
     const model_output = try formatStoredResultOutput(
         alloc,
@@ -633,7 +633,16 @@ pub fn deleteManaged(
     };
 }
 
-pub fn previewText(alloc: Allocator, text: []const u8, max_bytes: usize) ![]u8 {
+pub fn previewText(alloc: Allocator, tool_name: []const u8, text: []const u8, max_bytes: usize) ![]u8 {
+    // Codemode captures several steps of work, so the model needs both the
+    // start and the end of an oversized capture; every other tool keeps the
+    // head-only preview it has always had.
+    if (std.mem.eql(u8, tool_name, "codemode")) {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try text_utils.writeHeadTailOmittedBounded(&out.writer, text, max_bytes, .down);
+        return try out.toOwnedSlice();
+    }
     return try alloc.dupe(u8, text_utils.utf8PrefixByBytes(text, max_bytes));
 }
 

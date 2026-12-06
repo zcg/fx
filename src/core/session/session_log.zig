@@ -2337,6 +2337,7 @@ fn externalizeExecutionResults(
             if (result.preview == null) {
                 result.preview = try result_store.previewText(
                     alloc,
+                    result.tool_name,
                     result.output,
                     result_store.preview_bytes,
                 );

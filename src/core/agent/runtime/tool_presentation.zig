@@ -4416,7 +4416,7 @@ const limit_cause = "arguments rejected: limit is a string, the schema wants a n
 /// The text a refused MCP call gives the model, as the result cap's store gives it back: the first
 /// `preview_bytes` of `text` in a preview block, because `text` is over the cap.
 fn storedFailureText(arena: Allocator, text: []const u8) ![]const u8 {
-    const head = try result_store.previewText(arena, text, result_store.preview_bytes);
+    const head = try result_store.previewText(arena, "", text, result_store.preview_bytes);
     return result_store.formatStoredResultOutput(arena, "result-mcp-aaaa-bbbb.txt", head, text.len);
 }
 
