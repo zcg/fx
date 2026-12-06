@@ -73,7 +73,6 @@ afterEach(async () => {
 });
 
 function createIsolatedRoot(
-  extraExperimental: Record<string, boolean> = {},
   permission: Record<string, unknown> = {},
 ): IsolatedRoot {
   const root = realpathSync(
@@ -89,7 +88,6 @@ function createIsolatedRoot(
       sandbox: "none",
       permission_mode: "auto",
       permission,
-      experimental: { codemode: true, ...extraExperimental },
     }) + "\n",
   );
   roots.push(root);
@@ -855,7 +853,7 @@ describe("codemode nested admission parity", () => {
   // --- run_script tests (T-20): multi-language execute primitive ---
 
 test("run_script python captures stdout and reports non-zero exit", async () => {
-  const root = createIsolatedRoot({ codemode_derived_surface: true });
+  const root = createIsolatedRoot();
   const script =
     `const ok = await tools.call("run_script", JSON.stringify({` +
     `language: 'python', code: "print('py-ok-1137')" }));` +
@@ -890,7 +888,7 @@ test("run_script python captures stdout and reports non-zero exit", async () => 
 }, TIMEOUT);
 
 test("run_script forwards a workspace file through CTX_FILE", async () => {
-  const root = createIsolatedRoot({ codemode_derived_surface: true });
+  const root = createIsolatedRoot();
   writeFileSync(join(root.workspace, "big-data.txt"), "ctx-file-payload-914");
   const script =
     `const r = await tools.call("run_script", JSON.stringify({` +
@@ -918,7 +916,7 @@ test("run_script forwards a workspace file through CTX_FILE", async () => {
 }, TIMEOUT);
 
 test("run_script leaves no fx-run-script temp dirs after the call ends", async () => {
-  const root = createIsolatedRoot({ codemode_derived_surface: true });
+  const root = createIsolatedRoot();
   writeFileSync(join(root.workspace, "data.txt"), "cleanup-pin-3107");
   const script =
     `const r = await tools.call("run_script", JSON.stringify({` +
@@ -953,7 +951,7 @@ test("run_script leaves no fx-run-script temp dirs after the call ends", async (
 }, TIMEOUT);
 
 test("run_script rejects interpreter option fields at normalization", async () => {
-  const root = createIsolatedRoot({ codemode_derived_surface: true });
+  const root = createIsolatedRoot();
   const script =
     `var caught = "";` +
     `try { await tools.call("run_script", JSON.stringify({` +
@@ -1010,7 +1008,7 @@ test("run_script is hidden while the derived gate is closed", async () => {
 }, TIMEOUT);
 
 test("run_script is listed with its schema on the derived surface", async () => {
-  const root = createIsolatedRoot({ codemode_derived_surface: true });
+  const root = createIsolatedRoot();
   const script =
     `var list = tools.list();` +
     `var rs = list.find(t => t.name === "run_script");` +
@@ -1088,7 +1086,7 @@ test(
     // G1: the nested result owner is a distinct arena from the call owner, so
     // a prepared file mutation and the result that follows it cannot share
     // one arena's lifetime. A single arena makes the write fail silently.
-    const root = createIsolatedRoot({ codemode_derived_surface: true }, { edit: "allow" });
+    const root = createIsolatedRoot({ edit: "allow" });
     const target = join(root.workspace, "result-arena-probe.txt");
     const script =
       'const w = await tools.call("write_file", JSON.stringify({ path: ' +
@@ -1127,7 +1125,7 @@ test(
   async () => {
     // G2: the deny coverage for the derived face includes edit_file, not only
     // write_file.
-    const root = createIsolatedRoot({ codemode_derived_surface: true }, { edit: "deny" });
+    const root = createIsolatedRoot({ edit: "deny" });
     const target = join(root.workspace, "script-edit.txt");
     writeFileSync(target, "alpha\n");
     const script =
@@ -1163,7 +1161,7 @@ test(
   "a nested write_file on the derived face is still denied by admission",
   async () => {
     // A configured deny is the authority the derived face must not bypass.
-    const root = createIsolatedRoot({ codemode_derived_surface: true }, { edit: "deny" });
+    const root = createIsolatedRoot({ edit: "deny" });
     const target = join(root.workspace, "script-write.txt");
     const script =
       'text(tools.call("write_file", JSON.stringify({ path: ' +

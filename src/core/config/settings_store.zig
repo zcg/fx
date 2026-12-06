@@ -129,6 +129,8 @@ pub const UserSettingsPatch = struct {
     experimental_hooks: ?bool = null,
     /// `light`, `dark`, or a theme file name under ~/.fx/themes.
     theme: ?[]const u8 = null,
+    /// The top-level `codemode_python` interpreter.
+    codemode_python: ?[]const u8 = null,
     /// `sandbox_team` and `sandbox_project`, Vercel names the remote runner copies to.
     sandbox_team: ?[]const u8 = null,
     sandbox_project: ?[]const u8 = null,
@@ -191,6 +193,7 @@ pub const UserSettingsPatch = struct {
             self.notification_max == null and
             self.experimental_hooks == null and
             self.theme == null and
+            self.codemode_python == null and
             self.sandbox_team == null and
             self.sandbox_project == null and
             self.auto_upgrade == null and
@@ -1095,6 +1098,11 @@ fn validateUserPatch(patch: UserSettingsPatch) !void {
         const value = themes.parseValue(theme) orelse return error.InvalidSettingsFormat;
         if (value == .named and !themes.validThemeName(value.named)) return error.InvalidSettingsFormat;
     }
+    if (patch.codemode_python) |python| {
+        const trimmed = std.mem.trim(u8, python, " \t\r\n");
+        if (trimmed.len == 0 or trimmed[0] == '-' or std.mem.findScalar(u8, trimmed, 0) != null)
+            return error.InvalidSettingsFormat;
+    }
     if (patch.sandbox_team) |team| {
         if (!settings_keys.fitsText(.resource_name, team)) return error.InvalidSettingsFormat;
     }
@@ -1589,6 +1597,7 @@ fn applyUserPatchToRoot(
         }
     }
     if (patch.theme) |value| application.changed = try putString(arena, &root.object, "theme", value) or application.changed;
+    if (patch.codemode_python) |value| application.changed = try putString(arena, &root.object, "codemode_python", value) or application.changed;
     if (patch.sandbox_team) |value| application.changed = try putString(arena, &root.object, "sandbox_team", value) or application.changed;
     if (patch.sandbox_project) |value| application.changed = try putString(arena, &root.object, "sandbox_project", value) or application.changed;
     if (patch.auto_upgrade) |value| application.changed = try putBool(arena, &root.object, "auto_upgrade", value) or application.changed;
@@ -1786,9 +1795,10 @@ fn cleanupLegacyWorkspacePreferences(
 
 /// The settings paths a patch from `fx config set` or `unset` writes that the
 /// `/settings` cleanup above doesn't already cover.
-fn configWrittenPaths(patch: UserSettingsPatch) [16]?[]const u8 {
+fn configWrittenPaths(patch: UserSettingsPatch) [17]?[]const u8 {
     return .{
         if (patch.theme != null) "theme" else null,
+        if (patch.codemode_python != null) "codemode_python" else null,
         if (patch.sandbox_team != null) "sandbox_team" else null,
         if (patch.sandbox_project != null) "sandbox_project" else null,
         if (patch.auto_upgrade != null) "auto_upgrade" else null,

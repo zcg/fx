@@ -163,6 +163,9 @@ fn appendValue(
         while (iterator.next()) |child| {
             if (setting) |known| {
                 if (known.children().len > 0 and !known.hasChild(child.key_ptr.*)) continue;
+                // Secret children are read so old files load quietly, but no
+                // list, get, or schema shows a key fx no longer honors.
+                if (known.hasSecretChild(child.key_ptr.*)) continue;
             }
             const child_key = try std.mem.concat(alloc, u8, &.{ key, ".", child.key_ptr.* });
             defer alloc.free(child_key);
@@ -211,6 +214,18 @@ test "entries follow precedence and flatten nested values" {
         try std.testing.expectEqual(want.origin, got.origin);
     }
     try std.testing.expect(entries.items[5].value == .array);
+}
+
+test "secret experimental children load but are not listed" {
+    const alloc = std.testing.allocator;
+    var profile = try parseForTest(
+        \\{"experimental":{"hooks":true,"google":true,"mods":true,"codemode":false,"codemode_derived_surface":true}}
+    );
+    defer profile.deinit();
+    var entries = try collect(alloc, .{ .profile = profile.value, .workspace_root = "/w" }, .all);
+    defer entries.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), entries.items.len);
+    try std.testing.expectEqualStrings("experimental.hooks", entries.items[0].key);
 }
 
 test "scopes pick the profile's own settings or this workspace's override" {

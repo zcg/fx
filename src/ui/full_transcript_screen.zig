@@ -1239,6 +1239,36 @@ test "full projection shows a call's arguments once it starts, not while it stre
     try std.testing.expect(std.mem.find(u8, once_started, "query: STREAMED_QUERY") != null);
 }
 
+test "full projection draws one codemode card under its row, without a second header" {
+    const alloc = std.testing.allocator;
+    const entries = [_]transcript_blocks.TranscriptEntry{.{ .raw_bytes = .{
+        .id = 1,
+        .bytes = @constCast("● Ran script echo CARD\n"),
+        .class = .tool_status,
+    } }};
+    var details = [_]ToolDetailRecord{.{
+        .entry_id = 1,
+        .tool_name = try alloc.dupe(u8, "codemode"),
+        .activity_kind = .read,
+        .arguments_json = try alloc.dupe(u8, "{\"script\":\"text(\\\"OUT\\\");\"}"),
+        .result = try alloc.dupe(u8, "Nested tool calls (not undone):\n\ndone\n"),
+        .outcome = .completed,
+    }};
+    defer details[0].deinit(alloc);
+    const styles: transcript_blocks.Styles = .{ .system_notice_label_style = "", .system_notice_text_style = "", .reset_style = "", .dim_style = "", .red_style = "" };
+    var projection = try buildProjection(alloc, &entries, &details, &.{}, styles, 80, null);
+    defer projection.deinit(alloc);
+    const painted = try paintProjectionRowsForTest(alloc, &projection, 80);
+    defer alloc.free(painted);
+    errdefer std.debug.print("painted:\n{s}\n", .{painted});
+
+    // The call's own row is the header. One card body, and no duplicate from
+    // a compact override followed by an expanded detail.
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, painted, "● Codemode"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, painted, "javascript"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, painted, "done"));
+}
+
 test "full projection names a web search by its words and shows its whole query in its query row, though core's status cuts it" {
     const alloc = std.testing.allocator;
     const query = "github free open source tool fetch web pages behind Cloudflare JavaScript challenge for AI agents (crawl4ai, firecrawl, camoufox)";
@@ -7282,6 +7312,7 @@ fn appendCodemodeCard(
     styles: transcript_blocks.Styles,
     cols: u16,
 ) !bool {
+    if (detail.streaming) return false;
     if (!std.mem.eql(u8, detail.tool_name, "codemode")) return false;
     const arguments_json = detail.arguments_json orelse return false;
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
@@ -7298,7 +7329,12 @@ fn appendCodemodeCard(
     var card = (codemode_card.render(alloc, .{
         .entry_id = detail.entry_id,
         .script = script,
-        .result = detail.result,
+        // The row above already names the call; the card adds only its body.
+        .show_header = false,
+        // A stored result is appended after the card by its caller, so the
+        // card does not repeat its preview here.
+        .result = if (detail.result_handle != null) null else detail.result,
+        .result_handle = detail.result_handle,
         .detail_json = detail.detail_json,
         .outcome = detail.outcome,
         .expanded = true,
@@ -7376,22 +7412,32 @@ fn appendDetailContent(
         null
     else
         authoritative_stored_result;
-    const has_codemode_card = std.mem.eql(u8, detail.tool_name, "codemode") and
+    const has_codemode_card = !detail.streaming and
+        std.mem.eql(u8, detail.tool_name, "codemode") and
         detail.arguments_json != null;
-    const has_detail = has_semantic_arguments or
+    const has_body = has_semantic_arguments or
         clock != null or
         stored_result != null or
         detail.result != null or
-        detail.detail_json != null or
         command_block_index != null or
         active_partial or
-        deferred_command_source or
-        has_codemode_card;
-    if (!has_detail) return .{};
+        deferred_command_source;
+    if (!has_body and !has_codemode_card) return .{};
 
     if (try appendCodemodeCard(out, alloc, detail, styles, builder.projection_cols)) {
+        // A stored full result is the one part of the card's body the card
+        // itself cannot own, since it lives behind a handle.
+        if (detail.result_handle != null) if (stored_result) |stored_value| {
+            var stored = stored_value;
+            stored.owner_entry_id = detail.entry_id;
+            stored.line_prefix = detail_indent;
+            try builder.appendStoredResult(stored);
+        };
         return .{ .attached = true, .ends_with_newline = true };
     }
+    // A codemode call whose script did not parse has no body of its own; a
+    // leading newline here would draw an empty row before the next block.
+    if (!has_body) return .{};
 
     try out.writer.writeByte('\n');
     var ends_with_newline = has_semantic_arguments or clock != null;

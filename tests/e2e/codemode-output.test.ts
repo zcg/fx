@@ -55,7 +55,6 @@ function createIsolatedRoot(): IsolatedRoot {
     JSON.stringify({
       sandbox: "none",
       permission_mode: "auto",
-      experimental: { codemode: true },
     }) + "\n",
   );
   roots.push(root);

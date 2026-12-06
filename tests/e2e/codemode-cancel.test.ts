@@ -145,7 +145,6 @@ describe.skipIf(SKIP)("tui: codemode cancel", () => {
         JSON.stringify({
           sandbox: "none",
           permission_mode: "full-access",
-          experimental: { codemode: true },
         }) + "\n",
       );
       gateway = startFakeGateway([

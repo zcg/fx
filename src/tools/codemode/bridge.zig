@@ -84,7 +84,7 @@ fn publishNestedProgress(
         .cancelled => "Cancelled",
     };
     const text = if (outcome == .running)
-        std.mem.print(&text_buf, "{s} {s} {s}", .{ verb, name, args_summary }) catch name
+        std.mem.print(&text_buf, "{s} {s} {f}", .{ verb, name, text_utils.terminalSafe(args_summary) }) catch name
     else
         std.mem.print(&text_buf, "{s} {s} ({d}ms)", .{ verb, name, duration_ms }) catch name;
 
@@ -204,7 +204,12 @@ fn call(
         tool.name,
         args_summary,
     );
-    publishNestedProgress(state, tool.name, args_summary, .running, 0, null);
+    if (nested_slot != null) publishNestedProgress(state, tool.name, args_summary, .running, 0, null);
+    errdefer {
+        const failed_duration = nestedDurationMs(started_ms, io_mod.milliTimestamp());
+        state.finishNestedCall(arena, nested_slot, .cancelled, failed_duration, "cancelled", "");
+        publishNestedProgress(state, tool.name, args_summary, .cancelled, failed_duration, "cancelled");
+    }
 
     var check = ctx;
     // Cap every nested shell run at the script's remaining wall clock: a

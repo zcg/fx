@@ -62,6 +62,13 @@ pub const Input = struct {
     /// The call's `arguments_json.script`. A missing, empty, or blank script
     /// draws no card at all, so `render` returns null.
     script: []const u8,
+    /// Whether the card draws its own `● Codemode` header. The compact row
+    /// replaces its status line, so it needs one; Ctrl+O already has the
+    /// call's row above and passes false.
+    show_header: bool = true,
+    /// The saved result handle, when the full output was externalized. A
+    /// collapsed card names it so the reader can open the rest.
+    result_handle: ?[]const u8 = null,
     /// The tool's result body, when the call has one. The nested-call summary
     /// it may carry is parsed unless `detail_json` supplies the calls, and the
     /// rest of it is the output.
@@ -103,16 +110,21 @@ pub fn render(alloc: Allocator, input: Input) !?Card {
     var rows: std.ArrayList(LineProvenance) = .empty;
     errdefer rows.deinit(alloc);
 
-    try appendHeader(alloc, &out, &rows, input, provenance, width);
+    if (input.show_header) try appendHeader(alloc, &out, &rows, input, provenance, width);
 
-    const script_lines = scriptLineCount(input.script);
+    // The script is model-written. Keep its lines and tabs, but show every
+    // other control byte as its escape so it cannot move the terminal cursor,
+    // change the title, or write the clipboard.
+    const safe_script = try alloc.print("{f}", .{text_utils.terminalSafeText(input.script)});
+    defer alloc.free(safe_script);
+    const script_lines = scriptLineCount(safe_script);
     const shown_script_lines = if (input.expanded) script_lines else @min(script_lines, collapsed_script_lines);
     if (shown_script_lines > 0) {
         try appendScript(
             alloc,
             &out,
             &rows,
-            firstScriptLines(input.script, shown_script_lines),
+            firstScriptLines(safe_script, shown_script_lines),
             input.styles,
             provenance,
             width,
@@ -134,28 +146,38 @@ pub fn render(alloc: Allocator, input: Input) !?Card {
     defer if (detail_document) |*document| document.deinit();
 
     const result = try parseResult(alloc, input.result, &summary_calls);
-    const calls_from_detail = try parseDetailCalls(alloc, input.detail_json, &detail_document, &calls);
+    var detail_overflow = false;
+    const calls_from_detail = try parseDetailCalls(alloc, input.detail_json, &detail_document, &calls, &detail_overflow);
     if (!calls_from_detail) try calls.appendSlice(alloc, summary_calls.items);
 
-    // The overflow line stands for calls the record dropped, so it counts
-    // toward the hidden total but has no row of its own.
-    const overflow = !calls_from_detail and result.overflow;
-    const total_calls = calls.items.len + @intFromBool(overflow);
-    const shown_calls = if (input.expanded) total_calls else @min(total_calls, collapsed_calls);
-    const recorded_shown = @min(calls.items.len, shown_calls);
-    const first_shown = calls.items.len - recorded_shown;
+    // Calls past the record's cap have no row, so the flag stands for them.
+    const overflow = detail_overflow or (!calls_from_detail and result.overflow);
+    const shown_calls = if (input.expanded) calls.items.len else @min(calls.items.len, collapsed_calls);
+    const first_shown = calls.items.len - shown_calls;
     if (first_shown > 0) {
-        const note = try alloc.print("... ({d} earlier calls)", .{total_calls - shown_calls});
+        const note = try alloc.print("... ({d} earlier calls)", .{first_shown});
         defer alloc.free(note);
         try appendPlainRow(alloc, &out, &rows, note, input.styles, provenance, width);
     }
     for (calls.items[first_shown..]) |call| {
-        try appendCallRow(alloc, &out, &rows, call, input.styles, provenance, width);
+        try appendCallRow(alloc, &out, &rows, call, input.styles, input.expanded, provenance, width);
+    }
+    if (overflow) {
+        try appendPlainRow(alloc, &out, &rows, "... (more calls not recorded)", input.styles, provenance, width);
     }
 
     var output_budget: usize = if (input.expanded) std.math.maxInt(usize) else collapsed_output_lines;
-    try appendOutput(alloc, &out, &rows, result.before, &output_budget, input.styles, provenance, width);
-    try appendOutput(alloc, &out, &rows, result.after, &output_budget, input.styles, provenance, width);
+    const before_style = if (input.outcome == .failed) input.styles.notice_error_style else input.styles.system_notice_text_style;
+    try appendOutput(alloc, &out, &rows, result.before, &output_budget, input.styles, before_style, provenance, width);
+    try appendOutput(alloc, &out, &rows, result.after, &output_budget, input.styles, input.styles.system_notice_text_style, provenance, width);
+
+    if (input.result_handle) |handle| {
+        if (handle.len > 0) {
+            const note = try alloc.print("Full output: {f}", .{text_utils.terminalSafe(handle)});
+            defer alloc.free(note);
+            try appendPlainRow(alloc, &out, &rows, note, input.styles, provenance, width);
+        }
+    }
 
     const bytes = try out.toOwnedSlice(alloc);
     errdefer alloc.free(bytes);
@@ -232,12 +254,21 @@ fn appendCallRow(
     rows: *std.ArrayList(LineProvenance),
     call: NestedCall,
     styles: Styles,
+    expanded: bool,
     provenance: LineProvenance,
     width: u16,
 ) !void {
     const kind = callKind(call.outcome);
     const name = try alloc.print("{f}", .{text_utils.terminalSafe(call.name)});
     defer alloc.free(name);
+    const args_limit: usize = if (expanded) 200 else 80;
+    const safe_args = try alloc.print("{f}", .{text_utils.terminalSafeTextLine(call.args)});
+    defer alloc.free(safe_args);
+    const args_text = if (display_width.visibleWidthIgnoringAnsi(safe_args) > args_limit)
+        try alloc.print("{s}...", .{display_width.prefixByWidthIgnoringAnsi(safe_args, args_limit - 3)})
+    else
+        try alloc.dupe(u8, safe_args);
+    defer alloc.free(args_text);
     const detail = if (call.duration_text.len > 0)
         try alloc.print("{f} ({f})", .{ text_utils.terminalSafe(call.outcome), text_utils.terminalSafe(call.duration_text) })
     else if (call.duration_ms) |millis|
@@ -256,6 +287,12 @@ fn appendCallRow(
     try row.appendSlice(alloc, styles.system_notice_text_style);
     try row.appendSlice(alloc, name);
     try row.appendSlice(alloc, styles.reset_style);
+    if (args_text.len > 0) {
+        try row.append(alloc, ' ');
+        try row.appendSlice(alloc, styles.dim_style);
+        try row.appendSlice(alloc, args_text);
+        try row.appendSlice(alloc, styles.reset_style);
+    }
     try row.append(alloc, ' ');
     try row.appendSlice(alloc, styles.dim_style);
     try row.appendSlice(alloc, detail);
@@ -268,7 +305,12 @@ fn appendCallRow(
         const safe_error = try alloc.print("{f}", .{text_utils.terminalSafe(call.error_text)});
         defer alloc.free(safe_error);
         try error_row.appendSlice(alloc, "    ");
-        try error_row.appendSlice(alloc, styles.red_style);
+        const error_style = switch (kind) {
+            .failed => styles.notice_error_style,
+            .stopped => styles.notice_warning_style,
+            .running, .ok => styles.notice_error_style,
+        };
+        try error_row.appendSlice(alloc, error_style);
         try error_row.appendSlice(alloc, safe_error);
         try error_row.appendSlice(alloc, styles.reset_style);
         try appendStyledRow(alloc, out, rows, error_row.items, styles.reset_style, provenance, width);
@@ -316,13 +358,14 @@ fn appendOutput(
     text: []const u8,
     budget: *usize,
     styles: Styles,
+    line_style: []const u8,
     provenance: LineProvenance,
     width: u16,
 ) !void {
     var start: usize = 0;
     while (start < text.len and budget.* > 0) {
         const end = std.mem.findScalarPos(u8, text, start, '\n') orelse text.len;
-        try appendOutputRow(alloc, out, rows, std.mem.trimEnd(u8, text[start..end], "\r"), styles, provenance, width);
+        try appendOutputRow(alloc, out, rows, std.mem.trimEnd(u8, text[start..end], "\r"), styles, line_style, provenance, width);
         budget.* -= 1;
         start = if (end < text.len) end + 1 else text.len;
     }
@@ -334,6 +377,7 @@ fn appendOutputRow(
     rows: *std.ArrayList(LineProvenance),
     line: []const u8,
     styles: Styles,
+    line_style: []const u8,
     provenance: LineProvenance,
     width: u16,
 ) !void {
@@ -344,7 +388,7 @@ fn appendOutputRow(
     var row: std.ArrayList(u8) = .empty;
     defer row.deinit(alloc);
     try row.appendSlice(alloc, body_indent_text);
-    try row.appendSlice(alloc, styles.system_notice_text_style);
+    try row.appendSlice(alloc, line_style);
     try appendClippedPlain(alloc, &row, safe, budgetAfterIndent(width));
     try row.appendSlice(alloc, styles.reset_style);
     try appendStyledRow(alloc, out, rows, row.items, styles.reset_style, provenance, width);
@@ -433,6 +477,8 @@ fn firstScriptLines(script: []const u8, count: usize) []const u8 {
 
 const NestedCall = struct {
     name: []const u8,
+    /// The arguments the structured snapshot recorded, already summarized.
+    args: []const u8 = "",
     /// The status word as the call recorded it: `ok`, `failure`, `error`,
     /// `denied`, `cancelled`, or `running`.
     outcome: []const u8,
@@ -532,12 +578,20 @@ fn parseDetailCalls(
     detail_json: ?[]const u8,
     document: *?std.json.Parsed(std.json.Value),
     calls: *std.ArrayList(NestedCall),
+    overflow: *bool,
 ) !bool {
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, detail_json orelse return false, .{}) catch return false;
-    errdefer parsed.deinit();
+    // `return false` is a normal path here, so the document needs a defer that
+    // releases it unless the caller keeps it.
+    var keep = false;
+    defer if (!keep) parsed.deinit();
     const root = switch (parsed.value) {
         .object => |object| object,
         else => return false,
+    };
+    overflow.* = switch (root.get("overflow") orelse std.json.Value{ .bool = false }) {
+        .bool => |value| value,
+        else => false,
     };
     const items = switch (root.get("calls") orelse return false) {
         .array => |array| array.items,
@@ -565,9 +619,23 @@ fn parseDetailCalls(
             .string => |value| value,
             else => "",
         };
-        try calls.append(alloc, .{ .name = name, .outcome = outcome, .duration_ms = duration_ms, .error_text = error_value });
+        const args_value = switch (object.get("args") orelse std.json.Value{ .string = "" }) {
+            .string => |value| value,
+            else => "",
+        };
+        try calls.append(alloc, .{
+            .name = name,
+            .args = args_value,
+            .outcome = outcome,
+            .duration_ms = duration_ms,
+            .error_text = error_value,
+        });
     }
+    // A snapshot whose entries all lack a name is not usable evidence, and
+    // the result body's summary is a better fallback than an empty card.
+    if (items.len > 0 and calls.items.len == 0 and !overflow.*) return false;
     document.* = parsed;
+    keep = true;
     return true;
 }
 
@@ -675,6 +743,23 @@ test "a running codemode call shows its script and nothing else" {
     try std.testing.expect(std.mem.find(u8, plain, "...") == null);
 }
 
+test "a script's control bytes are shown as escapes, not sent to the terminal" {
+    const alloc = std.testing.allocator;
+    var card = (try render(alloc, .{
+        .entry_id = test_entry_id,
+        .script = "\x1b]0;owned\x07\n\x1b[2Jconst x = 1;",
+        .cols = 120,
+        .styles = test_styles,
+    })) orelse return error.TestExpectedCard;
+    defer card.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, card.bytes, "\x1b]0") == null);
+    try std.testing.expect(std.mem.find(u8, card.bytes, "\x1b[2J") == null);
+    const plain = try stripAnsi(alloc, card.bytes);
+    defer alloc.free(plain);
+    try std.testing.expect(std.mem.find(u8, plain, "\\x1b") != null);
+    try std.testing.expect(std.mem.find(u8, plain, "const x = 1;") != null);
+}
+
 test "a finished codemode call lists its nested calls and its output" {
     // The card grows one byte list and one provenance list, so a repeatable
     // allocation sequence needs an allocator that never grows in place.
@@ -741,8 +826,8 @@ test "a structured detail snapshot supplies the nested calls" {
     defer card.deinit(alloc);
 
     try expectCardRows(card, test_entry_id);
-    try std.testing.expect(std.mem.find(u8, card.bytes, "  <ok>✓<reset> <text>read_file<reset> <dim>ok (12ms)<reset>\n") != null);
-    try std.testing.expect(std.mem.find(u8, card.bytes, "  <red>✗<reset> <text>run_command<reset> <dim>error (45ms)<reset>\n") != null);
+    try std.testing.expect(std.mem.find(u8, card.bytes, "  <ok>✓<reset> <text>read_file<reset> <dim>a.txt<reset> <dim>ok (12ms)<reset>\n") != null);
+    try std.testing.expect(std.mem.find(u8, card.bytes, "  <red>✗<reset> <text>run_command<reset> <dim>git diff<reset> <dim>error (45ms)<reset>\n") != null);
     try std.testing.expect(std.mem.find(u8, card.bytes, "stray_call") == null);
     try std.testing.expect(std.mem.find(u8, card.bytes, "  <text>done<reset>\n") != null);
 
@@ -757,6 +842,31 @@ test "a structured detail snapshot supplies the nested calls" {
     })) orelse return error.TestExpectedCard;
     defer fallback.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, fallback.bytes, "<text>read_file<reset>") != null);
+
+    // Valid JSON without calls releases its document and falls back too.
+    var no_calls = (try render(alloc, .{
+        .entry_id = test_entry_id,
+        .script = "text(\"hi\");",
+        .detail_json = "{\"overflow\":false}",
+        .result = "Nested tool calls (not undone):\n- read_file: ok (12ms)\n\ndone\n",
+        .cols = 120,
+        .styles = test_styles,
+    })) orelse return error.TestExpectedCard;
+    defer no_calls.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, no_calls.bytes, "<text>read_file<reset>") != null);
+
+    // The producer's overflow flag has no call row, so it gets its own note.
+    var overflow = (try render(alloc, .{
+        .entry_id = test_entry_id,
+        .script = "text(\"hi\");",
+        .detail_json = "{\"overflow\":true,\"calls\":[{\"name\":\"read_file\",\"status\":\"ok\",\"duration_ms\":1}]}",
+        .cols = 120,
+        .styles = test_styles,
+    })) orelse return error.TestExpectedCard;
+    defer overflow.deinit(alloc);
+    const overflow_plain = try stripAnsi(alloc, overflow.bytes);
+    defer alloc.free(overflow_plain);
+    try std.testing.expect(std.mem.find(u8, overflow_plain, "... (more calls not recorded)") != null);
 }
 
 test "a collapsed card clips the script, the calls, and the output" {

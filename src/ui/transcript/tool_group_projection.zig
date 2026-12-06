@@ -362,6 +362,7 @@ fn codemodeGroupBlock(
         .result = record.result,
         .detail_json = record.detail_json,
         .outcome = record.outcome,
+        .result_handle = record.result_handle,
         .expanded = false,
         .cols = cols,
         .styles = styles,
@@ -10640,8 +10641,14 @@ fn fillProjection(
         const detail = detailForEntry(details, detail_indices, entry_id, stats);
         if (statusNamesAsk(entry, detail)) continue;
         // A codemode card stands on its own row: its script, nested calls, and
-        // output would be lost inside a one-line group child.
-        if (isCodemodeDetail(detail)) continue;
+        // output would be lost inside a one-line group child. It also breaks
+        // the group, so a call after it is never hoisted above the card.
+        if (isCodemodeDetail(detail)) {
+            // Only a drawable card stands between two groups; a recorded row
+            // with no arguments is still an ordinary member of its group.
+            if (detail != null and detail.?.arguments_json != null) group_breaks += 1;
+            continue;
+        }
         const group_id = presentationGroupId(detail) orelse continue;
 
         const result = try presentation_group_by_id.getOrPut(alloc, group_id);
@@ -10797,11 +10804,11 @@ fn fillProjection(
             index += 1;
             continue;
         }
-        if (try codemodeGroupBlock(alloc, detail, entry_id, cols, styles)) |row| {
+        if (mode == .compact) if (try codemodeGroupBlock(alloc, detail, entry_id, cols, styles)) |row| {
             try projection.setOwnedGroup(alloc, index, row);
             index += 1;
             continue;
-        }
+        };
 
         const first_index = index;
         const updates_run = isSubagentUpdateRow(detail);
@@ -18283,4 +18290,32 @@ test "a codemode call draws its script, nested calls, and output in the compact 
     try std.testing.expect(std.mem.find(u8, row, "run_command") != null);
     try std.testing.expect(std.mem.find(u8, row, "CARD") != null);
     try std.testing.expect(std.mem.find(u8, row, "tool call") == null);
+}
+
+test "an expanded codemode call leaves the card to its detail body" {
+    // Ctrl+O draws the call row and then one expanded card. A compact override
+    // here would draw a second collapsed card above it.
+    const alloc = std.testing.allocator;
+    const entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran script echo CARD\n", .class = .tool_status } },
+    };
+    const arguments_json = "{\"script\":\"text(\\\"OUT\\\");\"}";
+    const details = [_]ToolDetailRecord{.{
+        .entry_id = 1,
+        .tool_name = @constCast("codemode"),
+        .activity_kind = .read,
+        .arguments_json = @constCast(arguments_json),
+        .outcome = .completed,
+    }};
+    var projection = try buildExpandedStyledInterruptible(alloc, &entries, &details, 120, null);
+    defer projection.deinit(alloc);
+    // The expanded row may be an override of the status line, but it must not
+    // be a card: Ctrl+O's detail body draws the only card.
+    switch (projection.entry_actions.items[0]) {
+        .override => |action| {
+            try std.testing.expect(std.mem.find(u8, action.bytes, "javascript") == null);
+            try std.testing.expect(std.mem.find(u8, action.bytes, "Codemode") == null);
+        },
+        else => {},
+    }
 }

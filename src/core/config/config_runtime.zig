@@ -2281,6 +2281,17 @@ fn expectConfigJsonToken(token: std.json.Token, comptime expected: std.json.Toke
     if (actual != expected) return error.InvalidSettingsShape;
 }
 
+fn applyCodemodePython(settings: *Settings, alloc: Allocator, python: std.json.Value) !void {
+    if (python != .string) return error.InvalidCodemodePythonType;
+    const trimmed = std.mem.trim(u8, python.string, " \t\r\n");
+    // Non-empty, no NUL, and no leading dash: the token is an argv program,
+    // never an option, and it comes from the user's profile.
+    if (trimmed.len == 0 or trimmed[0] == '-' or std.mem.findScalar(u8, trimmed, 0) != null)
+        return error.InvalidCodemodePythonValue;
+    if (settings.codemode_python) |old| alloc.free(old);
+    settings.codemode_python = try alloc.dupe(u8, trimmed);
+}
+
 fn parseSettingsValueForLayer(
     alloc: Allocator,
     root: std.json.Value,
@@ -2565,17 +2576,17 @@ fn parseProfileOnlyFields(
             if (hooks_value != .bool) return error.InvalidExperimentalHooksType;
             settings.experimental_hooks = hooks_value.bool;
         }
+        // Before the key moved to the top level, a profile could set it here.
+        // Read it only when the top-level key is absent, so the new spelling
+        // always wins, and keep the old spelling out of `config list`.
+        if (root.object.get("codemode_python") == null) {
+            if (experimental_value.object.get("codemode_python")) |python|
+                try applyCodemodePython(settings, alloc, python);
+        }
     }
 
-    if (root.object.get("codemode_python")) |python| {
-        if (python != .string) return error.InvalidExperimentalCodemodePythonType;
-        const trimmed = std.mem.trim(u8, python.string, " \t\r\n");
-        // Non-empty, no NUL, and no leading dash: the token is an argv
-        // program, never an option, and it comes from the user's profile.
-        if (trimmed.len == 0 or trimmed[0] == '-' or std.mem.findScalar(u8, trimmed, 0) != null)
-            return error.InvalidExperimentalCodemodePythonValue;
-        settings.codemode_python = try alloc.dupe(u8, trimmed);
-    }
+    if (root.object.get("codemode_python")) |python|
+        try applyCodemodePython(settings, alloc, python);
 
     if (root.object.get("effort")) |effort_value| {
         const value = effort_value;

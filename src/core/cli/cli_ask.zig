@@ -1344,6 +1344,12 @@ const AskContext = struct {
             .on_output_chunk = onCommandOutputChunk,
             .mcp_progress_ctx = @ptrCast(self),
             .on_mcp_progress = onMcpProgress,
+            // `fx ask` shows the same structured nested-call detail as the
+            // TUI, so its Codemode row can draw the live card too.
+            .nested_tool_lifecycle = .{
+                .context = @ptrCast(self),
+                .push_fn = pushToolLifecycle,
+            },
             .session_child_capability = self.sessionChildCapability(),
             .ephemeral_command_replay = self.managed_executions.replayStore(),
             .terminal_client = &self.terminal_client,

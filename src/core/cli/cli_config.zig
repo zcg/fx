@@ -131,6 +131,7 @@ const Writable = enum {
     auto_upgrade,
     cache_warming,
     collapse_tool_calls,
+    codemode_python,
     show_full_commands,
     context,
     effort,
@@ -228,6 +229,13 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
             patch.theme = saved;
             return .{ .patch = patch, .value = .{ .string = saved } };
         },
+        .codemode_python => {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (trimmed.len == 0 or trimmed[0] == '-' or std.mem.findScalar(u8, trimmed, 0) != null)
+                return invalid(problem, "a Python program name or absolute path");
+            patch.codemode_python = trimmed;
+            return .{ .patch = patch, .value = .{ .string = trimmed } };
+        },
         .max_agent_steps => {
             const steps = std.fmt.parseUnsigned(u32, raw, 10) catch
                 return invalid(problem, "a whole number of steps; 0 means no limit");
@@ -294,7 +302,7 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
         .@"status_line.session" => patch.statusline_item = .{ .item = .session, .enabled = enabled },
         .@"status_line.workspace" => patch.statusline_item = .{ .item = .workspace, .enabled = enabled },
         .ultrafast_mode => patch.ultrafast_mode = enabled,
-        .effort, .update_channel, .theme, .sandbox_team, .sandbox_project, .max_agent_steps, .max_tool_result_bytes, .auto_compact_percent, .subagent_max_children, .subagent_max_depth => unreachable,
+        .effort, .update_channel, .theme, .codemode_python, .sandbox_team, .sandbox_project, .max_agent_steps, .max_tool_result_bytes, .auto_compact_percent, .subagent_max_children, .subagent_max_depth => unreachable,
     }
     return .{ .patch = patch, .value = .{ .bool = enabled } };
 }

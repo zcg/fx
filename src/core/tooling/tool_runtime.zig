@@ -197,10 +197,10 @@ pub const Context = struct {
     provider_strict: bool = false,
     first_call_tool_choice: types.ToolChoice = .auto,
     tool_registry: tool_dispatch.Registry = .{},
-    /// Selects the codemode sandbox's script-facing tool surface: the
-    /// shipped names, or the registry-derived face the experimental gate
-    /// turns on. It changes only which names a script may forward.
-    codemode_derived_surface: bool = false,
+    /// Selects the codemode sandbox's script-facing tool surface: the full
+    /// registry-derived face. The reduced shipped face no longer exists, so
+    /// this is always true and remains only as a host contract field.
+    codemode_derived_surface: bool = true,
     /// Interpreter for codemode run_script python, from the profile setting
     /// codemode_python. Null keeps the bridge default python3.
     codemode_python: ?[]const u8 = null,
@@ -2162,6 +2162,10 @@ pub const CodemodeHostState = struct {
         const index = slot orelse return;
         if (index >= self.nested_call_count) return;
         const record = &self.nested_calls[index];
+        // An errdefer closes a call that a prompt cancellation or an
+        // allocation failure left running. The call's own exit closes it
+        // first on every ordinary path, so this is a no-op there.
+        if (record.outcome != .running) return;
         record.outcome = outcome;
         record.duration_ms = duration_ms;
         NestedCallRecord.writeSummary(alloc, &record.error_bytes, &record.error_len, error_text orelse "");
