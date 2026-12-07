@@ -22,6 +22,11 @@ const Allocator = std.mem.Allocator;
 
 const max_failure_body_preview_bytes: usize = 4096;
 
+/// A fetch is one interactive step, not an unbounded background download.
+/// The script budget can shorten this further, but never lengthen it: a
+/// blocked host must not consume a whole 120-second codemode call.
+const max_web_fetch_deadline_ms: usize = 20_000;
+
 pub const Input = fetch_args.Input;
 pub const decode = fetch_args.decode;
 pub const validate = fetch_args.validate;
@@ -189,7 +194,12 @@ fn fetchConvertedOutcome(ctx: tool_dispatch.DispatchContext, url: []const u8, tr
     defer ctx.allocator.free(display_url);
     emitProgress(ctx, .{ .fetching = display_url });
     const transport_started_at_ms = io_mod.milliTimestamp();
-    var result = http_fetch.fetch(ctx.allocator, target, .{ .cancel_flag = ctx.cancel_flag }, transport) catch |err| {
+    const budget_ms = @min(ctx.command_timeout_ms orelse max_web_fetch_deadline_ms, max_web_fetch_deadline_ms);
+    const deadline_ms = transport_started_at_ms + @as(i64, @intCast(budget_ms));
+    var result = http_fetch.fetch(ctx.allocator, target, .{
+        .cancel_flag = ctx.cancel_flag,
+        .deadline = .{ .deadline_ms = deadline_ms },
+    }, transport) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         recordTargetHttpDiagnostic(transport_started_at_ms, 0, 0, @errorName(err));
         return .{ .failure = try transportFailureBody(ctx.allocator, err, url) };
@@ -265,12 +275,13 @@ fn transportFailureBody(alloc: Allocator, err: anyerror, url: []const u8) tool_d
         .{ .name = "field", .value = .{ .string = "url" } },
         .{ .name = "url", .value = .{ .string = display_url } },
         .{ .name = "error", .value = .{ .string = @errorName(err) } },
+        .{ .name = "retryable", .value = .{ .boolean = false } },
     };
     return try tool_result_errors.toolExecutionFailureJson(alloc, .{
         .tool_name = "web_fetch",
         .message = "web_fetch transport failed",
         .details = &details,
-        .suggestion = "Retry after checking the remote server's DNS, network, TLS, or HTTP response behavior. Use web_search when direct retrieval remains unavailable.",
+        .suggestion = "Do not repeat the same URL. Check DNS, network, TLS, or HTTP behavior once, then try a different source or web_search; at most one shell fallback.",
     });
 }
 
@@ -502,6 +513,7 @@ const MockTransport = struct {
     content_type: ?[]const u8 = null,
     seen_url: ?[]u8 = null,
     seen_cancel_flag: ?*std.atomic.Value(bool) = null,
+    seen_deadline_ms: ?i64 = null,
     calls: usize = 0,
     observed_cache_lock: ?bool = null,
     observed_runtime: ?*web_fetch_runtime.Runtime = null,
@@ -527,6 +539,7 @@ const MockTransport = struct {
         const self: *@This() = @ptrCast(@alignCast(raw));
         self.calls += 1;
         self.seen_cancel_flag = options.cancel_flag;
+        self.seen_deadline_ms = if (options.deadline) |deadline| deadline.deadline_ms else null;
         if (self.observed_runtime) |runtime| self.observed_cache_lock = runtime.lockHeldForTest();
         if (self.seen_url) |old| alloc.free(old);
         self.seen_url = try alloc.dupe(u8, target.url.retrieval_url);
@@ -760,6 +773,31 @@ test "web_fetch validates known public HTTP URLs only" {
             try std.testing.expect(!std.mem.startsWith(u8, input.url, " "));
         }
     }
+}
+
+test "web_fetch caps a transport at twenty seconds and the remaining script budget" {
+    const alloc = std.testing.allocator;
+    var transport = MockTransport{};
+    defer transport.deinit(alloc);
+
+    var result = try callUrl(alloc, "https://example.com/docs", &transport);
+    defer result.deinit(alloc);
+    const deadline = transport.seen_deadline_ms orelse return error.TestExpectedDeadline;
+    const now = io_mod.milliTimestamp();
+    try std.testing.expect(deadline > now);
+    try std.testing.expect(deadline <= now + 20_000);
+
+    var input = Input{ .url = try alloc.dupe(u8, "https://example.com/docs") };
+    defer input.deinit(alloc);
+    var runtime = web_fetch_runtime.Runtime.init(.{ .allocator = alloc });
+    defer runtime.deinit(alloc);
+    var budgeted = try callWithRuntimeAndTransport(.{
+        .allocator = alloc,
+        .command_timeout_ms = 1_500,
+    }, stackInput(&input), &runtime, transport.transport());
+    defer budgeted.deinit(alloc);
+    const short_deadline = transport.seen_deadline_ms orelse return error.TestExpectedDeadline;
+    try std.testing.expect(short_deadline <= io_mod.milliTimestamp() + 1_500);
 }
 
 test "web_fetch returns bounded untrusted content" {

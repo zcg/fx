@@ -17,7 +17,7 @@ test "codemode tool registry holds four read-only tools plus run_command" {
     try std.testing.expect(bindings.find("write_file") == null);
 }
 
-test "sandbox face locks the shipped five names and the eleven-name derived face" {
+test "sandbox face locks the shipped five names and the twelve-name derived face" {
     const registry = builtin_tools.registry;
     // The shipped face is what a fresh profile gets; the default-face
     // lookups below are about that face, not the gate-open one.
@@ -43,6 +43,7 @@ test "sandbox face locks the shipped five names and the eleven-name derived face
         "write_file",
         "edit_file",
         "web_fetch",
+        "web_search",
         "ask_user_question",
         "vision",
         "read_tool_result",
