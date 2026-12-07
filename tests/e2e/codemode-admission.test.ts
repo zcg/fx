@@ -466,7 +466,10 @@ test("budget-killed long command leaves its shell snapshot tail in the failure b
     expect(excerpt).toContain('"error":"TimeoutExpired"');
     // The excerpt tail ends with the JSON envelope close, but the last
     // progress line must survive the head-tail split inside it.
-    expect(excerpt).toMatch(/TAILPROBE-\d+\\nTAILPROBE-\d+"}\s*$/);
+    // The byte-bounded tail may start inside the previous probe line; the
+    // last complete line before the envelope close is the one that proves
+    // where the command stopped.
+    expect(excerpt).toMatch(/TAILPROBE-\d+\\n?"}\s*$/);
   } finally {
     rmSync(root.workspace, { recursive: true, force: true });
   }
@@ -727,6 +730,7 @@ describe("codemode nested admission parity", () => {
     async () => {
       const root = createIsolatedRoot();
       const script = [
+        '// @options: {"timeout_ms": 120000}',
         "var last = null;",
         "for (var i = 0; i < 65; i += 1) {",
         '  last = tools.call("run_command", JSON.stringify({ command: "echo CAPACITY_PROBE_" + i }));',
@@ -743,7 +747,7 @@ describe("codemode nested admission parity", () => {
         {
           cwd: root.workspace,
           env: gatewayEnv(root, gateway),
-          timeoutMs: TIMEOUT,
+          timeoutMs: 120_000,
         },
       );
       expect(run.code, `stdout: ${run.stdout}\nstderr: ${run.stderr}`).toBe(0);
@@ -757,7 +761,9 @@ describe("codemode nested admission parity", () => {
       );
       expect(run.stdout).not.toContain("ExecutionCapacityExceeded");
     },
-    TIMEOUT,
+    // 65 shell spawns on Windows take longer than the ordinary 30s case
+    // timeout; the assertion is capacity, not speed.
+    120_000,
   );
   test(
     "a review caution denies both paths with the same script-visible reason",
@@ -1076,12 +1082,24 @@ test("tools.list exposes parsed schema objects inside scripts", async () => {
     expect(result.code).toBe(0);
     expect(JSON.parse(result.stdout).output).toBe("SCHEMA_PROBE_DONE");
 
-    // The script saw one schema object per whitelisted tool, with the
+    // The script saw one schema object per permanent-face tool, with the
     // inputSchema already parsed: no JSON.parse layer in the script.
     const report = JSON.parse(
       toolResultText(gateway.requests[1]!.body, "schema-probe"),
     );
-    expect(report.names).toBe("glob_files,grep_files,read_file,read_tool_result,run_command");
+    expect(report.names.split(",")).toEqual(expect.arrayContaining([
+      "glob_files",
+      "grep_files",
+      "read_file",
+      "write_file",
+      "edit_file",
+      "web_fetch",
+      "ask_user_question",
+      "vision",
+      "read_tool_result",
+      "run_command",
+      "run_script",
+    ]));
     expect(report.kind).toBe("object");
     expect(report.pattern).toBe("string");
     expect(report.required).toBe("pattern");
