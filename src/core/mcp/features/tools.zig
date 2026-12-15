@@ -2,6 +2,7 @@ const std = @import("std");
 const collections = @import("../../shared/collections.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
 const json_depth = @import("../../shared/json_depth.zig");
+const tool_arguments_json = @import("../../shared/tool_arguments_json.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const json_number = @import("../json_number.zig");
 const mcp_contract = @import("../mcp_contract.zig");
@@ -182,7 +183,7 @@ pub fn validateArguments(alloc: Allocator, arguments_json: []const u8, limits: L
     if (arguments_json.len > limits.max_argument_bytes) return error.InstanceLimitExceeded;
     // A deep parse costs many times its bytes, and `checkValueBounds` refuses past 64 levels anyway.
     if (json_depth.exceedsDepth(arguments_json, server_json_depth.max_server_json_depth)) return error.InstanceLimitExceeded;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{ .parse_numbers = false }) catch |err| {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{ .parse_numbers = false, .duplicate_field_behavior = tool_arguments_json.parse_options.duplicate_field_behavior }) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return error.InvalidJson;
     };

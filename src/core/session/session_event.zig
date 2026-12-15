@@ -2495,12 +2495,12 @@ test "event frame codec is deterministic and validates contiguous sequence and g
     try std.testing.expectError(error.GenerationChanged, validator.validate(wrong_generation));
 }
 
-test "history_turn_committed event decode repairs duplicate-key tool arguments" {
-    const duplicate_arguments = "{\"depth\":1,\"depth\":2}";
+test "history_turn_committed event decode repairs malformed tool arguments" {
+    const malformed_arguments = "{\"depth\":1,}";
     var calls = [_]session.ToolCall{.{
         .id = "call_bad",
         .name = "read_file",
-        .arguments_json = duplicate_arguments,
+        .arguments_json = malformed_arguments,
     }};
     var results = [_]session.PersistedToolResult{.{
         .tool_call_id = @constCast("call_bad"),
@@ -2544,7 +2544,7 @@ test "history_turn_committed event decode repairs duplicate-key tool arguments" 
     try std.testing.expectEqual(types.ToolArgumentIntegrity.valid, step.tool_calls[0].argument_integrity);
     try std.testing.expectEqual(session.PersistedToolStatus.failure, step.tool_results[0].status);
     try std.testing.expect(std.mem.find(u8, step.tool_results[0].output, "tool_execution_failed") != null);
-    try std.testing.expect(std.mem.find(u8, step.tool_results[0].output, duplicate_arguments) == null);
+    try std.testing.expect(std.mem.find(u8, step.tool_results[0].output, malformed_arguments) == null);
 }
 
 test "event frame cap is inclusive of the required newline" {

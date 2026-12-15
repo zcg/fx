@@ -1,4 +1,5 @@
 const std = @import("std");
+const tool_arguments_json = @import("../shared/tool_arguments_json.zig");
 const stream_provider = @import("../agent/stream_provider.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -214,7 +215,7 @@ fn decode(
     ctx: tool_dispatch.DispatchContext,
     arguments_json: []const u8,
 ) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
-    const parsed = std.json.parseFromSlice(std.json.Value, ctx.scratch_allocator, arguments_json, .{}) catch |err| switch (err) {
+    const parsed = std.json.parseFromSlice(std.json.Value, ctx.scratch_allocator, arguments_json, tool_arguments_json.parse_options) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidToolArguments,
     };

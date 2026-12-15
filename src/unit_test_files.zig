@@ -563,6 +563,7 @@ test {
     _ = @import("core/shared/testing_signal_storm.zig");
     _ = @import("core/shared/testing_threads.zig");
     _ = @import("core/shared/text_utils.zig");
+    _ = @import("core/shared/tool_arguments_json.zig");
     _ = @import("core/shared/theme.zig");
     _ = @import("core/shared/theme_retint.zig");
     _ = @import("core/shared/tls_roots.zig");
@@ -774,12 +775,12 @@ test {
     _ = @import("tools/capabilities/toolbox.zig");
     _ = @import("tools/codemode/bindings_tests.zig");
     _ = @import("tools/codemode/bridge.zig");
-    _ = @import("tools/codemode/catalog.zig");
     _ = @import("tools/codemode/codemode_tool.zig");
     _ = @import("tools/codemode/discovery.zig");
     _ = @import("tools/codemode/fuzz.zig");
     _ = @import("tools/codemode/host.zig");
     _ = @import("tools/codemode/sandbox_tests.zig");
+    _ = @import("tools/codemode/state.zig");
     _ = @import("tools/codemode/store.zig");
     _ = @import("tools/filesystem/edit_file.zig");
     _ = @import("tools/filesystem/glob_files.zig");

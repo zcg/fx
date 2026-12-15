@@ -2672,7 +2672,9 @@ test "gateway request validation rejects malformed tool call arguments" {
     try std.testing.expectError(error.InvalidGatewayHistory, buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, .{}, .auto));
 }
 
-test "gateway request validation rejects duplicate-key tool call arguments" {
+test "gateway request validation keeps a repeated key in tool call arguments" {
+    // JSON.parse keeps the last value of a repeated key, and fx sends the text
+    // the model wrote, so the request is built rather than refused.
     const alloc = std.testing.allocator;
     var calls = [_]ToolCall{.{
         .id = "call_1",
@@ -2684,7 +2686,9 @@ test "gateway request validation rejects duplicate-key tool call arguments" {
         .{ .role = .tool, .content = "contents", .tool_call_id = "call_1", .tool_name = "read_file" },
     };
 
-    try std.testing.expectError(error.InvalidGatewayHistory, buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, .{}, .auto));
+    const body = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, .{}, .auto);
+    defer alloc.free(body);
+    try std.testing.expect(std.mem.find(u8, body, "depth") != null);
 }
 
 test "gateway request validation preserves argument parser allocation failure" {
@@ -2831,15 +2835,19 @@ test "parseGatewayCompletion rejects malformed legacy tool arguments" {
     );
 }
 
-test "parseGatewayCompletion rejects duplicate-key legacy tool arguments" {
+test "parseGatewayCompletion keeps a repeated key in legacy tool arguments" {
+    // The provider returned the last value, and fx keeps the text it wrote.
     const body =
         "{\"choices\":[{\"finish_reason\":\"tool_calls\",\"message\":{\"tool_calls\":[" ++
         "{\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"depth\\\":1,\\\"depth\\\":2}\"}}" ++
         "]}}]}";
 
-    try std.testing.expectError(
-        error.InvalidGatewayResponse,
-        parseGatewayCompletion(std.testing.allocator, body),
+    const completion = try parseGatewayCompletion(std.testing.allocator, body);
+    defer freeGatewayCompletion(std.testing.allocator, completion);
+    try std.testing.expectEqual(@as(usize, 1), completion.tool_calls.len);
+    try std.testing.expectEqualStrings(
+        "{\"depth\":1,\"depth\":2}",
+        completion.tool_calls[0].arguments_json,
     );
 }
 

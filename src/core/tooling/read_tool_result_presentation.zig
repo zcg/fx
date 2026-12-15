@@ -6,6 +6,7 @@ const compactor = @import("../compactor/compactor.zig");
 const json_depth = @import("../shared/json_depth.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const tool_arguments_json = @import("../shared/tool_arguments_json.zig");
 const tool_args = @import("tool_args.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const tool_presentation = @import("tool_presentation.zig");
@@ -142,8 +143,9 @@ fn scanRequestText(request_text: []const u8, handle_buffer: *[max_escaped_handle
 const longest_field_name = "handle".len;
 
 /// The fields the row reads in the object the scanner is at the start of, read
-/// to the end of the text. Any error means the text names nothing, including
-/// `error.DuplicateField` for a repeat of a field it reads.
+/// to the end of the text. Any error means the text names nothing. A repeated
+/// field keeps its last value, as decode reads the text, so the row names the
+/// same call decode runs.
 fn scanFields(scanner: *std.json.Scanner, handle_buffer: []u8) !TextFields {
     switch (try scanner.next()) {
         .object_begin => {},
@@ -161,14 +163,10 @@ fn scanFields(scanner: *std.json.Scanner, handle_buffer: []u8) !TextFields {
         }
         var name_buffer: [longest_field_name]u8 = undefined;
         const name = try readString(scanner, &name_buffer) orelse "";
-        // A field that repeats makes a parse of the text fail, so the text
-        // names nothing.
         if (std.mem.eql(u8, name, "search")) {
-            if (fields.search) return error.DuplicateField;
             fields.search = true;
             try scanner.skipValue();
         } else if (std.mem.eql(u8, name, "handle")) {
-            if (fields.has_handle) return error.DuplicateField;
             fields.has_handle = true;
             fields.handle = switch (try scanner.peekNextTokenType()) {
                 .string => try readString(scanner, handle_buffer),
@@ -178,7 +176,6 @@ fn scanFields(scanner: *std.json.Scanner, handle_buffer: []u8) !TextFields {
                 },
             };
         } else if (std.mem.eql(u8, name, "query")) {
-            if (fields.has_query) return error.DuplicateField;
             fields.has_query = true;
             fields.query_text = switch (try scanner.peekNextTokenType()) {
                 .string => try stringIsNotEmpty(scanner),
@@ -266,7 +263,7 @@ fn presentedRequest(args: std.json.ObjectMap, handle_buffer: *[max_escaped_handl
 /// Parses `arguments_json` in the presentation scratch. Each caller copies out
 /// what it returns, so the parse tree does not stay in the caller's allocator.
 fn parseArguments(arguments_json: []const u8) Allocator.Error!?std.json.Parsed(std.json.Value) {
-    const parsed = std.json.parseFromSlice(std.json.Value, tool_dispatch.presentation_scratch_allocator, arguments_json, .{}) catch |err| return switch (err) {
+    const parsed = std.json.parseFromSlice(std.json.Value, tool_dispatch.presentation_scratch_allocator, arguments_json, tool_arguments_json.parse_options) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => null,
     };
@@ -899,21 +896,21 @@ test "read_tool_result rows read a request text as the full parse reads it" {
     try std.testing.expect(presentation(too_deep.value.object) == null);
 }
 
-test "read_tool_result rows name a text that repeats a field they do not read" {
+test "read_tool_result rows and decode both read a text that repeats a field" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // A parse of these texts fails on the repeat, so decode refuses the call.
-    // The row keeps no memory for fields it does not read, so it names what the
-    // call reads: this is the one way it reads a text differently.
+    // A repeated key keeps its last value, so the row names the same call
+    // decode runs. A repeat in a field the row does not read changes nothing.
     for ([_][]const u8{
         "{\"handle\":\"t5\",\"x\":1,\"x\":2}",
         "{\"handle\":\"t5\",\"x\":{\"a\":1,\"a\":2}}",
+        "{\"handle\":\"t5\",\"handle\":\"t6\"}",
     }) |text| {
         const arguments_json = try std.json.Stringify.valueAlloc(arena, .{ .request = text }, .{});
         try expectPresentation(arguments_json, "Opening", "Opened", "earlier conversation");
-        const args = (try std.json.parseFromSliceLeaky(std.json.Value, arena, arguments_json, .{})).object;
-        try std.testing.expect(try tool_args.unwrapRequest(arena, args) == null);
+        const args = (try std.json.parseFromSliceLeaky(std.json.Value, arena, arguments_json, tool_arguments_json.parse_options)).object;
+        try std.testing.expect(try tool_args.unwrapRequest(arena, args) != null);
     }
 }
 

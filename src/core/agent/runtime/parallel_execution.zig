@@ -1,4 +1,5 @@
 const std = @import("std");
+const tool_arguments_json = @import("../../shared/tool_arguments_json.zig");
 const fmt_rt = @import("../../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
@@ -59,7 +60,7 @@ fn subagentTarget(arena: Allocator, call: ToolCall) SubagentTarget {
             agents: ?[]const []const u8 = null,
         } = null,
     };
-    const parsed = json_decode.parseFromSliceLeaky(Arguments, arena, call.arguments_json, .{ .ignore_unknown_fields = true }) catch return .unknown;
+    const parsed = json_decode.parseFromSliceLeaky(Arguments, arena, call.arguments_json, .{ .ignore_unknown_fields = true, .duplicate_field_behavior = tool_arguments_json.parse_options.duplicate_field_behavior }) catch return .unknown;
     const request = parsed.request orelse return .unknown;
     if (request.agent != null and request.agents != null) return .unknown;
     if (request.agents) |agents| {

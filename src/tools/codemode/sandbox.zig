@@ -33,7 +33,7 @@ pub const Sandbox = struct {
     /// cancel route reach the interrupt handler without a second flag.
     /// Read by the host interrupt handler on the sandbox thread; written by
     /// the worker through its own cancel path. Set before start().
-    cancel_flag: ?*const std.atomic.Value(bool) = null,
+    cancel_flag: ?*std.atomic.Value(bool) = null,
 
     mutex: std.Io.Mutex = .init,
     work_available: std.Io.Condition = .init,
@@ -112,9 +112,10 @@ pub const Sandbox = struct {
 
     /// Requests cancellation. Cooperative: the interrupt handler stops the
     /// script at its next check and eval returns once the engine unwound.
-    /// Callers waiting in eval keep blocking until then.
+    /// Callers waiting in eval keep blocking until then. A test hook: the
+    /// product cancels through the host's own shared flag.
     pub fn cancel(self: *Sandbox) void {
-        const flag: ?*std.atomic.Value(bool) = @constCast(self.cancel_flag);
+        const flag = self.cancel_flag;
         if (flag) |target| target.store(true, .seq_cst);
     }
 
@@ -123,13 +124,14 @@ pub const Sandbox = struct {
         return flag.load(.seq_cst);
     }
 
-    /// True while a script is mid-flight on the sandbox thread.
+    /// True while a script is mid-flight on the sandbox thread. A test hook.
     pub fn isBusy(self: *Sandbox) bool {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         return self.busy;
     }
 
+    /// Whether the lazy runtime has been built. A test hook.
     pub fn runtimeCreated(self: *Sandbox) bool {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());

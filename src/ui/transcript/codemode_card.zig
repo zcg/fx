@@ -35,11 +35,6 @@ const body_indent: usize = 2;
 const body_indent_text = "  ";
 /// The script's language, which names the code panel and picks its highlighter.
 const script_language = "javascript";
-const success_summary_title = "Nested tool calls (not undone):";
-const failure_summary_title = "Nested tool calls before failure (not undone):";
-/// The summary's line for calls the record dropped; counted, never drawn.
-const overflow_call_prefix = "- ...";
-
 /// One codemode call's card: the rows that draw it, in order.
 pub const Card = struct {
     /// The card's rows, each ending with a newline. No row is wider than the
@@ -73,14 +68,12 @@ pub const Input = struct {
     /// Whether the tool cut the result. A clean preview of a cut result still
     /// needs the handle note, because the preview is not the whole output.
     result_truncated: bool = false,
-    /// The tool's result body, when the call has one. The nested-call summary
-    /// it may carry is parsed unless `detail_json` supplies the calls, and the
-    /// rest of it is the output.
+    /// The tool's result body, when the call has one. It is the script's own
+    /// output; nested calls come from `detail_json`, never from this text.
     result: ?[]const u8 = null,
     /// The call's structured detail snapshot, when the recorded call kept one:
     /// `{"script": "...", "calls": [{"name", "args", "status",
-    /// "duration_ms", "error"}]}`. Preferred over `result`'s own summary for
-    /// the nested calls; the result body still supplies the output.
+    /// "duration_ms", "error"}]}`. The only source of the nested-call rows.
     detail_json: ?[]const u8 = null,
     /// The call's outcome, when known. A failure adds its word to the header.
     outcome: ?types.ToolOutcomeKind = null,
@@ -96,10 +89,9 @@ pub const Input = struct {
 /// Draws one codemode card, or null when the call ran no script.
 ///
 /// The rows, in order: the header, the syntax-highlighted script, the nested
-/// calls its result lists, then the output. The nested-call summary is drawn
-/// as rows of its own, never as text, and the rest of the result is the
-/// output: everything after the summary block's blank line, or the whole
-/// result when it lists no calls. The caller owns the card.
+/// calls its detail snapshot lists, then the output. Calls are drawn as rows
+/// of their own, never as text, and the result body is the output. The caller
+/// owns the card.
 pub fn render(alloc: Allocator, input: Input) !?Card {
     if (std.mem.trim(u8, input.script, " \t\r\n").len == 0) return null;
     const width: u16 = @max(input.cols, 1);
@@ -153,12 +145,10 @@ pub fn render(alloc: Allocator, input: Input) !?Card {
         }
     }
 
-    // A structured snapshot is the call's own record of its nested calls, so
-    // it wins over the text summary; the result body still supplies the output.
+    // A structured snapshot is the call's own record of its nested calls; the
+    // result body is the script's own output and never carries call rows.
     var calls: std.ArrayList(NestedCall) = .empty;
     defer calls.deinit(alloc);
-    var summary_calls: std.ArrayList(NestedCall) = .empty;
-    defer summary_calls.deinit(alloc);
     var detail_document: ?std.json.Parsed(std.json.Value) = null;
     defer if (detail_document) |*document| document.deinit();
 
@@ -166,13 +156,12 @@ pub fn render(alloc: Allocator, input: Input) !?Card {
     // preview. The wrapper is plumbing, never card content.
     const body = if (input.result) |raw| result_store.storedPreview(raw) orelse raw else null;
     const externalized = body != null and body.?.ptr != input.result.?.ptr;
-    const result = try parseResult(alloc, body, &summary_calls);
+    const output = body orelse "";
     var detail_overflow = false;
-    const calls_from_detail = try parseDetailCalls(alloc, input.detail_json, &detail_document, &calls, &detail_overflow);
-    if (!calls_from_detail) try calls.appendSlice(alloc, summary_calls.items);
+    try parseDetailCalls(alloc, input.detail_json, &detail_document, &calls, &detail_overflow);
 
     // Calls past the record's cap have no row, so the flag stands for them.
-    const overflow = detail_overflow or (!calls_from_detail and result.overflow);
+    const overflow = detail_overflow;
     const shown_calls = if (input.expanded) calls.items.len else @min(calls.items.len, collapsed_calls);
     const first_shown = calls.items.len - shown_calls;
     if (first_shown > 0) {
@@ -190,9 +179,8 @@ pub fn render(alloc: Allocator, input: Input) !?Card {
 
     var output_budget: usize = if (input.expanded) std.math.maxInt(usize) else collapsed_output_lines;
     const before_style = if (input.outcome == .failed) input.styles.notice_error_style else input.styles.system_notice_text_style;
-    const before_complete = try appendOutput(alloc, &out, &rows, result.before, &output_budget, input.styles, before_style, provenance, width);
-    const after_complete = try appendOutput(alloc, &out, &rows, result.after, &output_budget, input.styles, input.styles.system_notice_text_style, provenance, width);
-    if (!before_complete or !after_complete) {
+    const before_complete = try appendOutput(alloc, &out, &rows, output, &output_budget, input.styles, before_style, provenance, width);
+    if (!before_complete) {
         try appendPlainRow(alloc, &out, &rows, "... (more output; Ctrl+O for all)", input.styles, provenance, width);
     }
 
@@ -591,7 +579,7 @@ const NestedCall = struct {
     /// The status word as the call recorded it: `ok`, `failure`, `error`,
     /// `denied`, `cancelled`, or `running`.
     outcome: []const u8,
-    /// A duration the text summary already wrote, such as `123ms`.
+    /// A duration the detail snapshot supplied, such as `123ms`.
     duration_text: []const u8 = "",
     /// A duration a structured snapshot recorded, drawn as `Nms`.
     duration_ms: ?u64 = null,
@@ -599,92 +587,8 @@ const NestedCall = struct {
     error_text: []const u8 = "",
 };
 
-/// A result body split into the rows the card draws: the text before its
-/// nested-call summary, the calls the summary lists, and the text after it.
-const ParsedResult = struct {
-    /// Text before the summary block, such as a failure's headline and the
-    /// output it captured first. Empty when the summary is at the head.
-    before: []const u8 = "",
-    /// Text after the summary block's blank line: the ordinary output.
-    after: []const u8 = "",
-    /// Whether the summary's overflow line stood for calls the record dropped.
-    overflow: bool = false,
-};
-
-/// Splits a result body around its nested-call summary, appending the calls it
-/// lists in order. Never fails on malformed text: an unreadable line is left
-/// to the output rather than failing a card.
-fn parseResult(alloc: Allocator, result: ?[]const u8, calls: *std.ArrayList(NestedCall)) !ParsedResult {
-    const body = stripRunningNotice(result orelse return .{});
-    if (body.len == 0) return .{ .after = "" };
-
-    // The summary is a title line; a failure body puts it after the headline
-    // and the output captured before the failure, a success body at its head.
-    var title_line_start: ?usize = null;
-    var scan: usize = 0;
-    while (scan < body.len) {
-        const line_end = std.mem.findScalarPos(u8, body, scan, '\n') orelse body.len;
-        const line = std.mem.trim(u8, body[scan..line_end], " \t\r");
-        if (std.mem.eql(u8, line, success_summary_title) or std.mem.eql(u8, line, failure_summary_title)) {
-            title_line_start = scan;
-            break;
-        }
-        scan = if (line_end < body.len) line_end + 1 else body.len;
-    }
-    const title_start = title_line_start orelse return .{ .after = body };
-
-    var parsed: ParsedResult = .{ .before = std.mem.trimEnd(u8, body[0..title_start], " \t\r\n") };
-    var cursor = if (std.mem.findScalarPos(u8, body, title_start, '\n')) |title_end| title_end + 1 else body.len;
-    var block_end = cursor;
-    while (cursor < body.len) {
-        const line_end = std.mem.findScalarPos(u8, body, cursor, '\n') orelse body.len;
-        const line = std.mem.trim(u8, body[cursor..line_end], " \t\r");
-        if (!std.mem.startsWith(u8, line, "- ")) break;
-        if (std.mem.startsWith(u8, line, overflow_call_prefix)) {
-            parsed.overflow = true;
-        } else if (parseCall(line)) |call| {
-            try calls.append(alloc, call);
-        } else {
-            // An unreadable `- ` line is not a call: leave it, and everything
-            // after it, in the output rather than silently eating it.
-            break;
-        }
-        cursor = if (line_end < body.len) line_end + 1 else body.len;
-        block_end = cursor;
-    }
-
-    // The block ends with a blank line, and the output starts after it.
-    var after_start = block_end;
-    if (after_start < body.len) {
-        const line_end = std.mem.findScalarPos(u8, body, after_start, '\n') orelse body.len;
-        if (std.mem.trim(u8, body[after_start..line_end], " \t\r").len == 0) {
-            after_start = if (line_end < body.len) line_end + 1 else body.len;
-        }
-    }
-    parsed.after = std.mem.trimStart(u8, body[after_start..], "\r\n");
-    return parsed;
-}
-
-/// One `- name: outcome (Nms)` line. Anything else returns null.
-fn parseCall(line: []const u8) ?NestedCall {
-    const rest = std.mem.trimStart(u8, line[2..], " ");
-    const name_end = std.mem.find(u8, rest, ": ") orelse return null;
-    const name = rest[0..name_end];
-    if (name.len == 0) return null;
-    const tail = std.mem.trim(u8, rest[name_end + 2 ..], " \t\r");
-    if (tail.len == 0) return null;
-    if (!std.mem.endsWith(u8, tail, ")")) return .{ .name = name, .outcome = tail };
-    const open = std.mem.findLast(u8, tail, " (") orelse return .{ .name = name, .outcome = tail };
-    return .{
-        .name = name,
-        .outcome = tail[0..open],
-        .duration_text = tail[open + 2 .. tail.len - 1],
-    };
-}
-
-/// The nested calls a structured detail snapshot lists, in order. False when
-/// there is no snapshot, it does not parse, or it names no `calls` array, so
-/// the result body's own summary is parsed instead. The parsed document stays
+/// The nested calls a structured detail snapshot lists, in order. A missing,
+/// malformed, or call-less snapshot leaves `calls` empty; the document stays
 /// in `document`, since the calls borrow its strings until the card is drawn.
 fn parseDetailCalls(
     alloc: Allocator,
@@ -692,23 +596,22 @@ fn parseDetailCalls(
     document: *?std.json.Parsed(std.json.Value),
     calls: *std.ArrayList(NestedCall),
     overflow: *bool,
-) !bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, detail_json orelse return false, .{}) catch return false;
-    // `return false` is a normal path here, so the document needs a defer that
-    // releases it unless the caller keeps it.
+) !void {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, detail_json orelse return, .{}) catch return;
+    // Every early return releases the document unless the caller keeps it.
     var keep = false;
     defer if (!keep) parsed.deinit();
     const root = switch (parsed.value) {
         .object => |object| object,
-        else => return false,
+        else => return,
     };
     overflow.* = switch (root.get("overflow") orelse std.json.Value{ .bool = false }) {
         .bool => |value| value,
         else => false,
     };
-    const items = switch (root.get("calls") orelse return false) {
+    const items = switch (root.get("calls") orelse return) {
         .array => |array| array.items,
-        else => return false,
+        else => return,
     };
     for (items) |item| {
         const object = switch (item) {
@@ -744,31 +647,10 @@ fn parseDetailCalls(
             .error_text = error_value,
         });
     }
-    // A snapshot whose entries all lack a name is not usable evidence, and
-    // the result body's summary is a better fallback than an empty card.
-    if (items.len > 0 and calls.items.len == 0 and !overflow.*) return false;
+    // A snapshot whose entries all lack a name has no call rows to draw.
+    if (items.len > 0 and calls.items.len == 0 and !overflow.*) return;
     document.* = parsed;
     keep = true;
-    return true;
-}
-
-/// The result without a leading `Running script …` status notice, when one was
-/// stored with it: the row's marker line, an indented command line under it,
-/// and the blank line after them.
-fn stripRunningNotice(body: []const u8) []const u8 {
-    var rest = body;
-    const line_end = std.mem.findScalarPos(u8, body, 0, '\n') orelse body.len;
-    const first = std.mem.trim(u8, body[0..line_end], " \t\r");
-    const notice = if (std.mem.startsWith(u8, first, "● ")) first["● ".len..] else first;
-    if (std.mem.startsWith(u8, notice, "Running script") or std.mem.startsWith(u8, notice, "Ran script")) {
-        rest = if (line_end < body.len) body[line_end + 1 ..] else body[body.len..];
-        // A wrapped notice keeps the command it named on its own indented line.
-        const detail_end = std.mem.findScalarPos(u8, rest, 0, '\n') orelse rest.len;
-        if (std.mem.startsWith(u8, rest[0..detail_end], "  ")) {
-            rest = if (detail_end < rest.len) rest[detail_end + 1 ..] else rest[rest.len..];
-        }
-    }
-    return std.mem.trimStart(u8, rest, "\r\n");
 }
 
 const test_styles: Styles = .{
@@ -880,7 +762,9 @@ test "a finished codemode call lists its nested calls and its output" {
     var card = (try render(alloc, .{
         .entry_id = test_entry_id,
         .script = "await tools.read_file({ path: \"a.txt\" });\nawait tools.call(\"run_command\", { command: \"git diff\" });",
-        .result = "Nested tool calls (not undone):\n- read_file: ok (12ms)\n- run_command: ok (123ms)\n\ndone\n",
+        .detail_json = "{\"calls\":[{\"name\":\"read_file\",\"status\":\"ok\",\"duration_ms\":12}," ++
+            "{\"name\":\"run_command\",\"status\":\"ok\",\"duration_ms\":123}]}",
+        .result = "done\n",
         .outcome = .completed,
         .cols = 120,
         .styles = test_styles,
@@ -891,8 +775,7 @@ test "a finished codemode call lists its nested calls and its output" {
     try std.testing.expect(std.mem.startsWith(u8, card.bytes, "<label>● <reset><text>Codemode<reset>\n"));
     try std.testing.expect(std.mem.find(u8, card.bytes, "  <ok>✓<reset> <text>read_file<reset> <dim>ok (12ms)<reset>\n") != null);
     try std.testing.expect(std.mem.find(u8, card.bytes, "  <ok>✓<reset> <text>run_command<reset> <dim>ok (123ms)<reset>\n") != null);
-    // The summary's title and list are rows, never text, and the output is
-    // everything after its blank line.
+    // Calls are rows, never text, and the result body is the output.
     try std.testing.expect(std.mem.find(u8, card.bytes, "Nested tool calls") == null);
     try std.testing.expect(std.mem.find(u8, card.bytes, "  <text>done<reset>\n") != null);
     try std.testing.expect(std.mem.find(u8, card.bytes, "failed") == null);
@@ -903,7 +786,9 @@ test "a failed call names its outcome in the header and keeps its body" {
     var card = (try render(alloc, .{
         .entry_id = test_entry_id,
         .script = "await tools.call(\"run_command\", { command: \"zig build\" });",
-        .result = "codemode script failed: ScriptError: boom\n\nNested tool calls before failure (not undone):\n- read_file: ok (5ms)\n- run_command: failure (7ms)\n",
+        .detail_json = "{\"calls\":[{\"name\":\"read_file\",\"status\":\"ok\",\"duration_ms\":5}," ++
+            "{\"name\":\"run_command\",\"status\":\"failure\",\"duration_ms\":7}]}",
+        .result = "codemode script failed: ScriptError: boom",
         .outcome = .failed,
         .cols = 120,
         .styles = test_styles,
@@ -916,7 +801,7 @@ test "a failed call names its outcome in the header and keeps its body" {
     try std.testing.expect(std.mem.find(u8, card.bytes, "  <red>✗<reset> <text>run_command<reset> <dim>failure (7ms)<reset>\n") != null);
     const plain = try stripAnsi(alloc, card.bytes);
     defer alloc.free(plain);
-    // The pre-summary text is the output, so the failure it reads stays.
+    // The failure headline is the output, so the failure it reads stays.
     try std.testing.expect(std.mem.find(u8, plain, "ScriptError: boom") != null);
     try std.testing.expect(std.mem.find(u8, plain, "Nested tool calls") == null);
 }
@@ -929,9 +814,8 @@ test "a structured detail snapshot supplies the nested calls" {
         .detail_json = "{\"script\":\"await tools.read_file({ path: \\\"a.txt\\\" });\",\"calls\":[" ++
             "{\"name\":\"read_file\",\"args\":\"a.txt\",\"status\":\"ok\",\"duration_ms\":12}," ++
             "{\"name\":\"run_command\",\"args\":\"git diff\",\"status\":\"error\",\"duration_ms\":45,\"error\":\"boom\"}]}",
-        // The result body's own summary must not add rows when the snapshot
-        // has the calls; its output still arrives.
-        .result = "Nested tool calls (not undone):\n- stray_call: ok (1ms)\n\ndone\n",
+        // The result body is the output, never a source of call rows.
+        .result = "done\n",
         .outcome = .completed,
         .cols = 120,
         .styles = test_styles,
@@ -941,32 +825,33 @@ test "a structured detail snapshot supplies the nested calls" {
     try expectCardRows(card, test_entry_id);
     try std.testing.expect(std.mem.find(u8, card.bytes, "  <ok>✓<reset> <text>read_file<reset> <dim>a.txt<reset> <dim>ok (12ms)<reset>\n") != null);
     try std.testing.expect(std.mem.find(u8, card.bytes, "  <red>✗<reset> <text>run_command<reset> <dim>git diff<reset> <dim>error (45ms)<reset>\n") != null);
-    try std.testing.expect(std.mem.find(u8, card.bytes, "stray_call") == null);
     try std.testing.expect(std.mem.find(u8, card.bytes, "  <text>done<reset>\n") != null);
 
-    // Without a parseable snapshot the body's summary is the fallback.
+    // Without a parseable snapshot there are no call rows; the body is output.
     var fallback = (try render(alloc, .{
         .entry_id = test_entry_id,
         .script = "text(\"hi\");",
         .detail_json = "{not json",
-        .result = "Nested tool calls (not undone):\n- read_file: ok (12ms)\n\ndone\n",
+        .result = "done\n",
         .cols = 120,
         .styles = test_styles,
     })) orelse return error.TestExpectedCard;
     defer fallback.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, fallback.bytes, "<text>read_file<reset>") != null);
+    try std.testing.expect(std.mem.find(u8, fallback.bytes, "<text>read_file<reset>") == null);
+    try std.testing.expect(std.mem.find(u8, fallback.bytes, "<text>done<reset>") != null);
 
-    // Valid JSON without calls releases its document and falls back too.
+    // Valid JSON without calls releases its document and has no call rows.
     var no_calls = (try render(alloc, .{
         .entry_id = test_entry_id,
         .script = "text(\"hi\");",
         .detail_json = "{\"overflow\":false}",
-        .result = "Nested tool calls (not undone):\n- read_file: ok (12ms)\n\ndone\n",
+        .result = "done\n",
         .cols = 120,
         .styles = test_styles,
     })) orelse return error.TestExpectedCard;
     defer no_calls.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, no_calls.bytes, "<text>read_file<reset>") != null);
+    try std.testing.expect(std.mem.find(u8, no_calls.bytes, "<text>read_file<reset>") == null);
+    try std.testing.expect(std.mem.find(u8, no_calls.bytes, "<text>done<reset>") != null);
 
     // The producer's overflow flag has no call row, so it gets its own note.
     var overflow = (try render(alloc, .{
@@ -986,13 +871,16 @@ test "a collapsed card clips the script, the calls, and the output" {
     const alloc = std.testing.allocator;
     const script = try longScript(alloc, 15);
     defer alloc.free(script);
-    const body = try callBody(alloc, 12, 9);
+    const body = try callBody(alloc, 9);
     defer alloc.free(body);
+    const detail = try callDetail(alloc, 12);
+    defer alloc.free(detail);
 
     var card = (try render(alloc, .{
         .entry_id = test_entry_id,
         .script = script,
         .result = body,
+        .detail_json = detail,
         .outcome = .completed,
         .cols = 120,
         .styles = test_ansi_styles,
@@ -1019,13 +907,16 @@ test "an expanded card shows the whole script, every call, and all the output" {
     const alloc = std.testing.allocator;
     const script = try longScript(alloc, 15);
     defer alloc.free(script);
-    const body = try callBody(alloc, 12, 9);
+    const body = try callBody(alloc, 9);
     defer alloc.free(body);
+    const detail = try callDetail(alloc, 12);
+    defer alloc.free(detail);
 
     var card = (try render(alloc, .{
         .entry_id = test_entry_id,
         .script = script,
         .result = body,
+        .detail_json = detail,
         .outcome = .completed,
         .expanded = true,
         .cols = 120,
@@ -1042,7 +933,7 @@ test "an expanded card shows the whole script, every call, and all the output" {
     try std.testing.expectEqual(@as(usize, 9), std.mem.count(u8, plain, "out "));
 }
 
-test "a result without a nested summary is all output" {
+test "a result body is all output" {
     const alloc = std.testing.allocator;
     var card = (try render(alloc, .{
         .entry_id = test_entry_id,
@@ -1075,12 +966,12 @@ test "output never carries the result's own escapes" {
     try expectFits(80, card.bytes);
 }
 
-test "the running notice the result carries is not drawn" {
+test "a completed result body is the output with no prose parsing" {
     const alloc = std.testing.allocator;
     var card = (try render(alloc, .{
         .entry_id = test_entry_id,
         .script = "await tools.call(\"run_command\", { command: \"git status\" });",
-        .result = "● Running script git status\n  git status\n\nclean\n",
+        .result = "clean\n",
         .outcome = .completed,
         .cols = 80,
         .styles = test_ansi_styles,
@@ -1089,7 +980,6 @@ test "the running notice the result carries is not drawn" {
 
     const plain = try stripAnsi(alloc, card.bytes);
     defer alloc.free(plain);
-    try std.testing.expect(std.mem.find(u8, plain, "Running script") == null);
     try std.testing.expect(std.mem.find(u8, plain, "  clean\n") != null);
 }
 
@@ -1224,23 +1114,6 @@ test "a settled script marks its still-running nested call stopped" {
     try std.testing.expect(std.mem.find(u8, plain, "interrupted") != null);
 }
 
-test "an unreadable nested-call line stays in the output" {
-    const alloc = std.testing.allocator;
-    var card = (try render(alloc, .{
-        .entry_id = test_entry_id,
-        .script = "text(\"OUT\");",
-        .result = "Nested tool calls (not undone):\n- odd line\n\nOUT\n",
-        .outcome = .completed,
-        .cols = 80,
-        .styles = test_styles,
-    })) orelse return error.TestExpectedCard;
-    defer card.deinit(alloc);
-    const plain = try stripAnsi(alloc, card.bytes);
-    defer alloc.free(plain);
-    try std.testing.expect(std.mem.find(u8, plain, "- odd line") != null);
-    try std.testing.expect(std.mem.find(u8, plain, "OUT") != null);
-}
-
 test "a nested call's long duration reads in seconds" {
     const alloc = std.testing.allocator;
     var card = (try render(alloc, .{
@@ -1268,17 +1141,25 @@ fn longScript(alloc: Allocator, count: usize) ![]u8 {
     return script.toOwnedSlice(alloc);
 }
 
-/// A result body with `calls` nested calls and `output` output lines.
-fn callBody(alloc: Allocator, calls: usize, output: usize) ![]u8 {
+/// A result body with `output` output lines.
+fn callBody(alloc: Allocator, output: usize) ![]u8 {
     var body: std.ArrayList(u8) = .empty;
     errdefer body.deinit(alloc);
-    try body.appendSlice(alloc, success_summary_title ++ "\n");
-    for (1..calls + 1) |index| {
-        try body.print(alloc, "- read_file: ok ({d}ms)\n", .{index});
-    }
-    try body.append(alloc, '\n');
     for (1..output + 1) |index| {
         try body.print(alloc, "out {d}\n", .{index});
     }
     return body.toOwnedSlice(alloc);
+}
+
+/// A detail snapshot with `calls` successful nested calls.
+fn callDetail(alloc: Allocator, calls: usize) ![]u8 {
+    var detail: std.ArrayList(u8) = .empty;
+    errdefer detail.deinit(alloc);
+    try detail.appendSlice(alloc, "{\"calls\":[");
+    for (1..calls + 1) |index| {
+        if (index > 1) try detail.append(alloc, ',');
+        try detail.print(alloc, "{{\"name\":\"read_file\",\"status\":\"ok\",\"duration_ms\":{d}}}", .{index});
+    }
+    try detail.appendSlice(alloc, "]}");
+    return detail.toOwnedSlice(alloc);
 }

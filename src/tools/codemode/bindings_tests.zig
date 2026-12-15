@@ -501,7 +501,7 @@ test "codemode named call runs alongside tools.call" {
     try std.testing.expectEqual(@as(usize, 2), fake.calls);
 }
 
-const budget_schemas = [_]bindings.ToolSchema{
+const list_schemas = [_]bindings.ToolSchema{
     .{ .name = "glob_files", .schema_json =
     \\{"description":"match files","inputSchema":{"type":"object","properties":{"pattern":{"type":"string"}}}}
     },
@@ -513,7 +513,7 @@ const budget_schemas = [_]bindings.ToolSchema{
 test "searchTools and describeTool are injected globals that leave tools untouched" {
     var host = Host.init(std.testing.allocator, .{});
     defer host.deinit();
-    host.setToolSchemas(&budget_schemas);
+    host.setToolSchemas(&list_schemas);
 
     var result = try host.eval(
         \\var before_keys = Object.keys(tools).join();
@@ -528,11 +528,45 @@ test "searchTools and describeTool are injected globals that leave tools untouch
     try std.testing.expectEqualStrings("function,function,true,true", result.value);
 }
 
-test "tools.list stays unfiltered and unannotated when the budget does not trigger" {
+test "tools.list and describeTool carry a tool's result shape" {
+    const schemas = [_]bindings.ToolSchema{
+        .{
+            .name = "run_command",
+            .schema_json =
+            \\{"description":"run a command","inputSchema":{"type":"object","properties":{"command":{"type":"string"}}}}
+            ,
+            .result = "a JSON string: {exit_code, output, truncated}; output is the shell envelope JSON, whose output_delta holds the command text",
+        },
+        .{
+            .name = "read_file",
+            .schema_json =
+            \\{"description":"read a file","inputSchema":{"type":"object","properties":{"path":{"type":"string"}}}}
+            ,
+        },
+    };
     var host = Host.init(std.testing.allocator, .{});
     defer host.deinit();
-    host.setToolSchemas(&budget_schemas);
-    host.catalog_budget = 64 * 1024;
+    host.setToolSchemas(&schemas);
+
+    var result = try host.eval(
+        \\var described = describeTool("run_command");
+        \\var listed = tools.list();
+        \\var plain = listed.filter(function (entry) { return entry.name === "read_file"; })[0];
+        \\var hint = "result" in described ? described.result : "";
+        \\[
+        \\  hint.indexOf("output_delta") >= 0,
+        \\  typeof listed[0].result === "string",
+        \\  plain.result === undefined
+        \\].join(",")
+    );
+    defer result.deinit();
+    try std.testing.expectEqualStrings("true,true,true", result.value);
+}
+
+test "tools.list stays unfiltered and unannotated" {
+    var host = Host.init(std.testing.allocator, .{});
+    defer host.deinit();
+    host.setToolSchemas(&list_schemas);
 
     var result = try host.eval(
         \\var list = tools.list();
@@ -543,72 +577,10 @@ test "tools.list stays unfiltered and unannotated when the budget does not trigg
     try std.testing.expectEqualStrings("2||false", result.value);
 }
 
-test "tools.list appends omitted and hint own properties when the budget triggers" {
+test "searchTools returns fresh objects and finds a tool by description" {
     var host = Host.init(std.testing.allocator, .{});
     defer host.deinit();
-    host.setToolSchemas(&budget_schemas);
-    // Total schema bytes are a few hundred; this budget triggers and
-    // leaves room only for tier zero after the notice floor.
-    host.catalog_budget = 200;
-
-    // F5: the hint tail carries the budget notice in the tool_search
-    // shape: observed equals the bytes the gate compared, effective is
-    // the configured budget, and the override is named.
-    const observed_total = budget_schemas[0].schema_json.len + budget_schemas[1].schema_json.len;
-    var script_buf: [1024]u8 = undefined;
-    const script = try std.mem.print(&script_buf,
-        \\var list = tools.list();
-        \\var iterated = [];
-        \\for (const entry of list) iterated.push(entry.name);
-        \\var observed_clause = "observed={d} bytes effective=200 bytes source=compiled default";
-        \\list.length + "|" + iterated.join() + "|" +
-        \\list.omitted.map(function (o) {{ return o.name + ":" + o.oversized; }}).join() + "|" +
-        \\(typeof list.hint === "string" && list.hint.indexOf("searchTools") >= 0) + "|" +
-        \\(list.hint.indexOf(observed_clause) >= 0) + "|" +
-        \\(list.hint.indexOf("--context-limit codemode_catalog_bytes=BYTES|off") >= 0)
-    , .{observed_total});
-
-    var result = try host.eval(script);
-    defer result.deinit();
-    try std.testing.expectEqualStrings("1|glob_files|write_file:false|true|true|true", result.value);
-}
-
-test "catalog hint renders the configured source label" {
-    var host = Host.init(std.testing.allocator, .{});
-    defer host.deinit();
-    host.setToolSchemas(&budget_schemas);
-    host.catalog_budget = 200;
-    host.catalog_source = .command_line;
-
-    var result = try host.eval(
-        \\tools.list().hint.indexOf("source=command line") >= 0
-    );
-    defer result.deinit();
-    try std.testing.expectEqualStrings("true", result.value);
-}
-
-test "omitted and hint stay invisible to map, index access, and JSON round trips" {
-    var host = Host.init(std.testing.allocator, .{});
-    defer host.deinit();
-    host.setToolSchemas(&budget_schemas);
-    host.catalog_budget = 200;
-
-    var result = try host.eval(
-        \\var list = tools.list();
-        \\var mapped = list.map(function (e) { return e.name; }).join();
-        \\var indexed = list[1] === undefined;
-        \\var parsed = JSON.parse(JSON.stringify(list));
-        \\mapped + "|" + indexed + "|" + parsed.length + "|" + Array.isArray(parsed)
-    );
-    defer result.deinit();
-    try std.testing.expectEqualStrings("glob_files|true|1|true", result.value);
-}
-
-test "searchTools finds tools dropped from the listing and returns fresh objects" {
-    var host = Host.init(std.testing.allocator, .{});
-    defer host.deinit();
-    host.setToolSchemas(&budget_schemas);
-    host.catalog_budget = 200;
+    host.setToolSchemas(&list_schemas);
 
     var result = try host.eval(
         \\var first = searchTools("write a file");
@@ -623,7 +595,7 @@ test "searchTools finds tools dropped from the listing and returns fresh objects
 test "searchTools validates the query and the limit option" {
     var host = Host.init(std.testing.allocator, .{});
     defer host.deinit();
-    host.setToolSchemas(&budget_schemas);
+    host.setToolSchemas(&list_schemas);
 
     var result = try host.eval(
         \\var results = [];
@@ -648,7 +620,7 @@ test "searchTools limit errors split shape from the maximum" {
     // that stays allowed.
     var host = Host.init(std.testing.allocator, .{});
     defer host.deinit();
-    host.setToolSchemas(&budget_schemas);
+    host.setToolSchemas(&list_schemas);
 
     var result = try host.eval(
         \\var results = [];
@@ -692,7 +664,7 @@ test "searchTools defaults the limit to eight" {
 test "describeTool returns the same shape as a tools.list element" {
     var host = Host.init(std.testing.allocator, .{});
     defer host.deinit();
-    host.setToolSchemas(&budget_schemas);
+    host.setToolSchemas(&list_schemas);
 
     var result = try host.eval(
         \\var described = describeTool("glob_files");
@@ -706,7 +678,7 @@ test "describeTool returns the same shape as a tools.list element" {
 test "describeTool throws a TypeError with suggestions for an unknown name" {
     var host = Host.init(std.testing.allocator, .{});
     defer host.deinit();
-    host.setToolSchemas(&budget_schemas);
+    host.setToolSchemas(&list_schemas);
 
     var result = try host.eval(
         \\try { describeTool("glob_filez"); "did not throw"; }
@@ -716,11 +688,10 @@ test "describeTool throws a TypeError with suggestions for an unknown name" {
     try std.testing.expectEqualStrings("TypeError|true|true", result.value);
 }
 
-test "describeTool covers a tool the listing dropped" {
+test "describeTool covers every tool on the face" {
     var host = Host.init(std.testing.allocator, .{});
     defer host.deinit();
-    host.setToolSchemas(&budget_schemas);
-    host.catalog_budget = 200;
+    host.setToolSchemas(&list_schemas);
 
     var result = try host.eval(
         \\var described = describeTool("write_file");
@@ -732,21 +703,16 @@ test "describeTool covers a tool the listing dropped" {
     try std.testing.expectEqualStrings("write_file|true|true|true", result.value);
 }
 
-const budget_face = [_]bindings.Tool{
+const call_face = [_]bindings.Tool{
     .{ .name = "glob_files" },
     .{ .name = "write_file" },
 };
 
-test "a tool outside the budgeted catalog is still callable and searchable" {
-    // The catalog budget drops write_file from tools.list(); the whitelist
-    // and the named functions come from the face, so both call paths must
-    // still reach the backend instead of reporting an unknown tool
-    // (proposal-b 2(c): the callable face equals the pre-budget face).
+test "a tool on the face is callable and searchable" {
     var host = Host.init(std.testing.allocator, .{});
     defer host.deinit();
-    host.setToolFace(&budget_face);
-    host.setToolSchemas(&budget_schemas);
-    host.catalog_budget = 200;
+    host.setToolFace(&call_face);
+    host.setToolSchemas(&list_schemas);
     var fake = FakeBackend{};
     host.setToolBackend(.{ .ctx = &fake, .call = FakeBackend.call });
 
@@ -754,14 +720,14 @@ test "a tool outside the budgeted catalog is still callable and searchable" {
         \\var listed = tools.list().map(function (e) { return e.name; });
         \\var out = [];
         \\out.push(listed.join());
-        \\out.push(listed.indexOf("write_file") < 0);
+        \\out.push(listed.indexOf("write_file") >= 0);
         \\out.push(await tools.call("write_file", { path: "notes.txt" }));
         \\out.push(await tools.write_file({ path: "notes.txt" }));
         \\out.push(searchTools("write").some(function (h) { return h.name === "write_file"; }));
         \\out.join("|")
     );
     defer result.deinit();
-    try std.testing.expectEqualStrings("glob_files|true|{\"ok\":true}|{\"ok\":true}|true", result.value);
+    try std.testing.expectEqualStrings("glob_files,write_file|true|{\"ok\":true}|{\"ok\":true}|true", result.value);
     try std.testing.expectEqual(@as(usize, 2), fake.calls);
     try std.testing.expectEqualStrings("write_file", fake.last_tool);
 }

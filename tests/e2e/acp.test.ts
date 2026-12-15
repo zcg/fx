@@ -16190,7 +16190,7 @@ describe("acp: model-independent", () => {
     async () => {
       const root = createIsolatedRoot("fx-acp-malformed-arguments-");
       const tracePath = join(root.root, "trace.log");
-      const malformedArguments = '{"depth":1,"depth":2}';
+      const malformedArguments = '{"depth":1,}';
       const malformedCallId = "acp_malformed_1";
       const gateway = startFakeGateway([
         fakeGatewaySerializedToolCall(
@@ -24788,8 +24788,8 @@ test("ACP ends a kept failed turn, an empty reply twice, with end_turn and holds
 test("ACP ends a kept failed turn, malformed tool arguments three times, with end_turn and holds it in the next request", async () => {
   await expectKeptFailedTurn(
     [
-      fakeGatewaySerializedToolCall("malformed_1", "ask_user_question", '{"depth":1,"depth":2}'),
-      fakeGatewaySerializedToolCall("malformed_2", "ask_user_question", '{"depth":1,"depth":2}'),
+      fakeGatewaySerializedToolCall("malformed_1", "ask_user_question", '{"depth":1,}'),
+      fakeGatewaySerializedToolCall("malformed_2", "ask_user_question", '{"depth":1,}'),
       fakeGatewaySerializedToolCall("malformed_3", "read_file", '{"path":"README.md",}'),
     ],
     ["malformed_1"],

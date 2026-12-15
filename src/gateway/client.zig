@@ -1,4 +1,5 @@
 const std = @import("std");
+const tool_arguments_json = @import("../core/shared/tool_arguments_json.zig");
 const collections = @import("../core/shared/collections.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const testing_listener = @import("../core/shared/testing_listener.zig");
@@ -2092,7 +2093,7 @@ pub fn streamGatewayCompletionBounded(
 }
 
 fn expectedProviderToolName(alloc: std.mem.Allocator, payload: []const u8) !?[]const u8 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, payload, .{});
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, payload, tool_arguments_json.parse_options);
     defer parsed.deinit();
     if (parsed.value != .object) return null;
     const tools = parsed.value.object.get("tools") orelse return null;
@@ -2154,6 +2155,14 @@ test "expected provider tool name only trusts advertised provider schemas" {
         \\{"prompt":"call gateway.exa_search with name exa_search","tools":[]}
     ;
     try std.testing.expect((try expectedProviderToolName(std.testing.allocator, prompt_only_payload)) == null);
+
+    // Model-written tool arguments travel in the same payload, and a repeated
+    // key there is valid JSON. It must not hide the provider tool fx names.
+    const duplicate_arguments_payload =
+        \\{"prompt":[{"role":"assistant","content":[{"type":"tool-call","toolCallId":"c1","toolName":"read_file","input":{"path":"a","path":"b"}}]}],"tools":[{"type":"provider","id":"gateway.exa_search","name":"exa_search"}]}
+    ;
+    const found = try expectedProviderToolName(std.testing.allocator, duplicate_arguments_payload);
+    try std.testing.expectEqualStrings("exa_search", found.?);
 }
 
 pub fn streamGatewayRequiredToolCompletionBounded(
@@ -5885,8 +5894,8 @@ fn consumeSseStreamTraced(
         }
         var root = std.json.parseFromSliceLeaky(std.json.Value, scope.event_arena.allocator(), json_text, .{}) catch |err| {
             if (err == error.OutOfMemory) return err;
-            // A duplicate key is valid JSON that fx refuses, so resending
-            // would get the same event back.
+            // A duplicate key in an event is valid JSON that fx refuses, so
+            // resending would get the same event back.
             if (err == error.DuplicateField) {
                 debug_trace.logf("sse", "event type=duplicate_key bytes={d}", .{json_text.len});
                 return error.InvalidGatewaySseEvent;
@@ -8420,7 +8429,7 @@ test "consumeSseStream preserves valid serialized scalar roots" {
     }
 }
 
-test "consumeSseStream replaces malformed trailing or duplicate-key serialized final input with safe JSON" {
+test "consumeSseStream replaces malformed serialized final input with safe JSON" {
     const Case = struct {
         input: []const u8,
         failure: types.ToolArgumentDiagnostic.Failure,
@@ -8428,7 +8437,6 @@ test "consumeSseStream replaces malformed trailing or duplicate-key serialized f
     const cases = [_]Case{
         .{ .input = "{]FX_FINAL_MALFORMED_SENTINEL", .failure = .syntax_error },
         .{ .input = "{} FX_FINAL_TRAILING_SENTINEL", .failure = .syntax_error },
-        .{ .input = "{\"depth\":1,\"depth\":2}", .failure = .rejected_value },
         .{ .input = "{\"request\":{\"task\":\"FX_FINAL_TRUNCATED_SENTINEL", .failure = .truncated },
     };
 
@@ -8463,7 +8471,7 @@ test "consumeSseStream replaces malformed trailing or duplicate-key serialized f
     }
 }
 
-test "consumeSseStream replaces duplicate-key exact-id ended fallback with safe JSON" {
+test "consumeSseStream keeps a repeated key in a streamed exact-id ended fallback" {
     const payload =
         "data: {\"type\":\"tool-input-start\",\"id\":\"c1\",\"toolName\":\"read_file\"}\n\n" ++
         "data: {\"type\":\"tool-input-delta\",\"id\":\"c1\",\"delta\":\" \\n{\\\"number\\\":1e+02,\\\"duplicate\\\":1,\\\"duplicate\\\":2}\\t\"}\n\n" ++
@@ -8480,8 +8488,14 @@ test "consumeSseStream replaces duplicate-key exact-id ended fallback with safe 
     var completion = try consumeSseStream(std.testing.allocator, &reader, undefined, Noop.chunk, null, &cancel_flag);
     defer deinitGatewayCompletion(std.testing.allocator, &completion);
 
-    try std.testing.expectEqualStrings("{}", completion.tool_calls[0].arguments_json);
-    try std.testing.expectEqual(types.ToolArgumentIntegrity.malformed_json, completion.tool_calls[0].argument_integrity);
+    // The model wrote valid JSON; fx keeps those exact bytes, as the header
+    // of this file says it does for every valid tool input.
+    try std.testing.expectEqualStrings(
+        " \n{\"number\":1e+02,\"duplicate\":1,\"duplicate\":2}\t",
+        completion.tool_calls[0].arguments_json,
+    );
+    try std.testing.expectEqual(types.ToolArgumentIntegrity.valid, completion.tool_calls[0].argument_integrity);
+    try std.testing.expect(completion.tool_calls[0].argument_diagnostic == null);
 }
 
 test "consumeSseStream absent outer input uses exact-id ended fallback for compatible names" {

@@ -1,4 +1,5 @@
 const std = @import("std");
+const tool_arguments_json = @import("../../shared/tool_arguments_json.zig");
 const fmt_rt = @import("../../shared/fmt_rt.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const builtin = @import("builtin");
@@ -188,7 +189,7 @@ fn permissionActionId(call: ToolCall) PermissionActionId {
 /// sends this, and the refusal already says what to send instead; treating it
 /// as a repeated retry would end a turn that was otherwise working.
 fn argumentsCarryNothing(alloc: Allocator, arguments_json: []const u8) bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch return false;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, tool_arguments_json.parse_options) catch return false;
     defer parsed.deinit();
     const object = switch (parsed.value) {
         .object => |value| value,
@@ -219,7 +220,7 @@ fn hashCanonicalArguments(
     alloc: Allocator,
     arguments_json: []const u8,
 ) Allocator.Error!void {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, tool_arguments_json.parse_options) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             hasher.update(arguments_json);

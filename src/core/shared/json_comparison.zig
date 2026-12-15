@@ -1,14 +1,15 @@
 const std = @import("std");
 const testing_allocator = @import("testing_allocator.zig");
+const tool_arguments_json = @import("tool_arguments_json.zig");
 
 pub fn serializedEqual(alloc: std.mem.Allocator, lhs: []const u8, rhs: []const u8) std.mem.Allocator.Error!bool {
     if (std.mem.eql(u8, lhs, rhs)) return true;
-    var left = std.json.parseFromSlice(std.json.Value, alloc, lhs, .{}) catch |err| switch (err) {
+    var left = std.json.parseFromSlice(std.json.Value, alloc, lhs, tool_arguments_json.parse_options) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };
     defer left.deinit();
-    var right = std.json.parseFromSlice(std.json.Value, alloc, rhs, .{}) catch |err| switch (err) {
+    var right = std.json.parseFromSlice(std.json.Value, alloc, rhs, tool_arguments_json.parse_options) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };

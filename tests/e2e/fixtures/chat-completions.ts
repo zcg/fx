@@ -63,25 +63,58 @@ export function createConfiguredProviderFixture(respond?: (body: any) => Reply, 
       if (routes[path]) return routes[path](body);
       if (path !== "/v1/chat/completions") return new Response("unexpected endpoint", { status: 500 });
       return respond ? respond(body) : completion((body as any).model);
-    },
-  });
-  const settingsPath = join(home, ".fx", "settings.json");
-  const settings = {
-    provider: "local", auto_upgrade: false, permission_mode: "ask",
-    providers: {
-      local: { protocol: "openai-chat-completions", base_url: `http://127.0.0.1:${server.port}/v1`, auth: { type: "none" }, model_metadata: { "local-model": { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true } } },
-      remote: { protocol: "openai-chat-completions", base_url: `http://127.0.0.1:${server.port}/v1`, auth: { type: "bearer", key: "own-provider-token" }, model_metadata: { "remote-model": { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true } } },
-    },
-    models: { local: "local-model", remote: "remote-model" },
-  };
-  const save = () => writeFileSync(settingsPath, JSON.stringify(settings), { mode: 0o600 });
-  save();
-  const env = {
-    HOME: home, FX_PROVIDER: undefined, FX_MODEL: undefined, FX_AUTH_MODE: undefined,
-    AI_GATEWAY_API_KEY: "unrelated-gateway-token", VERCEL_OIDC_TOKEN: undefined,
-    FX_GATEWAY_CHAT_URL: `http://127.0.0.1:${server.port}/unexpected-gateway`,
-    FX_GATEWAY_BASE_URL: `http://127.0.0.1:${server.port}/unexpected-gateway`,
-    FX_TEST_PROVIDER_TOKEN: "own-provider-token", FX_AUTO_UPGRADE: "0", FX_SOUND: "0", NO_COLOR: "1",
-  };
-  return { home, workspace, requests, env, settings, settingsPath, save, close() { server.stop(true); cleanupIsolatedTestHome(home); } };
+    };
+    const activeServer = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      fetch: (request) => untilStopped(pending, handle(request), "fixture closed"),
+    });
+    server = activeServer;
+    const settingsPath = join(home, ".fx", "settings.json");
+    const settings = {
+      provider: "local", auto_upgrade: false, permission_mode: "ask",
+      providers: {
+        local: { protocol: "openai-chat-completions", base_url: `http://127.0.0.1:${activeServer.port}/v1`, auth: { type: "none" }, model_metadata: { "local-model": { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true } } },
+        remote: { protocol: "openai-chat-completions", base_url: `http://127.0.0.1:${activeServer.port}/v1`, auth: { type: "bearer", env: "FX_TEST_PROVIDER_TOKEN" }, model_metadata: { "remote-model": { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true } } },
+      },
+      models: { local: "local-model", remote: "remote-model" },
+    };
+    const save = () => writeFileSync(settingsPath, JSON.stringify(settings), { mode: 0o600 });
+    save();
+    const env = {
+      HOME: home, FX_PROVIDER: undefined, FX_MODEL: undefined, FX_AUTH_MODE: undefined,
+      AI_GATEWAY_API_KEY: "unrelated-gateway-token", VERCEL_OIDC_TOKEN: undefined,
+      FX_GATEWAY_CHAT_URL: `http://127.0.0.1:${activeServer.port}/unexpected-gateway`,
+      FX_GATEWAY_BASE_URL: `http://127.0.0.1:${activeServer.port}/unexpected-gateway`,
+      FX_TEST_PROVIDER_TOKEN: "own-provider-token", FX_AUTO_UPGRADE: "0", FX_SOUND: "0", NO_COLOR: "1",
+    };
+    return {
+      home,
+      workspace,
+      requests,
+      env,
+      settings,
+      settingsPath,
+      save,
+      // How many replies are still out: held by a test, or not sent yet.
+      heldReplyCount() {
+        return pending.size;
+      },
+      close() {
+        runTeardownSync([
+          ["server.stop", () => activeServer.stop(true)],
+          ["end held replies", () => endPending(pending)],
+          ["cleanupIsolatedTestHome", () => cleanupIsolatedTestHome(home)],
+        ]);
+      },
+    };
+  } catch (err) {
+    runTeardownSync(
+      [
+        ["server.stop", () => server?.stop(true)],
+        ["cleanupIsolatedTestHome", () => cleanupIsolatedTestHome(home)],
+      ],
+      true,
+    );
+    throw err;
+  }
 }

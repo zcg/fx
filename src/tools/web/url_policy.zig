@@ -542,10 +542,18 @@ fn isPublicIpv4(bytes: [4]u8) bool {
 /// request goes - so treating it as a private answer refused every request a
 /// machine behind such a proxy made. The rest of 198.18.0.0/15 stays blocked
 /// for literal URLs, where a user could aim fx at a machine on their own LAN.
+///
+/// A dual-stack proxy answers the same query with an IPv6 fake address too,
+/// from 2001:2::/48 (the benchmarking prefix both Clash and Surge use for it).
+/// That answer must be admitted by the same rule: without it the IPv6 half of
+/// a perfectly ordinary fake-ip answer was refused as non-public, so every
+/// web_fetch on such a machine failed before dialing the IPv4 half. A literal
+/// URL naming 2001:2::/48 stays refused by `isPublicIpv6`; only a resolver
+/// answer reaches this function.
 pub fn isFakeIpAnswer(address: IpAddress) bool {
     return switch (address) {
         .ip4 => |ip4| ipv4InCidr(ip4.bytes, .{ 198, 18, 0, 0 }, 15),
-        .ip6 => false,
+        .ip6 => |ip6| std.mem.eql(u8, ip6.bytes[0..6], &[_]u8{ 0x20, 0x01, 0x00, 0x02, 0x00, 0x00 }),
     };
 }
 
@@ -669,6 +677,25 @@ test "web_fetch fixtures every blocked ipv4 range ipv6 envelope exclusion and em
 
     const public_ipv6 = try std.Io.net.IpAddress.parse("2606:4700:4700::1111", 443);
     try std.testing.expect(isPublicAddress(public_ipv6));
+}
+
+test "web_fetch admits a dual stack fake-ip proxy answer on both stacks" {
+    // Clash and Surge answer A with 198.18.0.0/15 and AAAA with 2001:2::/48.
+    // Both halves are proxy routes, not destinations.
+    const fake4 = try std.Io.net.IpAddress.parse("198.18.2.94", 443);
+    const fake6 = try std.Io.net.IpAddress.parse("2001:2::b0", 443);
+    try std.testing.expect(isFakeIpAnswer(fake4));
+    try std.testing.expect(isFakeIpAnswer(fake6));
+
+    // The same answers stay non-public, so a literal URL naming either block
+    // is still refused before any connection.
+    try std.testing.expect(!isPublicAddress(fake4));
+    try std.testing.expect(!isPublicAddress(fake6));
+
+    const outside = try std.Io.net.IpAddress.parse("198.20.0.1", 443);
+    try std.testing.expect(!isFakeIpAnswer(outside));
+    const public6 = try std.Io.net.IpAddress.parse("2606:4700:4700::1111", 443);
+    try std.testing.expect(!isFakeIpAnswer(public6));
 }
 
 test "web_fetch rejects public and private ipv4 mapped ipv6 literals" {

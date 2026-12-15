@@ -529,13 +529,15 @@ pub fn malformedToolArgumentsJson(
         .message = switch (found.failure) {
             .truncated => "Tool arguments ended before the JSON was complete, so fx did not run the call. The conversation shows its arguments as {}.",
             .syntax_error => "Tool arguments were not valid JSON, so fx did not run the call. The conversation shows its arguments as {}.",
-            .rejected_value => "Tool arguments repeated an object key or held a value fx cannot accept, so fx did not run the call. The conversation shows its arguments as {}.",
+            .too_deep => "Tool arguments nest objects or arrays deeper than fx can save, so fx did not run the call. The conversation shows its arguments as {}.",
+            .rejected_value => "Tool arguments held a value fx cannot accept, so fx did not run the call. The conversation shows its arguments as {}.",
         },
         .details = details[0..count],
         .suggestion = switch (found.failure) {
             .truncated => "Reissue the complete call. Your arguments stopped after received_bytes; keep long arguments concise or split the work into smaller calls.",
             .syntax_error => "Reissue the call with valid JSON. Parsing failed at error_offset; escape quotes, backslashes, and newlines inside strings.",
-            .rejected_value => "Reissue the call with each object key used once and values matching the tool schema.",
+            .too_deep => "Reissue the call with a shallower structure; one object or array per level, and no unbounded nesting.",
+            .rejected_value => "Reissue the call with values matching the tool schema.",
         },
     });
 }
@@ -1062,12 +1064,13 @@ test "malformed tool arguments JSON reports the diagnosis without source bytes" 
     try std.testing.expectEqual(@as(i64, @intCast(raw.len)), details.get("received_bytes").?.integer);
     try std.testing.expectEqual(@as(i64, @intCast(raw.len)), details.get("error_offset").?.integer);
 
-    const rejected = try types.ToolArgumentDiagnostic.diagnose(alloc, "{\"a\":1,\"a\":2}");
-    const rejected_payload = try malformedToolArgumentsJson(alloc, "read_file", rejected);
-    defer alloc.free(rejected_payload);
-    var rejected_parsed = try std.json.parseFromSlice(std.json.Value, alloc, rejected_payload, .{});
-    defer rejected_parsed.deinit();
-    const rejected_details = rejected_parsed.value.object.get("error").?.object.get("details").?.object;
-    try std.testing.expectEqualStrings("rejected_value", rejected_details.get("failure").?.string);
-    try std.testing.expect(rejected_details.get("error_offset") == null);
+    const deep = "{\"a\":" ++ text_utils.repeat("[", 256) ++ text_utils.repeat("]", 256) ++ "}";
+    const deep_diagnostic = try types.ToolArgumentDiagnostic.diagnose(alloc, deep);
+    const deep_payload = try malformedToolArgumentsJson(alloc, "read_file", deep_diagnostic);
+    defer alloc.free(deep_payload);
+    var deep_parsed = try std.json.parseFromSlice(std.json.Value, alloc, deep_payload, .{});
+    defer deep_parsed.deinit();
+    const deep_details = deep_parsed.value.object.get("error").?.object.get("details").?.object;
+    try std.testing.expectEqualStrings("too_deep", deep_details.get("failure").?.string);
+    try std.testing.expect(deep_details.get("error_offset") == null);
 }

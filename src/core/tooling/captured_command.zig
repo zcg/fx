@@ -1,6 +1,7 @@
 const std = @import("std");
 
 const Allocator = std.mem.Allocator;
+const tool_arguments_json = @import("../shared/tool_arguments_json.zig");
 
 /// Classifies command-shaped tool calls that use captured execution rather
 /// than a durable terminal session. Historical `run_command` records remain
@@ -15,7 +16,7 @@ pub fn isToolCall(
     const shell = std.mem.eql(u8, tool_name, "shell");
     if (!legacy_terminal and !shell) return false;
 
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, tool_arguments_json.parse_options) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };

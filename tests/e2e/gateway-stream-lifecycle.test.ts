@@ -108,7 +108,7 @@ const DELAY_MS = 32_500;
 const DETACH_COMMAND = process.platform === "darwin"
   ? "perl -MPOSIX -e 'fork&&exit;setsid;exec@ARGV' <cmd> >log 2>&1 &"
   : "setsid <cmd> >log 2>&1 &";
-const MALFORMED_ARGUMENTS = '{"depth":1,"depth":2}';
+const MALFORMED_ARGUMENTS = '{"depth":1,}';
 const MALFORMED_CALL_ID = "malformed_ask_1";
 const MALFORMED_TOOL_NAME = "ask_user_question";
 const DYNAMIC_MCP_TOOL_NAME = "mcp_fixture_echo";
@@ -4167,6 +4167,83 @@ describe("gateway stream lifecycle", () => {
       expect(result.stdout).not.toContain(MALFORMED_ARGUMENTS);
       expect(result.stderr).not.toContain(MALFORMED_ARGUMENTS);
       expect(trace).not.toContain(MALFORMED_ARGUMENTS);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("a serialized tool call that repeats a key runs with its last value", async () => {
+    // JSON.parse keeps the last value of a repeated key. fx must read the same
+    // object the model and the provider read, or a well-formed call fails as
+    // "invalid JSON arguments" and the model has nothing to correct.
+    const root = createFixtureRoot("duplicate-key-arguments");
+    const tracePath = join(root.root, "trace.log");
+    writeFileSync(join(root.workspace, "notes.txt"), "alpha notes");
+    const duplicateArguments = '{"path":"missing.txt","path":"notes.txt"}';
+    const responses = [
+      fakeGatewaySerializedToolCall("duplicate_read_1", "read_file", duplicateArguments),
+      fakeGatewayFinalText("DUPLICATE_ARGUMENTS_RAN"),
+    ];
+    const gateway = startGateway(() =>
+      responses.shift() ?? new Response("unexpected request", { status: 500 })
+    );
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Run the duplicate-key fixture."],
+        {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, tracePath),
+          timeoutMs: 15_000,
+        },
+      );
+      const json = parseAskJson(result.stdout);
+      expect(result.code).toBe(0);
+      expect(result.stderr).not.toContain("invalid JSON arguments");
+      expect(json.output).toContain("DUPLICATE_ARGUMENTS_RAN");
+      expect(json.tool_calls).toContainEqual({ name: "read_file", status: "success" });
+      expect(result.stdout).not.toContain("invalid JSON arguments");
+      expect(gateway.requests[1]!.body).toContain("alpha notes");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("a serialized shell call that repeats a key runs its last command", async () => {
+    // The reported failure was a `shell` call, whose arguments nest a request
+    // object. A repeated key anywhere in it is still valid JSON, and the call
+    // must run rather than fail as "invalid JSON arguments".
+    const root = createFixtureRoot("duplicate-key-shell");
+    const tracePath = join(root.root, "trace.log");
+    const duplicateArguments =
+      '{"request":{"action":"run","command":"echo first","command":"echo DUPLICATE_SHELL_RAN"}}';
+    const responses = [
+      fakeGatewaySerializedToolCall("duplicate_shell_1", "shell", duplicateArguments),
+      fakeGatewayFinalText("DUPLICATE_SHELL_DONE"),
+    ];
+    const gateway = startGateway(() =>
+      responses.shift() ?? new Response("unexpected request", { status: 500 })
+    );
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Run the duplicate-key shell fixture."],
+        {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, tracePath),
+          timeoutMs: 15_000,
+        },
+      );
+      const json = parseAskJson(result.stdout);
+      expect(result.code).toBe(0);
+      expect(result.stderr).not.toContain("invalid JSON arguments");
+      expect(json.output).toContain("DUPLICATE_SHELL_DONE");
+      // The call ran the repeated key's last value, not its first, and the
+      // second request carries that command's own output.
+      const shellCall = json.tool_calls.find((call) => call.name === "shell");
+      expect(shellCall?.command_result?.command).toBe("echo DUPLICATE_SHELL_RAN");
+      expect(shellCall?.command_result?.exit_code).toBe(0);
+      expect(gateway.requests[1]!.body).toContain("DUPLICATE_SHELL_RAN");
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });

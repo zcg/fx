@@ -1720,7 +1720,7 @@ test "old assistant session JSON without execution parses as empty memory" {
     try std.testing.expectEqual(@as(usize, 0), loaded.history[0].assistant.execution.files.len);
 }
 
-test "legacy session JSON repairs duplicate-key tool arguments before projection" {
+test "legacy session JSON repairs malformed tool arguments before projection" {
     const io_mod = @import("../shared/io.zig");
     const alloc = std.testing.allocator;
 
@@ -1740,7 +1740,7 @@ test "legacy session JSON repairs duplicate-key tool arguments before projection
         "\"workspace_root\":\"/tmp/workspace\",\"conversation_language\":\"en\",\"history_len\":1,\"history\":[" ++
         "{\"kind\":\"assistant\",\"user\":{\"text\":\"inspect\",\"images\":[]},\"assistant\":\"failed\"," ++
         "\"execution\":{\"schema_version\":1,\"tool_steps\":[{\"assistant\":null,\"tool_calls\":[" ++
-        "{\"id\":\"call_bad\",\"name\":\"read_file\",\"arguments_json\":\"{\\\"depth\\\":1,\\\"depth\\\":2}\",\"provider_result\":null}" ++
+        "{\"id\":\"call_bad\",\"name\":\"read_file\",\"arguments_json\":\"{\\\"depth\\\":1,}\",\"provider_result\":null}" ++
         "],\"tool_results\":[{\"tool_call_id\":\"call_bad\",\"tool_name\":\"read_file\",\"status\":\"success\"," ++
         "\"output\":\"stale success\",\"output_handle\":null,\"preview\":null,\"output_bytes\":13,\"stored_output_bytes\":13," ++
         "\"truncated\":false,\"provider_native\":false,\"created_at_ms\":1}]}],\"files\":[]}}]}";
@@ -1789,12 +1789,12 @@ test "legacy session JSON repairs duplicate-key tool arguments before projection
     try std.testing.expect(std.mem.find(u8, trace, "\"depth\":1") == null);
 }
 
-test "legacy interrupted session sanitizes duplicate-key tool arguments" {
+test "legacy interrupted session sanitizes malformed tool arguments" {
     const json =
         "{\"schema_version\":1,\"id\":\"legacy-interrupted\",\"created_at_ms\":1,\"updated_at_ms\":2," ++
         "\"workspace_root\":\"/tmp/workspace\",\"conversation_language\":\"en\",\"history_len\":1,\"history\":[" ++
         "{\"kind\":\"interrupted\",\"user\":{\"text\":\"inspect\",\"images\":[]},\"assistant\":\"working\"," ++
-        "\"tool_call\":{\"id\":\"call_bad\",\"name\":\"glob_files\",\"arguments_json\":\"{\\\"depth\\\":1,\\\"depth\\\":2}\",\"provider_result\":null}," ++
+        "\"tool_call\":{\"id\":\"call_bad\",\"name\":\"glob_files\",\"arguments_json\":\"{\\\"depth\\\":1,}\",\"provider_result\":null}," ++
         "\"completed_tool_names\":[]}]}";
 
     var loaded = try parseStoredSession(TestStoredSession, std.testing.allocator, json);
@@ -1846,7 +1846,7 @@ test "legacy session JSON rejects ambiguous malformed tool result pairings" {
     }
 }
 
-test "legacy duplicate-key repair preserves allocation failures" {
+test "legacy malformed-argument repair preserves allocation failures" {
     try std.testing.checkAllAllocationFailures(
         testing_allocator.no_resize,
         checkLegacyToolArgumentRepairAllocationFailures,
@@ -1877,7 +1877,7 @@ fn checkLegacyToolArgumentRepairAllocationFailures(alloc: Allocator) !void {
         "\"workspace_root\":\"/tmp/workspace\",\"conversation_language\":\"en\",\"history_len\":1,\"history\":[" ++
         "{\"kind\":\"assistant\",\"user\":{\"text\":\"inspect\",\"images\":[]},\"assistant\":\"failed\"," ++
         "\"execution\":{\"schema_version\":1,\"tool_steps\":[{\"assistant\":null,\"tool_calls\":[" ++
-        "{\"id\":\"call_bad\",\"name\":\"read_file\",\"arguments_json\":\"{\\\"depth\\\":1,\\\"depth\\\":2}\",\"provider_result\":null}" ++
+        "{\"id\":\"call_bad\",\"name\":\"read_file\",\"arguments_json\":\"{\\\"depth\\\":1,}\",\"provider_result\":null}" ++
         "],\"tool_results\":[{\"tool_call_id\":\"call_bad\",\"tool_name\":\"read_file\",\"status\":\"success\"," ++
         "\"output\":\"stale\",\"output_handle\":null,\"preview\":null,\"output_bytes\":5,\"stored_output_bytes\":5," ++
         "\"truncated\":false,\"provider_native\":false,\"created_at_ms\":1}]}],\"files\":[]}}]}";

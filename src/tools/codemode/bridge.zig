@@ -1,6 +1,10 @@
+//! Work-item IDs (ISSUE-n, T-n, Fn) in this file are defined in design.md.
 const std = @import("std");
+const tool_arguments_json = @import("../../core/shared/tool_arguments_json.zig");
 const builtin = @import("builtin");
 const bindings = @import("bindings.zig");
+const results = @import("results.zig");
+const state_mod = @import("state.zig");
 const shell = @import("shell.zig");
 const sort_utils = @import("../../core/shared/sort_utils.zig");
 const tool_runtime = @import("../../core/tooling/tool_runtime.zig");
@@ -38,7 +42,7 @@ const session_runtime_mod = @import("../../core/session/session.zig");
 pub const deny_json_prefix = "{\"denied\":true,\"reason\":";
 
 /// The backend a CodemodeHostState hands to Host.setToolBackend.
-pub fn backend(state: *tool_runtime.CodemodeHostState) bindings.Backend {
+pub fn backend(state: *state_mod.CodemodeHostState) bindings.Backend {
     return .{ .ctx = state, .call = call, .argument_error = argumentError };
 }
 
@@ -47,7 +51,7 @@ pub fn backend(state: *tool_runtime.CodemodeHostState) bindings.Backend {
 /// error.InvalidToolArguments; the text lives in the state until the
 /// next call overwrites it.
 fn argumentError(raw_ctx: ?*anyopaque) ?[]const u8 {
-    const state: *tool_runtime.CodemodeHostState = @ptrCast(@alignCast(raw_ctx orelse return null));
+    const state: *state_mod.CodemodeHostState = @ptrCast(@alignCast(raw_ctx orelse return null));
     if (state.nested_argument_error.text.len == 0) return null;
     return state.nested_argument_error.text;
 }
@@ -65,10 +69,10 @@ fn argumentError(raw_ctx: ?*anyopaque) ?[]const u8 {
 /// card draw every call with its arguments, state, duration, and error.
 /// `push` copies the event, so the short-lived arena can go away here.
 fn publishNestedProgress(
-    state: *const tool_runtime.CodemodeHostState,
+    state: *const state_mod.CodemodeHostState,
     name: []const u8,
     args_summary: []const u8,
-    outcome: tool_runtime.NestedCallOutcome,
+    outcome: state_mod.NestedCallOutcome,
     duration_ms: u64,
     error_text: ?[]const u8,
 ) void {
@@ -95,7 +99,7 @@ fn publishNestedProgress(
     out.writer.writeAll("{\"overflow\":") catch return;
     out.writer.writeAll(if (state.nested_call_overflow) "true" else "false") catch return;
     out.writer.writeAll(",\"calls\":[") catch return;
-    var snapshots: [tool_runtime.max_nested_call_records]tool_runtime.NestedCallSnapshot = undefined;
+    var snapshots: [state_mod.max_nested_call_records]state_mod.NestedCallSnapshot = undefined;
     const calls = state.nestedCallSnapshots(&snapshots);
     for (calls, 0..) |snapshot, index| {
         if (index > 0) out.writer.writeByte(',') catch return;
@@ -104,7 +108,7 @@ fn publishNestedProgress(
         out.writer.writeAll(",\"args\":") catch return;
         text_utils.writeJsonString(&out.writer, snapshot.args_summary) catch return;
         out.writer.writeAll(",\"status\":") catch return;
-        text_utils.writeJsonString(&out.writer, tool_runtime.nestedOutcomeDisplayLabel(snapshot.outcome)) catch return;
+        text_utils.writeJsonString(&out.writer, state_mod.nestedOutcomeDisplayLabel(snapshot.outcome)) catch return;
         if (snapshot.outcome != .running) {
             out.writer.print(",\"duration_ms\":{d}", .{snapshot.duration_ms}) catch return;
         }
@@ -142,7 +146,7 @@ fn silenceNestedLifecycleProgress(check: *tool_runtime.Context) void {
     check.on_mcp_progress = null;
 }
 
-fn applyAmbientBudget(check: *tool_runtime.Context, state: *const tool_runtime.CodemodeHostState) void {
+fn applyAmbientBudget(check: *tool_runtime.Context, state: *const state_mod.CodemodeHostState) void {
     const budget = state.ambient_budget_ms orelse return;
     const now_ms = io_mod.milliTimestamp();
     const started = state.ambient_started_ms orelse now_ms;
@@ -160,7 +164,7 @@ fn call(
     tool: bindings.Tool,
     args_json: []const u8,
 ) anyerror![]u8 {
-    const state: *tool_runtime.CodemodeHostState = @ptrCast(@alignCast(raw_ctx orelse return error.CodemodeBridgeClosed));
+    const state: *state_mod.CodemodeHostState = @ptrCast(@alignCast(raw_ctx orelse return error.CodemodeBridgeClosed));
     const ctx = state.runtime;
 
     var arena_state = std.heap.ArenaAllocator.init(allocator);
@@ -273,7 +277,7 @@ fn call(
     );
     if (outcome.decision.isDenied() or outcome.tool_failure != null) {
         const reason = try deniedReason(arena, tool.name, outcome);
-        const denied_outcome: tool_runtime.NestedCallOutcome = if (outcome.tool_failure != null) .failed else .denied;
+        const denied_outcome: state_mod.NestedCallOutcome = if (outcome.tool_failure != null) .failed else .denied;
         const denied_duration = nestedDurationMs(started_ms, io_mod.milliTimestamp());
         state.finishNestedCall(
             arena,
@@ -369,7 +373,7 @@ fn call(
 /// text, makes it terminal-safe, and shortens it, so this only picks the
 /// most useful part of the call's JSON.
 fn nestedArgsSummary(arena: std.mem.Allocator, script_name: []const u8, arguments_json: []const u8) []const u8 {
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, arguments_json, .{}) catch return arguments_json;
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, arguments_json, tool_arguments_json.parse_options) catch return arguments_json;
     if (parsed != .object) return arguments_json;
     const field: ?[]const u8 = if (std.mem.eql(u8, script_name, "run_command"))
         "command"
@@ -397,7 +401,7 @@ const CanonicalCall = struct {
 /// were.
 fn rejectArgument(
     arena: std.mem.Allocator,
-    error_out: ?*tool_runtime.NestedArgumentError,
+    error_out: ?*state_mod.NestedArgumentError,
     comptime fmt: []const u8,
     args: anytype,
 ) error{InvalidToolArguments} {
@@ -414,7 +418,7 @@ fn rejectArgument(
 /// mistake is self-explaining (ISSUE-24).
 fn rejectMissingField(
     arena: std.mem.Allocator,
-    error_out: ?*tool_runtime.NestedArgumentError,
+    error_out: ?*state_mod.NestedArgumentError,
     comptime tool_name: []const u8,
     comptime field: []const u8,
     object: std.json.ObjectMap,
@@ -455,8 +459,8 @@ fn canonicalNestedCall(
     env: RunScriptEnv,
     temp_dir_out: ?*?[]const u8,
     /// Where a rejection writes the model-visible field detail, described
-    /// on tool_runtime.NestedArgumentError. Null keeps the bare error.
-    error_out: ?*tool_runtime.NestedArgumentError,
+    /// on state_mod.NestedArgumentError. Null keeps the bare error.
+    error_out: ?*state_mod.NestedArgumentError,
 ) !CanonicalCall {
     if (std.mem.eql(u8, tool.name, "run_command")) {
         if (bareStringArgument(arena, args_json)) |command| {
@@ -650,7 +654,7 @@ fn resolveRunScriptFile(
     arena: std.mem.Allocator,
     env: RunScriptEnv,
     file_param: []const u8,
-    error_out: ?*tool_runtime.NestedArgumentError,
+    error_out: ?*state_mod.NestedArgumentError,
 ) ![]const u8 {
     if (env.workspace_root.len == 0) {
         return rejectArgument(arena, error_out, "run_script field \"file\" has no workspace to resolve against", .{});
@@ -675,7 +679,7 @@ fn resolveRunScriptFile(
 fn readRunScriptFile(
     arena: std.mem.Allocator,
     real_path: []const u8,
-    error_out: ?*tool_runtime.NestedArgumentError,
+    error_out: ?*state_mod.NestedArgumentError,
 ) ![]const u8 {
     var file = std.Io.Dir.cwd().openFile(io_mod.getIo(), real_path, .{}) catch
         return rejectArgument(arena, error_out, "run_script field \"file\" does not name a readable workspace file", .{});
@@ -840,7 +844,7 @@ fn canonicalRunScript(
     args_json: []const u8,
     env: RunScriptEnv,
     temp_dir_out: ?*?[]const u8,
-    error_out: ?*tool_runtime.NestedArgumentError,
+    error_out: ?*state_mod.NestedArgumentError,
 ) !CanonicalCall {
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch
         return rejectArgument(arena, error_out, "run_script arguments must be a JSON object", .{});
@@ -1010,7 +1014,7 @@ pub const run_script_model_schema = model_tool_schema.FunctionSchema{
 fn canonicalRunCommand(
     arena: std.mem.Allocator,
     args_json: []const u8,
-    error_out: ?*tool_runtime.NestedArgumentError,
+    error_out: ?*state_mod.NestedArgumentError,
 ) !CanonicalCall {
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch
         return rejectArgument(arena, error_out, "run_command arguments must be a JSON object", .{});
@@ -1093,6 +1097,34 @@ fn shellResult(
         shell.default_script_shell_budget_bytes,
         upstream_truncated,
     );
+}
+
+test "the run_command result hint matches the encoded result keys" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const result: tool_runtime.ToolExecutionResult = .{
+        .model_output = "{\"state\":\"completed\",\"output_delta\":\"ok\"}",
+        .command_result_json = "{\"exit_code\":0,\"truncated\":false}",
+    };
+    const encoded = try shellResult(alloc, arena_state.allocator(), result);
+    defer alloc.free(encoded);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, encoded, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.object.get("exit_code") != null);
+    try std.testing.expect(parsed.value.object.get("output") != null);
+    try std.testing.expect(parsed.value.object.get("truncated") != null);
+
+    const hint = results.hint("run_command") orelse return error.TestExpectedEqual;
+    try std.testing.expect(std.mem.find(u8, hint, "exit_code") != null);
+    try std.testing.expect(std.mem.find(u8, hint, "output") != null);
+    try std.testing.expect(std.mem.find(u8, hint, "output_delta") != null);
+
+    // The output field is the shell envelope, not the command text; the hint
+    // tells a script where the text actually lives.
+    const output = parsed.value.object.get("output").?.string;
+    try std.testing.expect(std.mem.find(u8, output, "output_delta") != null);
 }
 
 /// A denied nested call is a script-visible result, not an exception: the
@@ -1201,7 +1233,7 @@ test "run_command argument rejections name the fields" {
         .{ .args = "{\"command\":5}", .detail = "run_command field \"command\" must be a string" },
     };
     for (cases) |case| {
-        var detail: tool_runtime.NestedArgumentError = .{};
+        var detail: state_mod.NestedArgumentError = .{};
         try std.testing.expectError(
             error.InvalidToolArguments,
             canonicalNestedCall(arena, .{ .name = "run_command" }, case.args, .{}, null, &detail),
@@ -1261,7 +1293,7 @@ test "a bare string with no single primary parameter keeps the existing behavior
 
     // run_script requires language and code: the string is not coercible
     // and the ISSUE-24 object-form rejection text is kept verbatim.
-    var detail: tool_runtime.NestedArgumentError = .{};
+    var detail: state_mod.NestedArgumentError = .{};
     try std.testing.expectError(
         error.InvalidToolArguments,
         canonicalNestedCall(arena, .{ .name = "run_script" }, "\"echo hi\"", .{}, null, &detail),
@@ -1304,7 +1336,7 @@ test "run_script argument rejections name the fields" {
         .{ .args = "{\"language\":\"python\",\"code\":\"1\",\"timeout_ms\":\"x\"}", .detail = "run_script field \"timeout_ms\" must be an integer" },
     };
     for (cases) |case| {
-        var detail: tool_runtime.NestedArgumentError = .{};
+        var detail: state_mod.NestedArgumentError = .{};
         try std.testing.expectError(
             error.InvalidToolArguments,
             canonicalNestedCall(arena, .{ .name = "run_script" }, case.args, .{}, null, &detail),
@@ -1322,7 +1354,7 @@ test "run_script file rejections name the constraint" {
     defer std.Io.Dir.cwd().deleteTree(io_mod.getIo(), ws_root) catch {};
     const env = RunScriptEnv{ .workspace_root = ws_root, .temp_base = ws_root };
 
-    var outside: tool_runtime.NestedArgumentError = .{};
+    var outside: state_mod.NestedArgumentError = .{};
     try std.testing.expectError(
         error.InvalidToolArguments,
         canonicalNestedCall(
@@ -1336,7 +1368,7 @@ test "run_script file rejections name the constraint" {
     );
     try std.testing.expectEqualStrings("run_script field \"file\" must stay inside the workspace", outside.text);
 
-    var missing: tool_runtime.NestedArgumentError = .{};
+    var missing: state_mod.NestedArgumentError = .{};
     try std.testing.expectError(
         error.InvalidToolArguments,
         canonicalNestedCall(
@@ -1554,7 +1586,7 @@ test "a failed run_script call leaves no temp dir behind" {
     try collectRunScriptTempNames(temp_base, &before);
     var ctx = fixture.context();
     ctx.workspace_root = ws_root;
-    var state = tool_runtime.CodemodeHostState{
+    var state = state_mod.CodemodeHostState{
         .runtime = ctx,
         .script_call = .{ .id = "codemode-call", .name = "codemode", .arguments_json = "{}" },
     };
@@ -1720,6 +1752,22 @@ test "run_script clamps timeout_ms into the host options range" {
     );
 }
 
+test "every sandbox face tool carries its result shape" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const face = sandboxFace(builtin_tools.registry, true);
+    const injected = try schemas(arena, builtin_tools.registry, face);
+    try std.testing.expectEqual(face.len, injected.len);
+    for (injected) |schema| {
+        // A tool added to the face without a result sentence would leave a
+        // model to learn its shape from a failed parse, exactly the failure
+        // this table exists to remove.
+        const hint = schema.result orelse return error.TestExpectedEqual;
+        try std.testing.expect(hint.len > 0);
+    }
+}
+
 test "schemas renders the run_script schema on the derived face" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1741,10 +1789,9 @@ test "schemas renders the run_script schema on the derived face" {
         try std.testing.expectEqualStrings("python", language.items[1].string);
         const required = parsed.value.object.get("inputSchema").?.object.get("required").?.array;
         try std.testing.expectEqual(@as(usize, 2), required.items.len);
-        // Plan question 4: the run_script schema stays negligible against
-        // the 16KiB catalog budget. Measured 629 bytes (the plan's 300-500
-        // estimate ran slightly under the five descriptions); the bounds
-        // pin that band so a fatter description is a deliberate change.
+        // The run_script schema stays small enough to read beside the other
+        // entries. Measured 629 bytes; the bounds pin that band so a fatter
+        // description is a deliberate change.
         try std.testing.expectEqual(true, schema.schema_json.len >= 300);
         try std.testing.expectEqual(true, schema.schema_json.len <= 768);
     }
@@ -1827,6 +1874,7 @@ pub fn schemas(
         out[index] = .{
             .name = tool.name,
             .schema_json = terminated[0..json.len :0],
+            .result = results.hint(tool.name),
         };
     }
     return out;
@@ -1932,7 +1980,7 @@ test "bridge caps nested commands with the script budget fields" {
     // clock sampled when the nested call starts, not the whole budget.
     // The script started 10s ago against a 30s budget, so ~20s remain;
     // the window absorbs clock drift between the two readings.
-    var state: tool_runtime.CodemodeHostState = undefined;
+    var state: state_mod.CodemodeHostState = undefined;
     state.ambient_budget_ms = 30_000;
     state.ambient_started_ms = io_mod.milliTimestamp() - 10_000;
     var check: tool_runtime.Context = undefined;
@@ -1944,7 +1992,7 @@ test "bridge caps nested commands with the script budget fields" {
     try std.testing.expectEqual(state.ambient_started_ms, check.command_timeout_started_ms);
 
     // An exhausted budget leaves zero: the next nested command dies at once.
-    var exhausted: tool_runtime.CodemodeHostState = undefined;
+    var exhausted: state_mod.CodemodeHostState = undefined;
     exhausted.ambient_budget_ms = 1_000;
     exhausted.ambient_started_ms = io_mod.milliTimestamp() - 5_000;
     check.command_timeout_ms = null;
@@ -1953,7 +2001,7 @@ test "bridge caps nested commands with the script budget fields" {
     try std.testing.expectEqual(@as(?usize, 0), check.command_timeout_ms);
 
     // Without a recorded budget the fields stay untouched.
-    var unbudgeted: tool_runtime.CodemodeHostState = undefined;
+    var unbudgeted: state_mod.CodemodeHostState = undefined;
     unbudgeted.ambient_budget_ms = null;
     unbudgeted.ambient_started_ms = null;
     check.command_timeout_ms = null;
@@ -1974,7 +2022,7 @@ test "bridge caps nested commands with the script budget fields" {
 fn mapNestedOutcome(
     result: ?tool_runtime.ToolExecutionResult,
     err: ?anyerror,
-) tool_runtime.NestedCallOutcome {
+) state_mod.NestedCallOutcome {
     if (err) |e| {
         if (e == error.Cancelled) return .cancelled;
         return .failed;
@@ -2002,22 +2050,22 @@ test "nested outcome mapping records returned failures and cancellations" {
     // A normal return with status .failure (missing file, non-zero exit)
     // records .error, not .ok.
     try std.testing.expectEqual(
-        tool_runtime.NestedCallOutcome.failed,
+        state_mod.NestedCallOutcome.failed,
         mapNestedOutcome(.{ .model_output = "", .status = .failure }, null),
     );
     // error.Cancelled from dispatch records .cancelled, not .failed.
     try std.testing.expectEqual(
-        tool_runtime.NestedCallOutcome.cancelled,
+        state_mod.NestedCallOutcome.cancelled,
         mapNestedOutcome(.{ .model_output = "" }, error.Cancelled),
     );
     // A returned result that observed cancellation records .cancelled.
     try std.testing.expectEqual(
-        tool_runtime.NestedCallOutcome.cancelled,
+        state_mod.NestedCallOutcome.cancelled,
         mapNestedOutcome(.{ .model_output = "", .cancelled = true }, null),
     );
     // A plain success records .ok.
     try std.testing.expectEqual(
-        tool_runtime.NestedCallOutcome.ok,
+        state_mod.NestedCallOutcome.ok,
         mapNestedOutcome(.{ .model_output = "" }, null),
     );
 }
@@ -2087,7 +2135,7 @@ test "a nested call that fails canonicalization records nothing" {
     const allocator = std.testing.allocator;
     var fixture = TestCodemodeRuntime{};
     defer fixture.deinit(allocator);
-    var state = tool_runtime.CodemodeHostState{
+    var state = state_mod.CodemodeHostState{
         .runtime = fixture.context(),
         .script_call = .{
             .id = "codemode-call",
@@ -2256,7 +2304,7 @@ test "run_script python body beyond the inline cap is rejected with guidance" {
     try args.appendSlice(arena, "{\"language\":\"python\",\"code\":\"");
     try args.appendSlice(arena, body);
     try args.appendSlice(arena, "\"}");
-    var detail: tool_runtime.NestedArgumentError = .{};
+    var detail: state_mod.NestedArgumentError = .{};
     try std.testing.expectError(
         error.InvalidToolArguments,
         canonicalNestedCall(

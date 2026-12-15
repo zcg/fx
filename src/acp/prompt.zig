@@ -1,4 +1,5 @@
 const std = @import("std");
+const tool_arguments_json = @import("../core/shared/tool_arguments_json.zig");
 const collections = @import("../core/shared/collections.zig");
 const observation = @import("../core/agent/runtime/observation.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
@@ -4316,7 +4317,7 @@ fn askAcpPermission(
 }
 
 fn writeValidatedToolArguments(alloc: Allocator, writer: *std.Io.Writer, arguments_json: []const u8) !void {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, tool_arguments_json.parse_options) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidToolArgumentsJson,
     };

@@ -3,8 +3,6 @@ const io_mod = @import("../../core/shared/io.zig");
 const bindings = @import("bindings.zig");
 const store_mod = @import("store.zig");
 const discovery = @import("discovery.zig");
-const catalog = @import("catalog.zig");
-const context_limits = @import("../../core/config/context_limits.zig");
 
 // Zig 0.17 removed @cImport; build.zig translates the vendored public header
 // into this module.
@@ -59,6 +57,11 @@ pub const EvalError = error{
     BindingFailed,
     ScriptError,
     Timeout,
+    /// The eval promise is still pending and no job can run, so nothing in
+    /// the sandbox can ever settle it (there are no timers, I/O, or
+    /// asynchronous tool calls). Distinct from Timeout: the script did not
+    /// spend its budget, it can never make progress.
+    Stalled,
     MemoryLimit,
     Cancelled,
 };
@@ -130,14 +133,6 @@ pub const Host = struct {
     /// Borrowed: the bridge owns it for the life of the eval.
     tool_face: []const bindings.Tool = &bindings.tools,
 
-    /// The byte budget for the tools.list() catalog, injected by the
-    /// caller when the derived surface is live and the configured limit
-    /// is not off. Null keeps the catalog whole (closed face or off).
-    catalog_budget: ?usize = null,
-    /// Where that budget came from, rendered in the notice. The caller
-    /// sets it together with catalog_budget; the default names the
-    /// compiled-in limit.
-    catalog_source: context_limits.Source = .compiled_default,
     /// The search index behind searchTools and describeTool, built from
     /// the injected schemas. The host owns the index memory; strings in
     /// it are borrowed from the schemas and live as long as they do.
@@ -293,11 +288,22 @@ pub const Host = struct {
         // the error mapping, not JS_IsException.
         while (true) {
             if (c.JS_PromiseState(ctx, value) != c.JS_PROMISE_PENDING) break;
+            if (self.cancelRequested()) return error.Cancelled;
             var job_ctx: ?*c.JSContext = null;
             const pending = c.JS_ExecutePendingJob(self.runtime.?, &job_ctx);
-            if (pending == 0) return error.Timeout;
-            if (self.cancelRequested()) return error.Cancelled;
             const now = io_mod.milliTimestamp();
+            if (pending == 0) {
+                // The eval promise is pending and no job can run, so nothing
+                // in the sandbox can settle it: there are no timers, I/O, or
+                // asynchronous tool calls. A script past its deadline timed
+                // out; one inside its budget stalled. Reporting the stall as
+                // a timeout would claim a 30-second budget was spent in 0ms.
+                if (now >= self.deadline_ms) {
+                    self.timed_out = true;
+                    return error.Timeout;
+                }
+                return error.Stalled;
+            }
             if (self.grace_deadline_ms > 0) {
                 if (now >= self.grace_deadline_ms) {
                     self.timed_out = true;
@@ -338,11 +344,20 @@ pub const Host = struct {
         // inner value passes through unchanged.
         while (c.JS_PromiseState(ctx, current) != c.JS_PROMISE_NOT_A_PROMISE) {
             while (c.JS_PromiseState(ctx, current) == c.JS_PROMISE_PENDING) {
+                if (self.cancelRequested()) return error.Cancelled;
                 var job_ctx: ?*c.JSContext = null;
                 const pending = c.JS_ExecutePendingJob(self.runtime.?, &job_ctx);
-                if (pending == 0) return error.Timeout;
-                if (self.cancelRequested()) return error.Cancelled;
                 const now = io_mod.milliTimestamp();
+                if (pending == 0) {
+                    // Same rule as the eval drain: no job and a pending
+                    // promise means the script can never settle. A script
+                    // past its deadline timed out; otherwise it stalled.
+                    if (now >= self.deadline_ms) {
+                        self.timed_out = true;
+                        return error.Timeout;
+                    }
+                    return error.Stalled;
+                }
                 if (self.grace_deadline_ms > 0) {
                     if (now >= self.grace_deadline_ms) {
                         self.timed_out = true;
@@ -543,21 +558,21 @@ pub const Host = struct {
         const shim =
             \\(function (tools, native, whitelist) {
             \\    "use strict";
-            \\    function call(name, args) {
-            \\        var line = "";
-            \\        try {
-            \\            null.x();
-            \\        } catch (e) {
-            \\            var frames = String(e.stack || "").split("\n");
-            \\            for (var i = 0; i < frames.length; i++) {
-            \\                if (frames[i].indexOf("codemode-shim") >= 0) continue;
-            \\                var m = frames[i].match(/:(\d+)(?::\d+)?\)?\s*$/);
-            \\                if (m) {
-            \\                    line = m[1];
-            \\                    break;
-            \\                }
-            \\            }
+            \\    // The engine's stack text is the only caller-position source QuickJS
+            \\    // offers. A new Error is cheaper than a thrown TypeError and leaves
+            \\    // the exception machinery alone; a changed stack format leaves line
+            \\    // empty, and every hint degrades to its generic form.
+            \\    function callerLine() {
+            \\        var frames = String(new Error().stack || "").split("\n");
+            \\        for (var i = 0; i < frames.length; i++) {
+            \\            if (frames[i].indexOf("codemode-shim") >= 0) continue;
+            \\            var m = frames[i].match(/:(\d+)(?::\d+)?\)?\s*$/);
+            \\            if (m) return m[1];
             \\        }
+            \\        return "";
+            \\    }
+            \\    function call(name, args) {
+            \\        var line = callerLine();
             \\        return native(name, args, line);
             \\    }
             \\    tools.call = call;
@@ -625,7 +640,11 @@ pub const Host = struct {
         defer c.JS_FreeCString(ctx, ptr);
         const stack = exceptionStack(self, ctx, exception);
         defer if (stack) |bytes| self.allocator.free(bytes);
-        self.last_script_error = annotatedExceptionMessage(self.allocator, ptr[0..len], stack orelse "", self.current_script, self.nested_result_seen, self.tool_face) catch null;
+        const name = exceptionField(self, ctx, exception, "name");
+        defer if (name) |bytes| self.allocator.free(bytes);
+        const message = exceptionField(self, ctx, exception, "message");
+        defer if (message) |bytes| self.allocator.free(bytes);
+        self.last_script_error = annotatedExceptionMessage(self.allocator, ptr[0..len], name orelse "", message orelse "", stack orelse "", self.current_script, self.nested_result_seen, self.tool_face) catch null;
     }
 };
 
@@ -636,6 +655,22 @@ fn exceptionStack(self: *Host, ctx: *c.JSContext, exception: c.JSValue) ?[]u8 {
     defer c.JS_FreeValue(ctx, stack_value);
     var len: usize = 0;
     const ptr = c.JS_ToCStringLen(ctx, &len, stack_value) orelse return null;
+    defer c.JS_FreeCString(ctx, ptr);
+    return self.allocator.dupe(u8, ptr[0..len]) catch null;
+}
+
+/// One string property of an exception (`name`, `message`), copied onto the
+/// host allocator. Primitive throws have no such property, so both read as
+/// empty and every classification falls back to the message text alone.
+fn exceptionField(self: *Host, ctx: *c.JSContext, exception: c.JSValue, field: []const u8) ?[]u8 {
+    if (!c.JS_IsObject(exception)) return null;
+    const atom = c.JS_NewAtomLen(ctx, field.ptr, field.len);
+    if (atom == c.JS_ATOM_NULL) return null;
+    defer c.JS_FreeAtom(ctx, atom);
+    const value = c.JS_GetProperty(ctx, exception, atom);
+    defer c.JS_FreeValue(ctx, value);
+    var len: usize = 0;
+    const ptr = c.JS_ToCStringLen(ctx, &len, value) orelse return null;
     defer c.JS_FreeCString(ctx, ptr);
     return self.allocator.dupe(u8, ptr[0..len]) catch null;
 }
@@ -682,19 +717,28 @@ fn failingLine(script: []const u8, stack: []const u8) []const u8 {
 /// the synchronous (no .then) shape of a nested tool result.
 const synchronous_result_hint = "tool results are synchronous JSON strings, not promises; use JSON.parse(r) first";
 
-fn annotatedExceptionMessage(alloc: Allocator, base: []const u8, stack: []const u8, script: []const u8, nested_result_seen: bool, face: []const bindings.Tool) ![]u8 {
+fn annotatedExceptionMessage(
+    alloc: Allocator,
+    base: []const u8,
+    name: []const u8,
+    message: []const u8,
+    stack: []const u8,
+    script: []const u8,
+    nested_result_seen: bool,
+    face: []const bindings.Tool,
+) ![]u8 {
     // No module loader is installed for the sandbox: dynamic import() rejects
     // with the engine's module text, and import.meta is module-only syntax.
     // Name the rule, so a model stops guessing at a path or a package name.
-    if (std.mem.find(u8, base, "could not load module") != null or
-        std.mem.find(u8, base, "import.meta only valid in module code") != null)
+    if (std.mem.find(u8, message, "could not load module") != null or
+        std.mem.find(u8, message, "import.meta only valid in module code") != null)
     {
         return alloc.print(
             "{s}. QuickJS sandbox: no module loader; import()/require load nothing. Reach the outside through tools.call(\"name\", args) or tools.<name>(args)",
             .{base},
         );
     }
-    if (std.mem.startsWith(u8, base, "SyntaxError:")) {
+    if (std.mem.eql(u8, name, "SyntaxError")) {
         const position = enginePosition(stack);
         // ISSUE-31 A: a residual JSON escape (backslash-quote at code token
         // level) is the dominant compile failure. The scan only runs after a
@@ -719,15 +763,15 @@ fn annotatedExceptionMessage(alloc: Allocator, base: []const u8, stack: []const 
         if (escape_leak) return alloc.print("{s}.{s}", .{ base, escape_hint });
         return alloc.dupe(u8, base);
     }
-    if (std.mem.startsWith(u8, base, "ReferenceError:") and
-        std.mem.endsWith(u8, base, " is not defined"))
+    if (std.mem.eql(u8, name, "ReferenceError") and
+        std.mem.endsWith(u8, message, " is not defined"))
     {
         return alloc.print(
             "{s}. QuickJS sandbox: no Node.js APIs (require, setTimeout, process); tools go through tools.call(\"name\", args) or tools.<name>(args)",
             .{base},
         );
     }
-    if (std.mem.eql(u8, base, "TypeError: not a function")) {
+    if (std.mem.eql(u8, name, "TypeError") and std.mem.eql(u8, message, "not a function")) {
         const line = failingLine(script, stack);
         // ISSUE-43: a global written as tools.X gets the directed line; the
         // generic tools.call advice would send it to an unknown tool. The
@@ -769,8 +813,9 @@ fn annotatedExceptionMessage(alloc: Allocator, base: []const u8, stack: []const 
     // ISSUE-39: reading a field on a nested result (a JSON string) fails
     // with "of undefined"; the flag keeps ordinary undefined bugs quiet.
     if (nested_result_seen and
-        std.mem.startsWith(u8, base, "TypeError: cannot read property '") and
-        std.mem.endsWith(u8, base, " of undefined"))
+        std.mem.eql(u8, name, "TypeError") and
+        std.mem.startsWith(u8, message, "cannot read property '") and
+        std.mem.endsWith(u8, message, " of undefined"))
     {
         return alloc.print("{s}. {s}", .{ base, synchronous_result_hint });
     }
@@ -977,63 +1022,21 @@ fn toolsListCallback(ctx: ?*c.JSContext, _: c.JSValue, _: c_int, _: [*c]c.JSValu
     const host: *Host = @ptrCast(@alignCast(c.JS_GetContextOpaque(context) orelse return js_exception));
     const schemas = host.tool_schemas orelse &.{};
 
-    // The budget path is a pure listing filter: it decides which schemas
-    // this array presents. The whitelist, the named functions, and the
-    // tools.call admission are untouched, so a dropped tool stays callable
-    // and searchable (see the read-only tests in bindings_tests.zig).
-    var selection: ?catalog.Selection = null;
-    var selection_arena_state = std.heap.ArenaAllocator.init(host.allocator);
-    defer selection_arena_state.deinit();
-    if (host.catalog_budget) |budget| {
-        selection = catalog.select(selection_arena_state.allocator(), schemas, budget) catch |err| switch (err) {
-            error.OutOfMemory => return c.JS_ThrowOutOfMemory(context),
-        };
-    }
-
     const array = c.JS_NewArray(context);
     if (c.JS_IsException(array)) return array;
-
-    if (selection) |sel| {
-        for (sel.indexes, 0..) |schema_index, position| {
-            if (appendListEntry(context, array, position, schemas[schema_index]) != 0) {
-                c.JS_FreeValue(context, array);
-                return js_exception;
-            }
-        }
-    } else {
-        for (schemas, 0..) |tool_schema, index| {
-            if (appendListEntry(context, array, index, tool_schema) != 0) {
-                c.JS_FreeValue(context, array);
-                return js_exception;
-            }
-        }
-    }
-
-    // omitted and hint are own properties on the array, invisible to
-    // for..of, map, indexing, and JSON round trips, so scripts written
-    // against the whole-face shape keep working unchanged.
-    if (selection) |sel| {
-        if (sel.triggered) {
-            if (host.catalog_budget) |budget| {
-                if (appendCatalogNotice(
-                    context,
-                    array,
-                    selection_arena_state.allocator(),
-                    sel,
-                    budget,
-                    host.catalog_source,
-                ) != 0) {
-                    c.JS_FreeValue(context, array);
-                    return js_exception;
-                }
-            }
+    for (schemas, 0..) |tool_schema, index| {
+        if (appendListEntry(context, array, index, tool_schema) != 0) {
+            c.JS_FreeValue(context, array);
+            return js_exception;
         }
     }
     return array;
 }
 
 /// Parses one schema, extracts description and inputSchema, and returns
-/// the {name, description, parameters} entry, or an exception value.
+/// the {name, description, parameters, result} entry, or an exception value.
+/// `result` appears only when the tool declares a shape out loud (see
+/// results.zig); without it the call resolves to the tool's text output.
 fn buildListEntry(context: *c.JSContext, tool_schema: bindings.ToolSchema) c.JSValue {
     const parsed = c.JS_ParseJSON(context, tool_schema.schema_json.ptr, tool_schema.schema_json.len, "<codemode schema>");
     if (c.JS_IsException(parsed)) return parsed;
@@ -1063,8 +1066,7 @@ fn buildListEntry(context: *c.JSContext, tool_schema: bindings.ToolSchema) c.JSV
         return name;
     }
     // From here each JS_SetPropertyStr failure frees every value not yet
-    // stored, matching the cleanup pattern this callback had before the
-    // catalog budget split the loop into helpers.
+    // stored, matching the cleanup pattern this callback has always used.
     if (c.JS_SetPropertyStr(context, entry, "name", name) < 0) {
         c.JS_FreeValue(context, entry);
         c.JS_FreeValue(context, description);
@@ -1080,6 +1082,20 @@ fn buildListEntry(context: *c.JSContext, tool_schema: bindings.ToolSchema) c.JSV
         c.JS_FreeValue(context, entry);
         return js_exception;
     }
+    // The result sentence is what a call resolves to. It rides beside the
+    // input schema so a script reads the shape before writing the call,
+    // instead of learning it from a failed parse.
+    if (tool_schema.result) |result| {
+        const result_value = c.JS_NewStringLen(context, result.ptr, result.len);
+        if (c.JS_IsException(result_value)) {
+            c.JS_FreeValue(context, entry);
+            return result_value;
+        }
+        if (c.JS_SetPropertyStr(context, entry, "result", result_value) < 0) {
+            c.JS_FreeValue(context, entry);
+            return js_exception;
+        }
+    }
     return entry;
 }
 
@@ -1093,74 +1109,6 @@ fn appendListEntry(context: *c.JSContext, array: c.JSValue, position: usize, too
     // so it is freed here like every value the writes rejected.
     if (c.JS_SetPropertyUint32(context, array, @intCast(position), entry) < 0) {
         c.JS_FreeValue(context, entry);
-        return -1;
-    }
-    return 0;
-}
-
-/// Attaches the omitted list and the discovery hint to a triggered
-/// catalog array. Returns 0 on success; on failure every value it still
-/// owns is freed and -1 is returned.
-fn appendCatalogNotice(
-    context: *c.JSContext,
-    array: c.JSValue,
-    alloc: Allocator,
-    selection: catalog.Selection,
-    budget: usize,
-    source: context_limits.Source,
-) c_int {
-    const omitted = c.JS_NewArray(context);
-    if (c.JS_IsException(omitted)) return -1;
-    for (selection.omitted, 0..) |omitted_entry, index| {
-        const item = c.JS_NewObject(context);
-        if (c.JS_IsException(item)) {
-            c.JS_FreeValue(context, omitted);
-            return -1;
-        }
-        const name = c.JS_NewStringLen(context, omitted_entry.name.ptr, omitted_entry.name.len);
-        if (c.JS_IsException(name)) {
-            c.JS_FreeValue(context, item);
-            c.JS_FreeValue(context, omitted);
-            return -1;
-        }
-        if (c.JS_SetPropertyStr(context, item, "name", name) < 0) {
-            c.JS_FreeValue(context, item);
-            c.JS_FreeValue(context, omitted);
-            return -1;
-        }
-        const bytes = c.JS_NewInt64(context, @intCast(omitted_entry.bytes));
-        if (c.JS_SetPropertyStr(context, item, "bytes", bytes) < 0) {
-            c.JS_FreeValue(context, item);
-            c.JS_FreeValue(context, omitted);
-            return -1;
-        }
-        const oversized = c.JS_NewBool(context, omitted_entry.oversized);
-        if (c.JS_SetPropertyStr(context, item, "oversized", oversized) < 0) {
-            c.JS_FreeValue(context, item);
-            c.JS_FreeValue(context, omitted);
-            return -1;
-        }
-        if (c.JS_SetPropertyUint32(context, omitted, @intCast(index), item) < 0) {
-            c.JS_FreeValue(context, item);
-            c.JS_FreeValue(context, omitted);
-            return -1;
-        }
-    }
-    if (c.JS_SetPropertyStr(context, array, "omitted", omitted) < 0) {
-        c.JS_FreeValue(context, omitted);
-        return -1;
-    }
-    // The notice renders into the selection arena: the byte string lives
-    // only as long as the JS_NewStringLen copy below needs it.
-    const clause = alloc.print(discovery.catalog_budget_clause, .{
-        selection.observed_bytes,
-        budget,
-        source.label(),
-    }) catch return -1;
-    const hint_text = alloc.print("{s}{s}", .{ discovery.catalog_hint, clause }) catch return -1;
-    const hint = c.JS_NewStringLen(context, hint_text.ptr, hint_text.len);
-    if (c.JS_IsException(hint)) return -1;
-    if (c.JS_SetPropertyStr(context, array, "hint", hint) < 0) {
         return -1;
     }
     return 0;
@@ -1273,8 +1221,8 @@ fn describeToolCallback(ctx: ?*c.JSContext, _: c.JSValue, argc: c_int, argv: [*c
             break;
         }
     }
-    // The lookup covers the whole injected face, not the budgeted
-    // listing, so a tool the catalog dropped still describes fully.
+    // The lookup covers the whole injected face, so every callable tool
+    // describes fully.
     const tool_schema = found orelse return throwUnknownTool(context, host, name);
     return buildListEntry(context, tool_schema);
 }
@@ -1595,6 +1543,8 @@ test "codemode module errors name the missing module loader" {
     const first = try annotatedExceptionMessage(
         std.testing.allocator,
         "ReferenceError: could not load module 'left-pad'",
+        "ReferenceError",
+        "could not load module 'left-pad'",
         "",
         "await import('left-pad');",
         false,
@@ -1607,6 +1557,8 @@ test "codemode module errors name the missing module loader" {
     const second = try annotatedExceptionMessage(
         std.testing.allocator,
         "SyntaxError: import.meta only valid in module code",
+        "SyntaxError",
+        "import.meta only valid in module code",
         "",
         "import.meta;",
         false,
@@ -1849,7 +1801,6 @@ test {
     // test build.
     _ = @import("bindings_tests.zig");
     _ = @import("store.zig");
-    _ = @import("catalog.zig");
     _ = @import("discovery.zig");
     _ = @import("sandbox.zig");
 }
@@ -1983,16 +1934,31 @@ test "codemode inner drain loop grace lets a returned promise finish past budget
     try std.testing.expect(host.grace_deadline_ms > 0);
 }
 
-test "codemode first loop grace still times out a truly stalled promise" {
+test "a stalled promise past its deadline is a timeout" {
     var host = Host.init(std.testing.allocator, .{ .timeout_ms = 120 });
     defer host.deinit();
-    // Burn into grace, then hand back a promise that can never settle: with
-    // no pending jobs grace must not wash a real stall into a wait.
+    // Burn past the budget, then hand back a promise that can never settle:
+    // the deadline is the honest classification once it has passed.
     try std.testing.expectError(error.Timeout, host.eval(burn_chain ++
         \\async function stall(){for(var i=0;i<6;i++){burn(25);await Promise.resolve();}return new Promise(function(){});}
         \\await stall();
     ));
     try std.testing.expect(host.grace_deadline_ms > 0);
+}
+
+test "a promise that can never settle stalls instead of timing out" {
+    var host = Host.init(std.testing.allocator, .{ .timeout_ms = 30_000 });
+    defer host.deinit();
+    const start = io_mod.milliTimestamp();
+    // The eval promise is pending and no job can run: nothing in the
+    // sandbox can settle it (no timers, I/O, or asynchronous tool calls).
+    // Reporting Timeout here would claim a 30-second budget was spent in
+    // zero milliseconds.
+    try std.testing.expectError(error.Stalled, host.eval("await new Promise(function(){});"));
+    try std.testing.expect(io_mod.milliTimestamp() - start < 1_000);
+
+    // The completion-value path (the inner drain) obeys the same rule.
+    try std.testing.expectError(error.Stalled, host.eval("new Promise(function(){});"));
 }
 
 test "codemode first loop grace rejection is ScriptError not Timeout" {

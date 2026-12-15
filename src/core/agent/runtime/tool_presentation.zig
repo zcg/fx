@@ -1,4 +1,5 @@
 const std = @import("std");
+const tool_arguments_json = @import("../../shared/tool_arguments_json.zig");
 const fmt_rt = @import("../../shared/fmt_rt.zig");
 const collections = @import("../../shared/collections.zig");
 const toolbox = @import("../../tooling/toolbox.zig");
@@ -1440,7 +1441,7 @@ fn isShellWaitCall(call: ToolCall) Allocator.Error!bool {
         std.json.Value,
         tool_dispatch.presentation_scratch_allocator,
         call.arguments_json,
-        .{},
+        tool_arguments_json.parse_options,
     ) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => false,

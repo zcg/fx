@@ -138,10 +138,6 @@ pub const StartupState = struct {
     sandbox_execution: bool = false,
     /// `experimental.monitor`: offer the monitor tool.
     monitor: bool = false,
-    /// Codemode is part of fx, not a switch: the tool is always offered.
-    codemode: bool = true,
-    /// Codemode scripts always see the registry-derived tool surface.
-    codemode_derived_surface: bool = true,
     /// Resolved `sandbox_team` slug from the profile; empty when unset or rejected.
     sandbox_team: []u8 = &.{},
     /// Resolved `sandbox_project` name from the profile; empty when unset or rejected.
@@ -922,8 +918,6 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     state.workspace_capture = settings.experimental_workspace_capture orelse false;
     state.sandbox_execution = settings.experimental_sandbox_execution orelse false;
     state.monitor = settings.experimental_monitor orelse false;
-    state.codemode = true;
-    state.codemode_derived_surface = true;
     state.sandbox_team = try alloc.dupe(u8, settings.sandbox_team orelse "");
     state.sandbox_project = try alloc.dupe(u8, settings.sandbox_project orelse "");
     state.notification_attention_required = sound_on_override orelse settings.notification_attention_required orelse notification_sound.default_enabled;

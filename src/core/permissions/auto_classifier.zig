@@ -10,6 +10,7 @@ const model_capabilities = @import("../config/model_capabilities.zig");
 const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const io_mod = @import("../shared/io.zig");
 const json_decode = @import("../shared/json_decode.zig");
+const tool_arguments_json = @import("../shared/tool_arguments_json.zig");
 const model_provider = @import("../config/model_provider.zig");
 const permissions = @import("permissions.zig");
 const review_record = @import("review_record.zig");
@@ -1401,7 +1402,7 @@ pub const StoredReads = struct {
         if (!self.canRead()) return read_limit_text;
         self.reads += 1;
         const Args = struct { handle: []const u8, start_byte: ?usize = null, byte_count: ?usize = null, query: ?[]const u8 = null };
-        const args = json_decode.parseFromSliceLeaky(Args, arena, call.arguments_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        const args = json_decode.parseFromSliceLeaky(Args, arena, call.arguments_json, .{ .ignore_unknown_fields = true, .duplicate_field_behavior = tool_arguments_json.parse_options.duplicate_field_behavior }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return "read_prior_result needs a handle, and start_byte or query.",
         };

@@ -1,9 +1,10 @@
 const std = @import("std");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const json_depth = @import("../shared/json_depth.zig");
+const tool_arguments_json = @import("../shared/tool_arguments_json.zig");
 
 pub fn parseToolArgsObject(alloc: std.mem.Allocator, args_json: []const u8) !std.json.ObjectMap {
-    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, args_json, .{});
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, args_json, tool_arguments_json.parse_options);
     // The returned object map is backed by the parse allocation; callers should
     // use an arena or allocator lifetime that outlives all borrowed values.
     if (parsed.value != .object) return error.InvalidToolArguments;
@@ -43,7 +44,7 @@ fn normalizeCompositeValue(
         std.json.Value,
         alloc,
         value.string,
-        .{ .allocate = .alloc_always },
+        .{ .allocate = .alloc_always, .duplicate_field_behavior = tool_arguments_json.parse_options.duplicate_field_behavior },
     );
     if (std.meta.activeTag(decoded) != kind) return error.InvalidCompositeArgument;
     value.* = decoded;
@@ -137,7 +138,7 @@ pub const ArgsDecoder = struct {
     /// The tree is allocated in `scratch`. A parse error reads as invalid JSON;
     /// running out of memory is error.OutOfMemory.
     pub fn parse(self: *ArgsDecoder, args_json: []const u8) Error!std.json.Parsed(std.json.Value) {
-        var parsed = std.json.parseFromSlice(std.json.Value, self.scratch, args_json, .{}) catch |err| switch (err) {
+        var parsed = std.json.parseFromSlice(std.json.Value, self.scratch, args_json, tool_arguments_json.parse_options) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return self.fail("{s} arguments must be valid JSON", .{self.tool}),
         };

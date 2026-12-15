@@ -6,6 +6,7 @@ const recovery = @import("../recovery/recovery.zig");
 const quiet_notice = @import("../execution/quiet_notice.zig");
 const json_decode = @import("json_decode.zig");
 const json_depth = @import("json_depth.zig");
+const tool_arguments_json = @import("tool_arguments_json.zig");
 const tls_roots = @import("tls_roots.zig");
 
 pub const Layout = struct {
@@ -1062,7 +1063,7 @@ pub const ToolArgumentIntegrity = enum {
     ) std.mem.Allocator.Error!ToolArgumentIntegrity {
         // Deeper arguments cannot be stringified into a session or an ACP frame, so they fail as invalid JSON, before the parse.
         if (json_depth.exceedsDepth(serialized, json_depth.stringify_max_depth)) return .malformed_json;
-        var parsed = std.json.parseFromSlice(std.json.Value, alloc, serialized, .{}) catch |err| switch (err) {
+        var parsed = std.json.parseFromSlice(std.json.Value, alloc, serialized, tool_arguments_json.parse_options) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return .malformed_json,
         };
@@ -1103,8 +1104,12 @@ pub const ToolArgumentDiagnostic = struct {
         truncated,
         /// The scanner rejected the input at `error_offset`.
         syntax_error,
-        /// The syntax was complete, but the parsed value was refused, such as
-        /// an object that repeats a key.
+        /// The syntax was complete, but the value nests objects and arrays
+        /// deeper than fx can save.
+        too_deep,
+        /// A complete value fx still refuses to read. The policy keeps a
+        /// repeated key as its last value, so this names anything else the
+        /// parser cannot accept; it is not a repeated key.
         rejected_value,
     };
 
@@ -1136,7 +1141,7 @@ pub const ToolArgumentDiagnostic = struct {
                 },
             };
             if (token == .end_of_document) return .{
-                .failure = .rejected_value,
+                .failure = if (json_depth.exceedsDepth(raw, json_depth.stringify_max_depth)) .too_deep else .rejected_value,
                 .input_bytes = raw.len,
                 .error_offset = null,
             };
@@ -4706,11 +4711,10 @@ test "ToolArgumentIntegrity accepts complete serialized JSON roots" {
     }
 }
 
-test "ToolArgumentIntegrity rejects malformed trailing and duplicate-key JSON" {
+test "ToolArgumentIntegrity rejects malformed trailing JSON" {
     const cases = [_][]const u8{
         "{]",
         "{} trailing",
-        "{\"depth\":1,\"depth\":2}",
     };
 
     for (cases) |serialized| {
@@ -4719,6 +4723,16 @@ test "ToolArgumentIntegrity rejects malformed trailing and duplicate-key JSON" {
             try ToolArgumentIntegrity.classifySerialized(std.testing.allocator, serialized),
         );
     }
+}
+
+test "a repeated key is valid tool arguments, read as its last value" {
+    try std.testing.expectEqual(
+        ToolArgumentIntegrity.valid,
+        try ToolArgumentIntegrity.classifySerialized(std.testing.allocator, "{\"depth\":1,\"depth\":2}"),
+    );
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"depth\":1,\"depth\":2}", tool_arguments_json.parse_options);
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(i64, 2), parsed.value.object.get("depth").?.integer);
 }
 
 test "ToolArgumentIntegrity preserves parser allocation failure" {
@@ -4749,10 +4763,10 @@ test "tool argument diagnostic locates truncated, syntax, and rejected input" {
         try ToolArgumentDiagnostic.diagnose(alloc, trailing),
     );
 
-    const repeated = "{\"path\":\"a\",\"path\":\"b\"}";
+    const deep = "{\"a\":" ++ text_utils.repeat("[", 256) ++ text_utils.repeat("]", 256) ++ "}";
     try std.testing.expectEqual(
-        ToolArgumentDiagnostic{ .failure = .rejected_value, .input_bytes = repeated.len, .error_offset = null },
-        try ToolArgumentDiagnostic.diagnose(alloc, repeated),
+        ToolArgumentDiagnostic{ .failure = .too_deep, .input_bytes = deep.len, .error_offset = null },
+        try ToolArgumentDiagnostic.diagnose(alloc, deep),
     );
 
     try std.testing.expectEqual(
@@ -4808,7 +4822,7 @@ fn fuzzToolArgumentDiagnostic(_: void, smith: *std.testing.Smith) anyerror!void 
     const diagnostic = try ToolArgumentDiagnostic.diagnose(std.testing.allocator, input);
     try std.testing.expectEqual(input.len, diagnostic.input_bytes);
     if (diagnostic.error_offset) |offset| try std.testing.expect(offset <= input.len);
-    try std.testing.expectEqual(diagnostic.failure == .rejected_value, diagnostic.error_offset == null);
+    try std.testing.expectEqual(diagnostic.failure == .rejected_value or diagnostic.failure == .too_deep, diagnostic.error_offset == null);
 }
 
 test "fuzz tool argument diagnostic" {

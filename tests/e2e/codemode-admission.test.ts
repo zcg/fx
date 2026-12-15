@@ -152,15 +152,11 @@ function toolResultText(
   return content as string;
 }
 
-// A codemode result that made nested calls now carries the nested call
-// summary at the head of its output (ISSUE-11). Tests that parse the
-// script's own JSON envelope strip that summary block first: everything
-// after the blank line that follows the summary record lines.
-function stripNestedCallSummary(text: string): string {
-  const title = "Nested tool calls (not undone):";
-  if (!text.startsWith(title)) return text;
-  const separator = text.indexOf("\n\n", title.length);
-  return separator === -1 ? "" : text.slice(separator + 2);
+// A codemode result is the script's own output. Nested calls are UI detail
+// (ToolDetailPayload), so tests that parse the script's JSON envelope read
+// the result body directly.
+function codemodeResultText(text: string): string {
+  return text.trim();
 }
 
 function normalizeReviewBody(body: string, callId: string): string {
@@ -422,8 +418,8 @@ test("timeout failure body carries the completed nested command's output with he
     expect(body).toContain("HEAD-SENT-23b");
     expect(body).toContain("TAIL-SENT-23b");
     expect(body).toContain(" bytes omitted]...");
-    // The nested call summary still lists the completed exit.
-    expect(body).toContain("- run_command: ok (");
+    // The excerpt names the completed call; nested calls are UI detail now.
+    expect(body).not.toContain("Nested tool calls");
   } finally {
     rmSync(root.workspace, { recursive: true, force: true });
   }
@@ -501,7 +497,7 @@ test("nested tools.call accepts a bare string argument", async () => {
   }
 }, 90000);
 
-test("a failed script keeps partial output and nested call summary", async () => {
+test("a failed script keeps its partial output", async () => {
   const root = createIsolatedRoot();
   writeFileSync(join(root.workspace, "notes.txt"), "alpha notes");
   const script = `const notes = await tools.call("read_file", { path: "notes.txt" });
@@ -532,21 +528,16 @@ throw new Error("boom");`;
     expect(output.value).toContain("boom");
     expect(output.value).toContain("reached the read step");
     expect(output.value).toContain("side effect logged");
-    expect(output.value).toContain("read_file: ok");
+    expect(output.value).not.toContain("Nested tool calls");
   } finally {
     rmSync(root.workspace, { recursive: true, force: true });
   }
 });
 
-// Plan v2 group 10: a successful script that makes nested calls reports
-// them at the head of the model-visible result (plan v2 section 3). With
-// --no-save there is no session result store, so the 20KiB text is cut to
-// the 64KiB model head cap rather than externalized; the summary sits at
-// the head either way and stays visible. The true externalization path is
-// pinned by the codemode_tool layer test (plan v2 group 9). The second
-// read misses on purpose and returns a failure status without throwing,
-// so the summary must record .failure for it (review F2).
-test("a successful script reports the nested call summary at the head", async () => {
+// A successful script's model-visible result is its own output only. The
+// nested calls ride in the ToolDetailPayload, so a large script output is
+// not padded by UI rows and stays within the model head cap.
+test("a successful script reports only its own output", async () => {
   const root = createIsolatedRoot();
   writeFileSync(join(root.workspace, "notes.txt"), "alpha notes");
   const script = `const notes = await tools.call("read_file", { path: "notes.txt" });
@@ -572,16 +563,34 @@ text("padding " + "x".repeat(20000));
     expect(toolResult).toBeDefined();
     const output = toolResult!.output as { type: string; value: string };
     expect(output.type).toBe("text");
-    // The head summary survives the 64KiB model head cap.
-    expect(output.value).toContain("Nested tool calls (not undone):");
-    expect(output.value).toContain("- read_file: ok (");
-    expect(output.value).toContain("ms)");
-    // A returned failure records as failure, not ok (review F2).
-    expect(output.value).toContain("- read_file: failure (");
+    // The body is the script's output; the calls are UI detail, not text.
+    expect(output.value).not.toContain("Nested tool calls");
+    expect(output.value).toContain("padding ");
   } finally {
     rmSync(root.workspace, { recursive: true, force: true });
   }
 });
+
+test("run_script shell runs an inline command through the platform shell", async () => {
+  const root = createIsolatedRoot();
+  const script = 'const r = await tools.call("run_script", { language: "shell", code: "echo RUN_SCRIPT_SHELL_OK" });\ntext(r);';
+  const gateway = startGateway([
+    fakeGatewayToolCall("run-script-shell-1", "codemode", { script }),
+    fakeGatewayFinalText("RUN_SCRIPT_SHELL_DONE"),
+  ]);
+  try {
+    const result = await runFx(
+      ["ask", "--quiet", "--json", "--yolo", "--no-save", "Probe run_script shell."],
+      { cwd: root.workspace, env: gatewayEnv(root, gateway), timeoutMs: TIMEOUT },
+    );
+    expect(result.code, "stderr: " + result.stderr.slice(0, 400)).toBe(0);
+    const body = toolResultText(gateway.requests[1]!.body, "run-script-shell-1");
+    expect(body).toContain("RUN_SCRIPT_SHELL_OK");
+    expect(body).toContain('"exit_code":0');
+  } finally {
+    rmSync(root.workspace, { recursive: true, force: true });
+  }
+}, TIMEOUT);
 
 test("run_script python runs through the configured codemode_python interpreter", async () => {
   const root = createIsolatedRoot();
@@ -708,7 +717,7 @@ describe("codemode nested admission parity", () => {
         toolResultText(directGateway.requests[1]!.body, "parity-direct-call"),
       ) as { exit_code?: number; output_delta?: string };
       const codemodeOuter = JSON.parse(
-        stripNestedCallSummary(
+        codemodeResultText(
           toolResultText(codemodeGateway.requests[1]!.body, "parity-bridge-call"),
         ).trim(),
       ) as { exit_code?: number; output?: string; truncated?: boolean };
@@ -845,7 +854,7 @@ describe("codemode nested admission parity", () => {
       ) as { error?: { reason?: string } };
       expect(directDenial.error?.reason).toBe("review_caution");
       const codemodeDenial = JSON.parse(
-        stripNestedCallSummary(
+        codemodeResultText(
           toolResultText(codemodeGateway.requests[1]!.body, "parity-bridge-call"),
         ).trim(),
       ) as { denied?: boolean; reason?: string };
@@ -876,7 +885,7 @@ test("run_script python captures stdout and reports non-zero exit", async () => 
       { cwd: root.workspace, env: gatewayEnv(root, gateway), timeoutMs: TIMEOUT },
     );
     expect(result.code, "stderr: " + result.stderr.slice(0, 400)).toBe(0);
-    const body = stripNestedCallSummary(
+    const body = codemodeResultText(
       toolResultText(gateway.requests[1]!.body, "run-script-1"),
     );
     const report = JSON.parse(body) as {
@@ -912,7 +921,7 @@ test("run_script forwards a workspace file through CTX_FILE", async () => {
       { cwd: root.workspace, env: gatewayEnv(root, gateway), timeoutMs: TIMEOUT },
     );
     expect(result.code, "stderr: " + result.stderr.slice(0, 400)).toBe(0);
-    const body = stripNestedCallSummary(
+    const body = codemodeResultText(
       toolResultText(gateway.requests[1]!.body, "ctx-file-1"),
     );
     expect(body).toContain("ctx-file-payload-914");
@@ -998,7 +1007,7 @@ test("run_script is listed on the permanent derived surface", async () => {
       { cwd: root.workspace, env: gatewayEnv(root, gateway), timeoutMs: TIMEOUT },
     );
     expect(result.code, "stderr: " + result.stderr.slice(0, 400)).toBe(0);
-    const body = stripNestedCallSummary(
+    const body = codemodeResultText(
       toolResultText(gateway.requests[1]!.body, "gate-closed-1"),
     );
     const report = JSON.parse(body) as { names: string };
@@ -1040,7 +1049,7 @@ test("run_script is listed with its schema on the derived surface", async () => 
       { cwd: root.workspace, env: gatewayEnv(root, gateway), timeoutMs: TIMEOUT },
     );
     expect(result.code, "stderr: " + result.stderr.slice(0, 400)).toBe(0);
-    const body = stripNestedCallSummary(
+    const body = codemodeResultText(
       toolResultText(gateway.requests[1]!.body, "derived-list-1"),
     );
     const report = JSON.parse(body) as {
@@ -1064,10 +1073,13 @@ test("tools.list exposes parsed schema objects inside scripts", async () => {
         script:
           "var list = tools.list();" +
           "\nvar glob = list.find(t => t.name === 'glob_files');" +
+          "\nvar cmd = list.find(t => t.name === 'run_command');" +
           "\ntext(JSON.stringify({names: list.map(t => t.name).join(',')," +
           " kind: typeof glob.parameters," +
           " pattern: glob.parameters.properties.pattern.type," +
-          " required: glob.parameters.required[0]}));",
+          " required: glob.parameters.required[0]," +
+          " result_kind: typeof cmd.result," +
+          " result_delta: cmd.result.indexOf('output_delta') >= 0}));",
       }),
       fakeGatewayFinalText("SCHEMA_PROBE_DONE"),
     ]);
@@ -1105,6 +1117,11 @@ test("tools.list exposes parsed schema objects inside scripts", async () => {
     expect(report.kind).toBe("object");
     expect(report.pattern).toBe("string");
     expect(report.required).toBe("pattern");
+    // The result shape rides beside the input schema: a script learns that
+    // run_command resolves to the shell envelope, and where the command
+    // text lives, without parsing a failed call first.
+    expect(report.result_kind).toBe("string");
+    expect(report.result_delta).toBe(true);
   }, TIMEOUT);
 
 test(
@@ -1171,7 +1188,7 @@ test(
       expect(result.code, result.stderr.slice(0, 400)).toBe(0);
       expect(readFileSync(target, "utf8")).toBe("alpha\n");
       const denial = JSON.parse(
-        stripNestedCallSummary(
+        codemodeResultText(
           toolResultText(gateway.requests[1]!.body, "surface-edit-1"),
         ).trim(),
       ) as { denied?: boolean; reason?: string };
@@ -1217,7 +1234,7 @@ stderr: \${result.stderr}`,
       // the write is denied by admission and never touches the workspace.
       expect(existsSync(target)).toBe(false);
       const denial = JSON.parse(
-        stripNestedCallSummary(
+        codemodeResultText(
           toolResultText(gateway.requests[1]!.body, "surface-write-1"),
         ).trim(),
       ) as { denied?: boolean; reason?: string };
@@ -1457,6 +1474,30 @@ describe("codemode script mistake feedback", () => {
         "SyntaxError: return not in a function (codemode.js:2:1). " +
           "top-level return is not allowed; use text() or make the last expression the result",
       );
+    } finally {
+      rmSync(root.workspace, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  test("a promise that can never settle reports a stall, not a timeout", async () => {
+    const root = createIsolatedRoot();
+    const gateway = startGateway([
+      fakeGatewayToolCall("stall-1", "codemode", {
+        script: "await new Promise(function(){});",
+      }),
+      fakeGatewayFinalText("STALL_DONE"),
+    ]);
+    try {
+      const result = await runFx(
+        ["ask", "--quiet", "--json", "--yolo", "--no-save", "Await a promise that never settles."],
+        { cwd: root.workspace, env: gatewayEnv(root, gateway), timeoutMs: TIMEOUT },
+      );
+      expect(result.code, "stderr: " + result.stderr.slice(0, 400)).toBe(0);
+      // The sandbox has no timers or I/O, so the promise can never settle.
+      // Naming it a timeout would claim the 30s budget was spent in 0ms.
+      const body = toolResultText(gateway.requests[1]!.body, "stall-1", "error-text");
+      expect(body).toContain("codemode script stalled");
+      expect(body).not.toContain("Timeout after");
     } finally {
       rmSync(root.workspace, { recursive: true, force: true });
     }

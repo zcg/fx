@@ -219,7 +219,7 @@ test "entries follow precedence and flatten nested values" {
 test "secret experimental children load but are not listed" {
     const alloc = std.testing.allocator;
     var profile = try parseForTest(
-        \\{"experimental":{"hooks":true,"google":true,"mods":true,"codemode":false,"codemode_derived_surface":true}}
+        \\{"experimental":{"hooks":true,"google":true,"mods":true}}
     );
     defer profile.deinit();
     var entries = try collect(alloc, .{ .profile = profile.value, .workspace_root = "/w" }, .all);

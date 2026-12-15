@@ -1,4 +1,5 @@
 const std = @import("std");
+const tool_arguments_json = @import("../shared/tool_arguments_json.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const context_contract = @import("../workspace/context_contract.zig");
 const io_mod = @import("../shared/io.zig");
@@ -383,7 +384,7 @@ fn isCapturedCommandCall(
         const named = classify(alloc, call.arguments_json) orelse return false;
         return std.mem.eql(u8, named, expected_action);
     }
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, call.arguments_json, .{}) catch |err| switch (err) {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, call.arguments_json, tool_arguments_json.parse_options) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };

@@ -1,4 +1,5 @@
 const std = @import("std");
+const tool_arguments_json = @import("../../shared/tool_arguments_json.zig");
 const sort_utils = @import("../../shared/sort_utils.zig");
 const toolbox = @import("../../tooling/toolbox.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
@@ -1251,7 +1252,7 @@ fn projected_read_tool_result_arguments(
         std.json.Value,
         alloc,
         arguments_json,
-        .{},
+        tool_arguments_json.parse_options,
     ) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => null,
@@ -1308,7 +1309,7 @@ fn legacyTerminalAction(arguments_json: []const u8) ?[]const u8 {
         std.json.Value,
         std.heap.page_allocator,
         arguments_json,
-        .{},
+        tool_arguments_json.parse_options,
     ) catch return null;
     defer parsed.deinit();
     if (parsed.value != .object) return null;
@@ -1341,7 +1342,7 @@ fn projectLegacyTerminalExecArguments(
         std.json.Value,
         alloc,
         arguments_json,
-        .{},
+        tool_arguments_json.parse_options,
     ) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => null,
@@ -1667,7 +1668,7 @@ fn legacy_subagent_action(arguments_json: []const u8) ?[]const u8 {
         std.json.Value,
         std.heap.page_allocator,
         arguments_json,
-        .{},
+        tool_arguments_json.parse_options,
     ) catch return null;
     defer parsed.deinit();
     if (parsed.value != .object) return null;
@@ -2126,7 +2127,7 @@ fn normalized_terminal_request_arguments(
     infer_action: ?tool_dispatch.InferActionFn,
     classify_action: ?tool_dispatch.ClassifyActionFn,
 ) Allocator.Error!?[]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, tool_arguments_json.parse_options) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -2239,7 +2240,7 @@ fn normalized_subagent_request_arguments(
     arguments_json: []const u8,
     any_text_action: bool,
 ) Allocator.Error!?[]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, tool_arguments_json.parse_options) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -2270,7 +2271,7 @@ fn agentShellWriteLeaseSessionId(
         std.json.Value,
         alloc,
         call.arguments_json,
-        .{},
+        tool_arguments_json.parse_options,
     ) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidTerminalLeaseTrackingInput,

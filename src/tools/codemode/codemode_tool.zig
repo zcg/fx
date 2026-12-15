@@ -1,6 +1,8 @@
+//! Work-item IDs (ISSUE-n, T-n, Fn) in this file are defined in design.md.
 const std = @import("std");
 const sandbox_mod = @import("sandbox.zig");
 const bridge = @import("bridge.zig");
+const state_mod = @import("state.zig");
 const host_mod = @import("host.zig");
 const sort_utils = @import("../../core/shared/sort_utils.zig");
 const io_mod = @import("../../core/shared/io.zig");
@@ -12,29 +14,28 @@ const result_store = @import("../../core/session/result_store.zig");
 const session_child_store = @import("../../core/session/session_child_store.zig");
 const shared_testing = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
-const context_limits = @import("../../core/config/context_limits.zig");
 
 const Allocator = std.mem.Allocator;
 
 /// The stable read view of one recorded nested call, re-exported for the
 /// surfaces that render codemode's nested activity. See
-/// `tool_runtime.NestedCallSnapshot`: every slice borrows the state's fixed
+/// `state_mod.NestedCallSnapshot`: every slice borrows the state's fixed
 /// buffers or a static name, so a consumer reads them while the tool call
 /// owning the state is still alive.
-pub const NestedCallSnapshot = tool_runtime.NestedCallSnapshot;
+pub const NestedCallSnapshot = state_mod.NestedCallSnapshot;
 
 /// The fixed cap on recorded nested calls per codemode call.
-pub const max_nested_call_records = tool_runtime.max_nested_call_records;
+pub const max_nested_call_records = state_mod.max_nested_call_records;
 
-/// The label a UI card shows for one recorded outcome: the model summary's
-/// words, except that a failed call reads as "error" instead of "failure".
-pub const nestedOutcomeDisplayLabel = tool_runtime.nestedOutcomeDisplayLabel;
+/// The label a UI card shows for one recorded outcome: the card's words,
+/// except that a failed call reads as "error" instead of "failure".
+pub const nestedOutcomeDisplayLabel = state_mod.nestedOutcomeDisplayLabel;
 
 /// Fills `out` with the nested calls this codemode call has recorded, in
 /// order, and returns the filled prefix. No allocation: the accessor lets a
 /// UI snapshot the records while the script runs, including a call that is
 /// still `.running` during its permission wait.
-pub fn nestedCallSnapshots(state: *const tool_runtime.CodemodeHostState, out: []NestedCallSnapshot) []NestedCallSnapshot {
+pub fn nestedCallSnapshots(state: *const state_mod.CodemodeHostState, out: []NestedCallSnapshot) []NestedCallSnapshot {
     return state.nestedCallSnapshots(out);
 }
 
@@ -116,9 +117,6 @@ const unavailable_message = "codemode is not available in this session.";
 /// presentation-only bound so one failure result cannot flood the context.
 const max_failure_output_head_bytes: usize = 4 * 1024;
 
-const failure_summary_title = "Nested tool calls before failure (not undone):";
-const success_summary_title = "Nested tool calls (not undone):";
-
 /// Appends the display head and tail of captured output, joined by the
 /// shared omission marker, so a timed-out or thrown script's last lines
 /// stay visible.
@@ -141,22 +139,20 @@ fn appendFailureOutputHead(out: *std.ArrayList(u8), allocator: Allocator, bytes:
     try out.appendSlice(allocator, display);
 }
 
-/// Assembles the failure body: the headline, plus the captured partial
-/// output and the nested call summary when there is anything to show.
-/// With neither, the body is byte-identical to the headline. Allocation
+/// Assembles the failure body: the headline, the last nested output, and
+/// the captured partial output when there is anything to show. With none,
+/// the body is byte-identical to the headline. Allocation
 /// for the added sections degrades to the headline: a failure report
 /// must not fail.
 fn formatFailureBody(
     allocator: Allocator,
     headline: []const u8,
     partial: ?host_mod.PartialOutput,
-    nested_calls: []const tool_runtime.NestedCallRecord,
-    nested_overflow: bool,
-    last_output: tool_runtime.NestedOutputExcerpt,
+    last_output: state_mod.NestedOutputExcerpt,
 ) Allocator.Error![]u8 {
     const has_text = partial != null and partial.?.text.len > 0;
     const has_console = partial != null and partial.?.console.len > 0;
-    if (!has_text and !has_console and nested_calls.len == 0 and !nested_overflow and last_output.text.len == 0) {
+    if (!has_text and !has_console and last_output.text.len == 0) {
         return allocator.dupe(u8, headline);
     }
     var out: std.ArrayList(u8) = .empty;
@@ -168,7 +164,7 @@ fn formatFailureBody(
             // ahead of the 4KiB-preview-cropped streams below.
             out.appendSlice(allocator, "\n\n") catch break :blk;
             var title_buf: [128]u8 = undefined;
-            const title = std.mem.print(&title_buf, "Last nested output before failure ({s}, {s}, {d}ms):", .{ last_output.name, tool_runtime.nestedOutcomeModelLabel(last_output.outcome), last_output.duration_ms }) catch break :blk;
+            const title = std.mem.print(&title_buf, "Last nested output before failure ({s}, {s}, {d}ms):", .{ last_output.name, state_mod.nestedOutcomeModelLabel(last_output.outcome), last_output.duration_ms }) catch break :blk;
             out.appendSlice(allocator, title) catch break :blk;
             out.appendSlice(allocator, "\n") catch break :blk;
             out.appendSlice(allocator, last_output.text) catch break :blk;
@@ -183,10 +179,6 @@ fn formatFailureBody(
             appendFailureOutputHead(&out, allocator, partial.?.console) catch break :blk;
             appendCaptureCapMarker(&out, allocator, partial.?.console_dropped_bytes) catch break :blk;
         }
-        if (nested_calls.len > 0 or nested_overflow) {
-            out.appendSlice(allocator, "\n\n") catch break :blk;
-            appendNestedCallSummary(&out, allocator, failure_summary_title, nested_calls, nested_overflow) catch break :blk;
-        }
         return out.toOwnedSlice(allocator) catch break :blk;
     }
     return allocator.dupe(u8, headline);
@@ -200,11 +192,9 @@ fn failureBody(
     allocator: Allocator,
     headline: []u8,
     partial: host_mod.PartialOutput,
-    nested_calls: []const tool_runtime.NestedCallRecord,
-    nested_overflow: bool,
-    last_output: tool_runtime.NestedOutputExcerpt,
+    last_output: state_mod.NestedOutputExcerpt,
 ) []u8 {
-    const body = formatFailureBody(allocator, headline, partial, nested_calls, nested_overflow, last_output) catch headline;
+    const body = formatFailureBody(allocator, headline, partial, last_output) catch headline;
     if (body.ptr != headline.ptr) allocator.free(headline);
     return body;
 }
@@ -230,112 +220,40 @@ fn appendSuccessOutput(out: *std.ArrayList(u8), allocator: Allocator, console: [
     }
 }
 
-/// Appends the nested call summary shared by the failure and success
-/// bodies: the title line, one record line per call, and the overflow note
-/// when flagged. The leading blank-line separator is the caller's
-/// business: the failure body joins sections with "\n\n" while the success
-/// body starts directly with the title. A record line renders the clamped
-/// duration so the model can audit what each nested call cost.
-fn appendNestedCallSummary(
-    out: *std.ArrayList(u8),
-    allocator: Allocator,
-    title: []const u8,
-    nested_calls: []const tool_runtime.NestedCallRecord,
-    nested_overflow: bool,
-) Allocator.Error!void {
-    try out.appendSlice(allocator, title);
-    try out.appendSlice(allocator, "\n");
-    for (nested_calls) |record| {
-        var line_buf: [128]u8 = undefined;
-        const line = std.mem.print(&line_buf, "- {s}: {s} ({d}ms)\n", .{ record.name, tool_runtime.nestedOutcomeModelLabel(record.outcome), record.duration_ms }) catch return error.OutOfMemory;
-        try out.appendSlice(allocator, line);
-    }
-    if (nested_overflow) {
-        try out.appendSlice(allocator, "- ... additional calls not recorded\n");
-    }
-}
-
-/// Assembles the success body: the nested call summary at the head, before
-/// console/text/value, so a 4KiB externalized preview keeps it
-/// model-visible (review F1). Without calls or overflow the body is byte
-/// identical to the captured output alone. A summary-stage or
-/// assembly-stage allocation failure returns the body without the
-/// summary: a summary splice must never fail the result.
+/// Assembles the success body: console, text, then the completion value.
+/// The nested-call list is UI detail (ToolDetailPayload), not model context.
 fn formatSuccessBody(
     allocator: Allocator,
     console: []const u8,
     text: []const u8,
     value: []const u8,
-    nested_calls: []const tool_runtime.NestedCallRecord,
-    nested_overflow: bool,
     capture_dropped_bytes: usize,
 ) Allocator.Error![]u8 {
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(allocator);
     try appendSuccessOutput(&body, allocator, console, text, value, capture_dropped_bytes);
-    if (nested_calls.len == 0 and !nested_overflow) {
-        return body.toOwnedSlice(allocator);
-    }
-    var summary: std.ArrayList(u8) = .empty;
-    defer summary.deinit(allocator);
-    appendNestedCallSummary(&summary, allocator, success_summary_title, nested_calls, nested_overflow) catch {
-        // Summary allocation failed: return the plain body.
-        return body.toOwnedSlice(allocator);
-    };
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(allocator);
-    blk: {
-        out.appendSlice(allocator, summary.items) catch break :blk;
-        if (body.items.len > 0) out.appendSlice(allocator, "\n") catch break :blk;
-        out.appendSlice(allocator, body.items) catch break :blk;
-        return out.toOwnedSlice(allocator) catch break :blk;
-    }
-    // Assembly allocation failed: the summary splice must never fail the
-    // result, so return the plain unmodified body.
     return body.toOwnedSlice(allocator);
 }
 
 /// carries the script call's execution frame, including the runtime context
 /// the nested admission path shares and the worker cancel flag the sandbox
 /// interrupt handler polls.
-/// One gate decision: the resolved codemode_catalog_bytes limit and where
-/// it came from, so the notice names the source without re-deriving it.
-const CatalogBudget = struct {
-    bytes: ?usize,
-    source: context_limits.Source,
-};
-
-/// Gate wiring for the tools.list() catalog budget: the resolved
-/// codemode_catalog_bytes limit when the derived surface is live and the
-/// limit is not off, null bytes otherwise.
-fn catalogBudgetFor(derived_surface: bool, limits: context_limits.Values) CatalogBudget {
-    if (!derived_surface) return .{ .bytes = null, .source = .compiled_default };
-    const resolved = limits.get(.codemode_catalog_bytes);
-    return .{ .bytes = resolved.value.normalBytes(), .source = resolved.source };
-}
-
-test "catalog budget gate opens only on the derived surface with a non-off limit" {
-    var limits = context_limits.Values{};
-    const default_gate = catalogBudgetFor(true, limits);
-    try std.testing.expectEqual(
-        @as(?usize, context_limits.Name.codemode_catalog_bytes.defaultBytes()),
-        default_gate.bytes,
-    );
-    try std.testing.expectEqual(context_limits.Source.compiled_default, default_gate.source);
-    try std.testing.expectEqual(@as(?usize, null), catalogBudgetFor(false, limits).bytes);
-    limits.set(.codemode_catalog_bytes, .{ .value = .off, .source = .command_line });
-    try std.testing.expectEqual(@as(?usize, null), catalogBudgetFor(true, limits).bytes);
-    // The source travels with the gate so the notice can name it.
-    limits.set(.codemode_catalog_bytes, .{ .value = .{ .bytes = 4096 }, .source = .command_line });
-    const overridden = catalogBudgetFor(true, limits);
-    try std.testing.expectEqual(@as(?usize, 4096), overridden.bytes);
-    try std.testing.expectEqual(context_limits.Source.command_line, overridden.source);
-}
-
 pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
-    const state = ctx.codemode_host orelse return .{
+    const runtime_ptr = ctx.runtime_context orelse return .{
         .failure = try ctx.allocator.dupe(u8, unavailable_message),
     };
+    const runtime: *const tool_runtime.Context = @ptrCast(@alignCast(runtime_ptr));
+    // The tool owns its host state; the generic dispatch only lends the
+    // runtime. The state lives on this call's stack for the whole script,
+    // including every nested bridge call, and dies with it.
+    var host_state = state_mod.CodemodeHostState{
+        .runtime = runtime.*,
+        // The registry-derived face is the only face now: codemode is part
+        // of fx, not a runtime switch.
+        .derived_surface = true,
+        .script_call = .{ .id = ctx.tool_call_id, .name = ctx.tool_call_name, .arguments_json = "{}" },
+    };
+    const state = &host_state;
     const input = erased.as(Input);
 
     // Record the script budget once per call so every nested shell run can be
@@ -377,14 +295,6 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
     defer if (initial_store) |bytes| ctx.allocator.free(bytes);
     sandbox.host.store_initial = initial_store;
 
-    // Gate one (structure): only the derived surface can enter the
-    // budget path, so the shipped four-tool face stays byte-identical.
-    // Gate three (config): an off limit disables selection. Gate two
-    // (total bytes vs budget) is decided per call inside catalog.select.
-    const catalog_budget = catalogBudgetFor(state.derived_surface, ctx.context_limits);
-    sandbox.host.catalog_budget = catalog_budget.bytes;
-    sandbox.host.catalog_source = catalog_budget.source;
-
     sandbox.start() catch |err| {
         return .{ .failure = try ctx.allocator.print("codemode script failed: {s}", .{@errorName(err)}) };
     };
@@ -406,7 +316,7 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
                 sandbox.host.lastExceptionMessage(),
                 sandbox.host.lastExceptionStage(),
             );
-            return .{ .failure = failureBody(ctx.allocator, headline, partial, state.nested_calls[0..state.nested_call_count], state.nested_call_overflow, state.nested_output_excerpt) };
+            return .{ .failure = failureBody(ctx.allocator, headline, partial, state.nested_output_excerpt) };
         },
         error.Timeout => {
             // ISSUE-23a: name the elapsed wall, the effective budget, its
@@ -418,14 +328,28 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
             const now_ms = io_mod.milliTimestamp();
             const started = state.ambient_started_ms orelse now_ms;
             const headline = try timeoutHeadline(ctx.allocator, now_ms - started, input.effective_timeout_ms, input.timeout_from_options);
-            return .{ .failure = failureBody(ctx.allocator, headline, partial, state.nested_calls[0..state.nested_call_count], state.nested_call_overflow, state.nested_output_excerpt) };
+            return .{ .failure = failureBody(ctx.allocator, headline, partial, state.nested_output_excerpt) };
+        },
+        error.Stalled => {
+            // The eval promise is pending and no job can run: the sandbox
+            // has no timers, I/O, or asynchronous tool calls, so the script
+            // can never settle. This is not a spent budget, and reporting it
+            // as one would be a lie the model cannot act on.
+            const partial = sandbox.host.takePartialOutput();
+            defer ctx.allocator.free(partial.text);
+            defer ctx.allocator.free(partial.console);
+            const headline = try ctx.allocator.dupe(
+                u8,
+                "codemode script stalled: a pending promise can never settle because the sandbox has no timers or I/O; resolve it from a nested tool call, or finish the script without awaiting it",
+            );
+            return .{ .failure = failureBody(ctx.allocator, headline, partial, state.nested_output_excerpt) };
         },
         else => {
             const partial = sandbox.host.takePartialOutput();
             defer ctx.allocator.free(partial.text);
             defer ctx.allocator.free(partial.console);
             const headline = try ctx.allocator.print("codemode script failed: {s}", .{@errorName(err)});
-            return .{ .failure = failureBody(ctx.allocator, headline, partial, state.nested_calls[0..state.nested_call_count], state.nested_call_overflow, state.nested_output_excerpt) };
+            return .{ .failure = failureBody(ctx.allocator, headline, partial, state.nested_output_excerpt) };
         },
     };
     var result = outcome;
@@ -445,15 +369,13 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
         }
     }
 
-    // ISSUE-11: the nested call summary rides at the head of the success
-    // body so result-store externalization keeps it model-visible.
+    // The nested-call list is UI detail (ToolDetailPayload), not model
+    // context: the model pays only for the script's own output.
     const body = formatSuccessBody(
         ctx.allocator,
         result.console,
         result.text,
         result.value,
-        state.nested_calls[0..state.nested_call_count],
-        state.nested_call_overflow,
         result.text_dropped_bytes + result.console_dropped_bytes,
     ) catch return error.OutOfMemory;
     return .{ .success = body };
@@ -550,7 +472,7 @@ test "decode rejects a misplaced header and an unsupported field" {
 }
 
 test "failure body without output or calls matches the plain one-liner" {
-    const body = try formatFailureBody(std.testing.allocator, "codemode script failed: ScriptError: boom", null, &.{}, false, .{});
+    const body = try formatFailureBody(std.testing.allocator, "codemode script failed: ScriptError: boom", null, .{});
     defer std.testing.allocator.free(body);
     try std.testing.expectEqualStrings("codemode script failed: ScriptError: boom", body);
 }
@@ -613,18 +535,13 @@ test "decode records whether the script declared its timeout" {
     }
 }
 
-// Plan v2 group 2: the failure body records durations, an intentional
-// format change that replaces the ISSUE-9 substring expectation. Exact
-// golden, hand-computed from the assembly order (headline, partial text,
-// partial console, summary lines).
-test "failure body records duration and partial output" {
+// Plan v2 group 2: the failure body keeps the partial text and console
+// under the headline. Exact golden, hand-computed from the assembly order
+// (headline, partial text, partial console).
+test "failure body keeps partial text and console" {
     const text = try std.testing.allocator.dupe(u8, "found 3 files");
     const console = try std.testing.allocator.dupe(u8, "logged line");
-    const records = [_]tool_runtime.NestedCallRecord{
-        .{ .name = "read_file", .outcome = .ok, .duration_ms = 123 },
-        .{ .name = "run_command", .outcome = .denied, .duration_ms = 0 },
-    };
-    const body = try formatFailureBody(std.testing.allocator, "codemode script failed: ScriptError: boom", .{ .text = text, .console = console }, &records, false, .{});
+    const body = try formatFailureBody(std.testing.allocator, "codemode script failed: ScriptError: boom", .{ .text = text, .console = console }, .{});
     defer std.testing.allocator.free(text);
     defer std.testing.allocator.free(console);
     defer std.testing.allocator.free(body);
@@ -635,11 +552,7 @@ test "failure body records duration and partial output" {
             "found 3 files\n" ++
             "\n" ++
             "Console output before failure:\n" ++
-            "logged line\n" ++
-            "\n" ++
-            "Nested tool calls before failure (not undone):\n" ++
-            "- read_file: ok (123ms)\n" ++
-            "- run_command: denied (0ms)\n",
+            "logged line",
         body,
     );
 }
@@ -648,14 +561,14 @@ test "failure body records duration and partial output" {
 // the partial output sections, so a 4KiB result-store preview keeps it
 // model-visible. Golden, hand-computed from the assembly order.
 test "failure body shows the last nested output right after the headline" {
-    var excerpt: tool_runtime.NestedOutputExcerpt = .{};
+    var excerpt: state_mod.NestedOutputExcerpt = .{};
     excerpt.text = "{\"state\":\"running\",\"session_id\":\"shell-abc\",\"output_delta\":\"probe one\\n\"}";
     excerpt.name = "run_command";
     excerpt.outcome = .ok;
     excerpt.duration_ms = 31496;
     const text = try std.testing.allocator.dupe(u8, "found 3 files");
     defer std.testing.allocator.free(text);
-    const body = try formatFailureBody(std.testing.allocator, "codemode script failed: Timeout after 31496ms (budget 30000ms, from default); raise it with // @options: {\"timeout_ms\": N} on the first script line, max 300000; for a wait or a long command, end this script; in your next turn call the top-level shell tool with action=interact on the running session (interact is not available inside codemode) instead of sleeping in a loop", .{ .text = text, .console = "" }, &.{}, false, excerpt);
+    const body = try formatFailureBody(std.testing.allocator, "codemode script failed: Timeout after 31496ms (budget 30000ms, from default); raise it with // @options: {\"timeout_ms\": N} on the first script line, max 300000; for a wait or a long command, end this script; in your next turn call the top-level shell tool with action=interact on the running session (interact is not available inside codemode) instead of sleeping in a loop", .{ .text = text, .console = "" }, excerpt);
     defer std.testing.allocator.free(body);
     try std.testing.expectEqualStrings(
         "codemode script failed: Timeout after 31496ms (budget 30000ms, from default); " ++
@@ -677,10 +590,7 @@ test "failure body without an excerpt stays byte-identical to today" {
     defer std.testing.allocator.free(text);
     const console = try std.testing.allocator.dupe(u8, "logged line");
     defer std.testing.allocator.free(console);
-    const records = [_]tool_runtime.NestedCallRecord{
-        .{ .name = "read_file", .outcome = .ok, .duration_ms = 123 },
-    };
-    const body = try formatFailureBody(std.testing.allocator, "codemode script failed: ScriptError: boom", .{ .text = text, .console = console }, &records, false, .{});
+    const body = try formatFailureBody(std.testing.allocator, "codemode script failed: ScriptError: boom", .{ .text = text, .console = console }, .{});
     defer std.testing.allocator.free(body);
     try std.testing.expectEqualStrings(
         "codemode script failed: ScriptError: boom\n" ++
@@ -689,10 +599,7 @@ test "failure body without an excerpt stays byte-identical to today" {
             "found 3 files\n" ++
             "\n" ++
             "Console output before failure:\n" ++
-            "logged line\n" ++
-            "\n" ++
-            "Nested tool calls before failure (not undone):\n" ++
-            "- read_file: ok (123ms)\n",
+            "logged line",
         body,
     );
 }
@@ -705,16 +612,14 @@ test "failure body keeps head and tail of oversized output" {
     defer std.testing.allocator.free(big);
     const empty = try std.testing.allocator.dupe(u8, "");
     defer std.testing.allocator.free(empty);
-    const body = try formatFailureBody(std.testing.allocator, "codemode script failed: Timeout", .{ .text = big, .console = empty }, &.{}, true, .{});
+    const body = try formatFailureBody(std.testing.allocator, "codemode script failed: Timeout", .{ .text = big, .console = empty }, .{});
     defer std.testing.allocator.free(body);
     // A timed-out script's last lines are the ones the model needs, so the
-    // body keeps head and tail joined by the shared omission marker; the
-    // overflow flag still surfaces as an explicit note.
+    // body keeps head and tail joined by the shared omission marker.
     try std.testing.expect(std.mem.find(u8, body, "HEAD-SENT") != null);
     try std.testing.expect(std.mem.find(u8, body, "TAIL-SENT") != null);
     try std.testing.expect(std.mem.find(u8, body, " bytes omitted]...") != null);
     try std.testing.expect(body.len < 8192);
-    try std.testing.expect(std.mem.find(u8, body, "additional calls") != null);
 }
 
 test "failure body appends capture cap markers only when bytes dropped" {
@@ -724,7 +629,7 @@ test "failure body appends capture cap markers only when bytes dropped" {
     defer std.testing.allocator.free(console);
 
     // No drops: body is unchanged from the plain shape.
-    const plain = try formatFailureBody(std.testing.allocator, "codemode script failed: Timeout", .{ .text = text, .console = console }, &.{}, false, .{});
+    const plain = try formatFailureBody(std.testing.allocator, "codemode script failed: Timeout", .{ .text = text, .console = console }, .{});
     defer std.testing.allocator.free(plain);
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, plain, "bytes omitted]..."));
 
@@ -736,146 +641,56 @@ test "failure body appends capture cap markers only when bytes dropped" {
         .text_dropped_bytes = 500_000,
         .console_dropped_bytes = 700,
         .capture_limit_bytes = 1024 * 1024,
-    }, &.{}, false, .{});
+    }, .{});
     defer std.testing.allocator.free(body);
     try std.testing.expect(std.mem.find(u8, body, "...[500000 bytes omitted]...") != null);
     try std.testing.expect(std.mem.find(u8, body, "...[700 bytes omitted]...") != null);
 }
 
-// Plan v2 group 1: the success body puts the summary at the head, before
-// console/text/value, so a 4KiB externalized preview still shows it.
-// Golden hand-computed from the plan's format: title, record lines, one
-// blank line, then the ordinary body.
-test "success body puts the nested call summary at the head" {
-    const records = [_]tool_runtime.NestedCallRecord{
-        .{ .name = "read_file", .outcome = .ok, .duration_ms = 123 },
-        .{ .name = "run_command", .outcome = .failed, .duration_ms = 45 },
-    };
-    const body = try formatSuccessBody(std.testing.allocator, "", "", "done", &records, false, 0);
-    defer std.testing.allocator.free(body);
-    try std.testing.expectEqualStrings(
-        "Nested tool calls (not undone):\n" ++
-            "- read_file: ok (123ms)\n" ++
-            "- run_command: failure (45ms)\n" ++
-            "\n" ++
-            "done\n",
-        body,
-    );
-}
-
-// Plan v2 group 1: every outcome renders with its duration, and the
-// overflow flag adds the explicit note after the recorded lines.
-test "success body summary covers every outcome and the overflow note" {
-    const records = [_]tool_runtime.NestedCallRecord{
-        .{ .name = "read_file", .outcome = .ok, .duration_ms = 123 },
-        .{ .name = "run_command", .outcome = .failed, .duration_ms = 45 },
-        .{ .name = "glob_files", .outcome = .denied, .duration_ms = 0 },
-        .{ .name = "grep_files", .outcome = .cancelled, .duration_ms = 7 },
-    };
-    const body = try formatSuccessBody(std.testing.allocator, "logged\n", "", "", &records, true, 0);
-    defer std.testing.allocator.free(body);
-    try std.testing.expectEqualStrings(
-        "Nested tool calls (not undone):\n" ++
-            "- read_file: ok (123ms)\n" ++
-            "- run_command: failure (45ms)\n" ++
-            "- glob_files: denied (0ms)\n" ++
-            "- grep_files: cancelled (7ms)\n" ++
-            "- ... additional calls not recorded\n" ++
-            "\n" ++
-            "logged\n",
-        body,
-    );
-}
-
-// Plan v2 group 1: without nested calls the four output forms are byte
-// identical to today's success assembly. This locks the invariant the
-// green change must preserve; it passes before the summary exists.
 test "success body appends the capture cap marker only when bytes dropped" {
     const allocator = std.testing.allocator;
 
-    const plain = try formatSuccessBody(allocator, "logged\n", "", "", &.{}, false, 0);
+    const plain = try formatSuccessBody(allocator, "logged\n", "", "", 0);
     defer allocator.free(plain);
     try std.testing.expectEqualStrings("logged\n", plain);
 
-    const capped = try formatSuccessBody(allocator, "logged\n", "", "", &.{}, false, 268);
+    const capped = try formatSuccessBody(allocator, "logged\n", "", "", 268);
     defer allocator.free(capped);
     // The capture cap marker rides at the end of the body and names the
     // bytes even the stored copy is missing.
     try std.testing.expectEqualStrings("logged\n\n...[268 bytes omitted]...\n", capped);
 }
 
-test "success body without nested calls matches today's four forms" {
+test "success body's four output forms" {
     const allocator = std.testing.allocator;
 
-    const console_only = try formatSuccessBody(allocator, "logged\n", "", "", &.{}, false, 0);
+    const console_only = try formatSuccessBody(allocator, "logged\n", "", "", 0);
     defer allocator.free(console_only);
     try std.testing.expectEqualStrings("logged\n", console_only);
 
-    const text_only = try formatSuccessBody(allocator, "", "result", "", &.{}, false, 0);
+    const text_only = try formatSuccessBody(allocator, "", "result", "", 0);
     defer allocator.free(text_only);
     try std.testing.expectEqualStrings("result\n", text_only);
 
-    const value_only = try formatSuccessBody(allocator, "", "", "42", &.{}, false, 0);
+    const value_only = try formatSuccessBody(allocator, "", "", "42", 0);
     defer allocator.free(value_only);
     try std.testing.expectEqualStrings("42\n", value_only);
 
-    const empty = try formatSuccessBody(allocator, "", "", "", &.{}, false, 0);
+    const empty = try formatSuccessBody(allocator, "", "", "", 0);
     defer allocator.free(empty);
     try std.testing.expectEqualStrings("", empty);
 }
 
 // Plan v2 group 3: capacity holds 32 records; past it the overflow flag
 // adds the note. The failure form renders the full set with durations.
-test "failure body renders 32 records plus the overflow note" {
-    const records: [tool_runtime.max_nested_call_records]tool_runtime.NestedCallRecord =
-        @splat(.{ .name = "glob_files", .outcome = .ok, .duration_ms = 5 });
-    const overflow_line: []const u8 = "- ... additional calls not recorded\n";
-    const repeated: []const u8 = text_utils.repeat("- glob_files: ok (5ms)\n", 32);
-    const body = try formatFailureBody(std.testing.allocator, "codemode script failed: Timeout", null, &records, true, .{});
-    defer std.testing.allocator.free(body);
-    try std.testing.expectEqualStrings(
-        "codemode script failed: Timeout\n" ++
-            "\n" ++
-            "Nested tool calls before failure (not undone):\n" ++
-            repeated ++
-            overflow_line,
-        body,
-    );
-}
-
-// Plan v2 group 3: the same 32-record overflow renders on the success path.
-test "success body renders 32 records plus the overflow note" {
-    const records: [tool_runtime.max_nested_call_records]tool_runtime.NestedCallRecord =
-        @splat(.{ .name = "glob_files", .outcome = .ok, .duration_ms = 5 });
-    const overflow_line: []const u8 = "- ... additional calls not recorded\n";
-    const repeated: []const u8 = text_utils.repeat("- glob_files: ok (5ms)\n", 32);
-    const body = try formatSuccessBody(std.testing.allocator, "", "", "done", &records, true, 0);
-    defer std.testing.allocator.free(body);
-    try std.testing.expectEqualStrings(
-        "Nested tool calls (not undone):\n" ++
-            repeated ++
-            overflow_line ++
-            "\n" ++
-            "done\n",
-        body,
-    );
-}
-
-// Plan v2 group 4: the failure report never fails - every induced
-// allocation failure degrades to the plain headline (ISSUE-9 contract the
-// shared renderer must preserve), and iterations without an injected
-// failure always start with the headline.
 test "failure body degrades to the headline under allocation failures" {
     const backing = shared_testing.no_resize;
-    const records = [_]tool_runtime.NestedCallRecord{
-        .{ .name = "read_file", .outcome = .ok, .duration_ms = 123 },
-    };
     const text = try backing.dupe(u8, "found 3 files");
     defer backing.free(text);
     var fail_index: usize = 0;
     while (fail_index < 32) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(backing, .{ .fail_index = fail_index });
-        const body = formatFailureBody(failing.allocator(), "codemode script failed: ScriptError: boom", .{ .text = text, .console = "" }, &records, false, .{}) catch |err| switch (err) {
+        const body = formatFailureBody(failing.allocator(), "codemode script failed: ScriptError: boom", .{ .text = text, .console = "" }, .{}) catch |err| switch (err) {
             error.OutOfMemory => continue,
         };
         defer backing.free(body);
@@ -888,47 +703,20 @@ test "failure body degrades to the headline under allocation failures" {
     }
 }
 
-// Plan v2 group 4, review-green Medium: an allocation failure after the
-// body itself was built - in the summary build or the summary splice -
-// must return the plain unmodified body, never fail the result with
-// error.OutOfMemory. The sweep uses the standard testing allocator so the
-// degrade path can hand back the already-built body buffer in place; a
-// never-resizing backing would make every allocation after the first
-// failure fail, which is not the OOM shape being pinned here. The final
-// assertion pins the Medium: at least one post-body failure degraded to
-// the plain body.
-test "success body keeps a whole body under allocation failures" {
-    const records = [_]tool_runtime.NestedCallRecord{
-        .{ .name = "read_file", .outcome = .ok, .duration_ms = 123 },
-    };
-    var saw_plain_degrade = false;
+test "success body returns the built body under allocation pressure" {
     var fail_index: usize = 0;
     while (fail_index < 64) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
-        const body = formatSuccessBody(failing.allocator(), "logged\n", "", "", &records, false, 0) catch |err| switch (err) {
-            // The captured output itself could not be built; there is no
-            // body to return, so the failure propagates.
+        const body = formatSuccessBody(failing.allocator(), "logged\n", "", "", 0) catch |err| switch (err) {
+            // The body itself could not be built; there is nothing to return.
             error.OutOfMemory => continue,
         };
         defer std.testing.allocator.free(body);
-        if (!failing.has_induced_failure) continue;
-        const plain = std.mem.eql(u8, body, "logged\n");
-        const complete = std.mem.eql(
-            u8,
-            body,
-            "Nested tool calls (not undone):\n- read_file: ok (123ms)\n\nlogged\n",
-        );
-        try std.testing.expect(plain or complete);
-        if (plain) saw_plain_degrade = true;
+        try std.testing.expectEqualStrings("logged\n", body);
     }
-    try std.testing.expect(saw_plain_degrade);
 }
 
-// Plan v2 group 9 (review F1): with a session child capability in place,
-// a success body over the 16KiB externalization threshold still shows the
-// head summary in the model-visible preview. The body is built through the
-// same seam the success path uses, so it is red until the summary exists.
-test "externalized success result keeps the head summary visible" {
+test "externalized success result keeps the script output visible" {
     const allocator = std.testing.allocator;
     var memory = session_child_store.MemoryBlobsForTesting.init(allocator);
     defer memory.deinit();
@@ -940,10 +728,7 @@ test "externalized success result keeps the head summary visible" {
     );
     defer capability.deinit();
 
-    const records = [_]tool_runtime.NestedCallRecord{
-        .{ .name = "read_file", .outcome = .ok, .duration_ms = 123 },
-    };
-    const body = try formatSuccessBody(allocator, "", "", "done", &records, false, 0);
+    const body = try formatSuccessBody(allocator, "", "", "done", 0);
     defer allocator.free(body);
     // Pad past the externalization threshold so the store externalizes and
     // the model sees only the head preview.
@@ -965,8 +750,7 @@ test "externalized success result keeps the head summary visible" {
     defer allocator.free(@constCast(prepared.memory.output_handle.?));
     defer allocator.free(@constCast(prepared.memory.preview.?));
 
-    try std.testing.expect(std.mem.find(u8, prepared.model_output, "Nested tool calls (not undone):") != null);
-    try std.testing.expect(std.mem.find(u8, prepared.model_output, "- read_file: ok (123ms)") != null);
+    try std.testing.expect(std.mem.find(u8, prepared.model_output, "done") != null);
 }
 
 // ISSUE-10: script-level @options budget. The header is the first
@@ -1502,13 +1286,10 @@ fn runStoreCall(
     capability: ?*session_child_store.SessionChildCapability,
     script: []const u8,
 ) !tool_dispatch.ToolResult {
-    var state = tool_runtime.CodemodeHostState{
-        .runtime = rt.context(),
-        .script_call = .{ .id = "codemode-store-call", .name = "codemode", .arguments_json = "{}" },
-    };
+    var runtime = rt.context();
     const ctx: tool_dispatch.DispatchContext = .{
         .allocator = allocator,
-        .codemode_host = &state,
+        .runtime_context = &runtime,
         .session_child_capability = capability,
     };
     var args: std.Io.Writer.Allocating = .init(allocator);

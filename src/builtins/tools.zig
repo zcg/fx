@@ -297,7 +297,7 @@ const packed_schemas = model_tool_schema.packMany(.{
     },
     .codemode = model_tool_schema.ObjectSchemaSpec{
         .properties = &.{
-            .{ .name = "script", .json_type = .string, .description = "JavaScript source. Call fx tools with the named form await tools.read_file({...}) or tools.call(\"tool_name\", {args}); tools.list() returns each tool's {name, description, parameters} so scripts can introspect argument shapes" },
+            .{ .name = "script", .json_type = .string, .description = "JavaScript source. Call fx tools with the named form await tools.read_file({...}) or tools.call(\"tool_name\", {args}); tools.list() returns each tool's {name, description, parameters, result} so scripts can introspect argument and result shapes" },
         },
         .required = &.{"script"},
         .additional_properties = false,
@@ -849,7 +849,7 @@ pub const read_tool_result = ToolSpec{
 };
 
 pub const codemode_description =
-    "JS sandbox for multi-step work in one call. Call await tools.read_file({...}); arguments are objects: tools.call(\"run_command\", {command: \"...\"}); results are JSON strings: parse before use. Confirm names via searchTools, never from memory; searchTools/describeTool/text/store/load are globals, not tools.X. No Node.js API: no import/require of fs or process, no top-level tool functions. tools.list() may be budgeted; searchTools(query) searches all; describeTool(name) returns one full schema. Defaults 30s/1MiB; text/console keep the head plus omitted bytes; nested shell results keep head+tail; read_tool_result reads the rest. First non-empty line `// @options: {\"timeout_ms\": N, \"max_output_tokens\": N}` sets the budget (timeout " ++
+    "JS sandbox for multi-step work in one call. Call await tools.read_file({...}); arguments are objects: tools.call(\"run_command\", {command: \"...\"}); nested results are strings: shell results are JSON to parse, every other tool returns its text output (describeTool(name).result names the shape). Confirm names via searchTools, never from memory; searchTools/describeTool/text/store/load are globals, not tools.X. No Node.js API: no import/require of fs or process, no top-level tool functions. tools.list() names every tool; searchTools(query) ranks them; describeTool(name) returns one full schema and `result`, what the call resolves to. Defaults 30s/1MiB; text/console keep the head plus omitted bytes; nested shell results keep head+tail; read_tool_result reads the rest. First non-empty line `// @options: {\"timeout_ms\": N, \"max_output_tokens\": N}` sets the budget (timeout " ++
     std.fmt.comptimePrint("{d}..{d}", .{ codemode_host.min_options_timeout_ms, codemode_host.max_options_timeout_ms }) ++
     " ms cap, output 4 bytes/token, 1MiB clamp); nested run_command gets min(requested, remaining budget) from its own start. Nested calls still pass fx permission checks; the script itself is not separately reviewed. Finish with text(summary); top-level return is invalid. store(key, value)/load(key) keep JSON values across calls; failed scripts drop their writes.";
 
@@ -880,18 +880,18 @@ test "codemode description states the nested command budget truthfully" {
     } else unreachable;
     try std.testing.expect(std.mem.find(u8, script_description, "tools.call(\"tool_name\", {args})") != null);
     try std.testing.expect(std.mem.find(u8, script_description, "still works") == null);
-    // ISSUE-36 F-1: the model-facing cap is 1024 bytes and overlong text
-    // is cut at 1009, so the whole description must fit; the compressed
-    // 1023-byte, 131-word wording also stays below 169 words (C4).
+    // The whole description must fit the model-facing cap, so a new sentence
+    // has a fixed budget to spend.
     try std.testing.expect(codemode_description.len <= model_tool_schema.description_max_bytes);
     // T-13 (ISSUE-13): store/load are model-visible, and the success-only
     // persistence rule is stated so the model knows failed writes drop.
     try std.testing.expect(std.mem.find(u8, codemode_description, "store(key, value)/load(key) keep JSON values across calls") != null);
     try std.testing.expect(std.mem.find(u8, codemode_description, "failed scripts drop their writes") != null);
     // ISSUE-39/43: the two recurring shape traps are pinned up front:
-    // nested tool results are JSON strings, and the discovery helpers
-    // are globals that must not be called through tools.X.
-    try std.testing.expect(std.mem.find(u8, codemode_description, "results are JSON strings") != null);
+    // shell results are JSON while every other tool returns text, and the
+    // discovery helpers are globals that must not be called through tools.X.
+    try std.testing.expect(std.mem.find(u8, codemode_description, "shell results are JSON to parse") != null);
+    try std.testing.expect(std.mem.find(u8, codemode_description, "every other tool returns its text output") != null);
     try std.testing.expect(std.mem.find(u8, codemode_description, "are globals, not tools.X") != null);
 }
 
@@ -1136,6 +1136,32 @@ test "built-in model-facing tool contract stays byte exact" {
             "be77033a9c47e09a74e7da8af8890ef381c7dfde8d8e8c4945d432e9aef6b9f8",
         &actual_hex,
     );
+}
+
+test "the codemode tool contract is byte exact" {
+    // The general contract test hashes `all`, which codemode is not part of,
+    // so the longest model-facing description in the product escaped its
+    // guard. Hash the codemode schema on its own. It carries no platform
+    // variant, so one expected value is honest on every OS.
+    const alloc = std.testing.allocator;
+    const schema_json = try tool_specs.toolGatewaySchemaJson(alloc, codemode);
+    defer alloc.free(schema_json);
+
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update(schema_json);
+    const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
+    try std.testing.expectEqualStrings(
+        "e2e34d2f67741e14827b0059806ee21a09d58a8021aca20b41aeb1280efecde5",
+        &actual_hex,
+    );
+
+    // The gated face and its advertisement order carry codemode last; a
+    // later edit that drops it from either is a product change, not a
+    // refactor.
+    if (build_options.codemode) {
+        try std.testing.expectEqual(codemode, gated_all[all.len]);
+        try std.testing.expectEqualStrings("codemode", gated_advertisement_order[gated_advertisement_order.len - 1]);
+    }
 }
 
 test "shell runner variants add exactly the runner property to their off variant" {

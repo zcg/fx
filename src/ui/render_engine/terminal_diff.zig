@@ -2333,6 +2333,7 @@ const TestFrameCommitOptions = struct {
     prepared_movement: ?*const PreparedTerminalMovement = null,
     synchronized_update: ?bool = null,
     history_reset_uses_ris: bool = false,
+    paste_events_enabled: bool = true,
     image_overlay: ?*const image_overlay_module.Overlay = null,
 };
 

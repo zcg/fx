@@ -956,7 +956,9 @@ fn openRegularFileForAppend(
             }
         }
         // Windows and WASI have no POSIX mode bits, so the default permissions apply.
-        var file = try dir.createFile(zio, sub_path, .{ .truncate = false });
+        // Windows refuses to stat a write-only handle, and the regular-file check
+        // below stats the handle it just opened, so the open needs read access too.
+        var file = try dir.createFile(zio, sub_path, .{ .truncate = false, .read = true });
         errdefer file.close(zio);
         try verifyOpenedRegularFileWithPolicy(try file.stat(zio), policy);
         return file;
@@ -993,17 +995,36 @@ pub fn openRegularFileForAppendAbsolute(path: []const u8, final_symlink: FinalSy
     return openRegularFileForAppend(std.Io.Dir.cwd(), path, final_symlink);
 }
 
+/// Appends `bytes` to the end of `file`, which an append open returned.
+///
+/// POSIX opens the file with `O_APPEND`, so a streaming write lands at the end
+/// whatever the handle's offset says. Windows has no such open flag in `std.Io`,
+/// and a streaming write there lands at the handle's offset, which is 0 on a
+/// reopened file, so the write would overwrite the file's first bytes. Windows
+/// therefore writes at the length read from the handle. A caller that needs
+/// several appends under one lock still holds it, so the read and the write
+/// cannot interleave with another writer.
+pub fn appendAll(file: std.Io.File, bytes: []const u8) !void {
+    const zio = getIo();
+    if (comptime builtin.target.os.tag == .windows) {
+        const end = try file.length(zio);
+        try file.writePositionalAll(zio, bytes, end);
+        return;
+    }
+    try file.writeStreamingAll(zio, bytes);
+}
+
 test "append open creates a missing regular file and appends to an existing one" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const alloc = std.testing.allocator;
 
     var first = try openRegularFileForAppend(tmp.dir, "trace.log", .follow);
-    try first.writeStreamingAll(getIo(), "one ");
+    try appendAll(first, "one ");
     first.close(getIo());
 
     var second = try openRegularFileForAppend(tmp.dir, "trace.log", .follow);
-    try second.writeStreamingAll(getIo(), "two");
+    try appendAll(second, "two");
     second.close(getIo());
 
     var read = try tmp.dir.openFile(getIo(), "trace.log", .{});

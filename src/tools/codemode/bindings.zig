@@ -15,6 +15,11 @@ pub const ToolSchema = struct {
     name: []const u8,
     /// Sentinel-terminated: JS_ParseJSON requires buf[buf_len] == 0.
     schema_json: [:0]const u8,
+    /// What tools.call(name, args) resolves to, as a static sentence from
+    /// results.zig. Null means the tool resolves to its text output. The
+    /// sandbox returns it beside the input schema so a model never has to
+    /// learn the shape from a failed parse.
+    result: ?[]const u8 = null,
 };
 
 /// Four read-only tools first, then run_command, which is not read-only:

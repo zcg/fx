@@ -270,11 +270,11 @@ async function stopReasons(fxBin: string, helpers: Helpers, readers: { complete:
     "kept_failure",
     [
       helpers.fakeGatewaySse([
-        { type: "tool-call", toolCallId: "malformed_1", toolName: "ask_user_question", input: '{"depth":1,"depth":2}' },
+        { type: "tool-call", toolCallId: "malformed_1", toolName: "ask_user_question", input: '{"depth":1,}' },
         { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
       ]),
       helpers.fakeGatewaySse([
-        { type: "tool-call", toolCallId: "malformed_2", toolName: "ask_user_question", input: '{"depth":1,"depth":2}' },
+        { type: "tool-call", toolCallId: "malformed_2", toolName: "ask_user_question", input: '{"depth":1,}' },
         { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
       ]),
       helpers.fakeGatewaySse([

@@ -9,6 +9,7 @@
 //! MenuFixed and PrefixStable). Changes reach the model as notes at the end
 //! of the conversation instead.
 const std = @import("std");
+const tool_arguments_json = @import("../shared/tool_arguments_json.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const mcp_call_capability = @import("mcp_call_capability.zig");
@@ -74,7 +75,7 @@ pub fn lookupOf(
     registry: tool_dispatch.Registry,
 ) Allocator.Error!?core_types.ToolboxLookup {
     if (!isCall(call.name)) return null;
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, call.arguments_json, .{}) catch |err| switch (err) {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, call.arguments_json, tool_arguments_json.parse_options) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -158,7 +159,7 @@ const not_run_keys = [_][]const u8{ "open", "search", "resource", "server", "off
 /// also opens or searches, so that call reaches decode and gets its reason.
 pub fn carriedCall(arena: Allocator, name: []const u8, arguments_json: []const u8) Allocator.Error!?Carried {
     if (!isCall(name)) return null;
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, arguments_json, .{}) catch |err| switch (err) {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, arguments_json, tool_arguments_json.parse_options) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };

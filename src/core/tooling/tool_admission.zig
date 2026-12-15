@@ -1,4 +1,5 @@
 const std = @import("std");
+const tool_arguments_json = @import("../shared/tool_arguments_json.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
@@ -2820,7 +2821,7 @@ fn permissionOutcomeForDecision(
 /// Admission sees the top-level arguments the orchestrator stores, and also
 /// reads an exact `request` wrapper so the check never depends on intake.
 fn shellCallRequestsReload(arena: Allocator, call: ToolCall) bool {
-    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, call.arguments_json, .{}) catch return false;
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, call.arguments_json, tool_arguments_json.parse_options) catch return false;
     if (value != .object) return false;
     const args = (tool_args.unwrapRequest(arena, value.object) catch return false) orelse return false;
     const reload = args.get("reload") orelse return false;

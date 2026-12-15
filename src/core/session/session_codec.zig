@@ -4910,14 +4910,14 @@ test "durable state round trips live history while discarding legacy authority" 
     try expectStateEqual(state, decoded);
 }
 
-test "durable state repairs duplicate-key execution and interrupted tool arguments" {
+test "durable state repairs malformed execution and interrupted tool arguments" {
     const alloc = std.testing.allocator;
-    const duplicate_arguments = "{\"depth\":1,\"depth\":2}";
+    const malformed_arguments = "{\"depth\":1,}";
 
     var calls = [_]session.ToolCall{.{
         .id = "call_bad",
         .name = "read_file",
-        .arguments_json = duplicate_arguments,
+        .arguments_json = malformed_arguments,
     }};
     var results = [_]session.PersistedToolResult{.{
         .tool_call_id = @constCast("call_bad"),
@@ -4945,7 +4945,7 @@ test "durable state repairs duplicate-key execution and interrupted tool argumen
             .tool_call = .{
                 .id = "call_interrupted",
                 .name = "glob_files",
-                .arguments_json = duplicate_arguments,
+                .arguments_json = malformed_arguments,
             },
         } },
     };
@@ -4979,7 +4979,7 @@ test "durable state repairs duplicate-key execution and interrupted tool argumen
     try std.testing.expectEqual(types.ToolArgumentIntegrity.valid, decoded_step.tool_calls[0].argument_integrity);
     try std.testing.expectEqual(session.PersistedToolStatus.failure, decoded_step.tool_results[0].status);
     try std.testing.expect(std.mem.find(u8, decoded_step.tool_results[0].output, "tool_execution_failed") != null);
-    try std.testing.expect(std.mem.find(u8, decoded_step.tool_results[0].output, duplicate_arguments) == null);
+    try std.testing.expect(std.mem.find(u8, decoded_step.tool_results[0].output, malformed_arguments) == null);
 
     const interrupted = decoded.history[1].interrupted.tool_call.?;
     try std.testing.expectEqualStrings("{}", interrupted.arguments_json);
@@ -5093,7 +5093,7 @@ test "current history decode rejects ambiguous malformed tool result pairings" {
     try expectMalformedPairRejected(mismatched_call[0..], mismatched_result[0..]);
 }
 
-test "current history duplicate-key repair preserves allocation failures" {
+test "current history malformed-argument repair preserves allocation failures" {
     try std.testing.checkAllAllocationFailures(
         testing_allocator.no_resize,
         checkCurrentToolArgumentRepairAllocationFailures,
@@ -6513,7 +6513,7 @@ fn checkCurrentToolArgumentRepairAllocationFailures(alloc: Allocator) !void {
     var calls = [_]session.ToolCall{.{
         .id = @constCast("call_bad"),
         .name = @constCast("read_file"),
-        .arguments_json = @constCast("{\"depth\":1,\"depth\":2}"),
+        .arguments_json = @constCast("{\"depth\":1,}"),
     }};
     var results = [_]session.PersistedToolResult{persistedResultForTest("call_bad", "read_file")};
     results[0].permission_feedback = feedback[0..];

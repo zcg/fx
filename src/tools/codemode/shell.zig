@@ -22,8 +22,12 @@ pub const default_script_shell_budget_bytes: usize = 1024 * 1024;
 /// dropped bytes.
 ///
 /// The returned slice is allocated with `allocator` and owned by the caller.
-/// It stays bounded: one budget's worth of payload plus the marker, plus
-/// JSON escaping, so this host-allocator buffer needs no separate cap.
+/// Its size is bounded: the payload plus its marker, then JSON escaping. A
+/// control byte becomes a six-byte `\u00XX` escape, so the worst case is six
+/// times the budget plus the marker and the envelope; ordinary text stays near
+/// one times, and the host's 64 MiB engine cap sits above the worst case.
+/// This buffer therefore needs no separate cap, but the six-times bound is the
+/// one to reason about, not one times.
 pub fn encodeResultJson(
     allocator: std.mem.Allocator,
     exit_code: i64,
@@ -54,4 +58,25 @@ pub fn encodeResultJson(
     try std.json.Stringify.value(body, .{}, &out.writer);
     try out.writer.writeAll(if (truncated) ",\"truncated\":true}" else ",\"truncated\":false}");
     return try out.toOwnedSlice();
+}
+
+test "json escaping stays within six times the payload budget" {
+    const alloc = std.testing.allocator;
+    const budget: usize = 64;
+    const input = try alloc.alloc(u8, budget);
+    defer alloc.free(input);
+    // A control byte becomes a six-byte \u00XX escape: the worst case for
+    // one budget's worth of output.
+    @memset(input, 0x01);
+
+    const encoded = try encodeResultJson(alloc, 0, input, budget, false);
+    defer alloc.free(encoded);
+    const envelope_and_marker: usize = 128;
+    try std.testing.expect(encoded.len <= budget * 6 + envelope_and_marker);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, encoded, .{});
+    defer parsed.deinit();
+    // The escape is reversible: the script still sees the budget's bytes.
+    try std.testing.expectEqual(@as(usize, budget), parsed.value.object.get("output").?.string.len);
+    try std.testing.expectEqual(false, parsed.value.object.get("truncated").?.bool);
 }

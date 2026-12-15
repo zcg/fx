@@ -3524,6 +3524,34 @@ test "web_fetch nat64 dns64 answers for a public host are admitted and pinned" {
     try std.testing.expect(connector.last_first_admitted_address.?.eql(&(try ip("64:ff9b::40ef:6d41", 443))));
 }
 
+test "web_fetch dual stack fake-ip answers are admitted and dialed" {
+    const alloc = std.testing.allocator;
+
+    // What a fake-ip proxy answers for a public host on this machine: the
+    // IPv6 half first, then the IPv4 half, both from the proxy's own blocks.
+    var resolver = FakeResolver{ .addresses = &.{
+        try ip("2001:2::b0", 443),
+        try ip("198.18.2.94", 443),
+    } };
+    defer resolver.deinit(alloc);
+    var connector = FakeConnector{ .responses = &.{.{ .status = .ok, .body = "ok" }} };
+    defer connector.deinit(alloc);
+
+    var target = try url_policy.normalize(alloc, "https://api.open-meteo.com/v1/forecast");
+    defer target.deinit(alloc);
+
+    var result = try fetch(alloc, target, .{}, .{
+        .resolver = resolver.resolver(),
+        .connector = connector.connector(),
+    });
+    defer result.deinit(alloc);
+
+    try std.testing.expect(result == .success);
+    try std.testing.expectEqual(@as(usize, 1), connector.calls);
+    try std.testing.expectEqual(@as(usize, 2), connector.last_admitted_len.?);
+    try std.testing.expect(connector.last_first_admitted_address.?.eql(&(try ip("2001:2::b0", 443))));
+}
+
 test "web_fetch nat64 fault hostile dns answers refuse the hop before any dial" {
     const alloc = std.testing.allocator;
 

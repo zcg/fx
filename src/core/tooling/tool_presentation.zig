@@ -1,4 +1,5 @@
 const std = @import("std");
+const tool_arguments_json = @import("../shared/tool_arguments_json.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const command_lex = @import("../shell_command/command_lex.zig");
@@ -1613,7 +1614,7 @@ pub fn startedCommandRow(
     sessions: ?LiveSessions,
     call: ToolCall,
 ) StartedCommandRow {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, call.arguments_json, .{}) catch |err| {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, call.arguments_json, tool_arguments_json.parse_options) catch |err| {
         debug_trace.logf("ui_activity", "command metadata parse failed call={s} err={s}", .{ call.id, @errorName(err) });
         return .unnamed;
     };

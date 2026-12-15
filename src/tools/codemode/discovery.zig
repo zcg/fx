@@ -12,22 +12,6 @@ pub const default_search_limit: usize = 8;
 /// above it with its own message, distinct from the shape error.
 pub const max_search_limit: usize = 65536;
 
-/// The hint attached to a triggered tools.list() catalog. It must only
-/// name APIs that actually exist in the sandbox.
-pub const catalog_hint =
-    "The catalog above may be incomplete: a byte budget dropped some tools. " ++
-    "searchTools(query) searches every tool on this surface by name, parameter, and description " ++
-    "(an optional second argument {limit: N} caps the results, default 8), and " ++
-    "describeTool(name) returns one tool's full {name, description, parameters} schema. " ++
-    "Unknown describeTool names throw with suggestions; use searchTools to discover names.";
-
-/// Budget notice appended to the tail of the catalog hint when the byte
-/// gate opens. Shape follows the tool_search limit notice in
-/// src/core/mcp/tool_search.zig: observed / effective / source / override.
-pub const catalog_budget_clause =
-    " Budget: observed={d} bytes effective={d} bytes source={s}; " ++
-    "override with --context-limit codemode_catalog_bytes=BYTES|off.";
-
 /// Maximum did-you-mean candidates describeTool reports for an unknown name.
 pub const max_describe_candidates = 5;
 
@@ -385,11 +369,11 @@ test "search breaks ties with face order" {
     try std.testing.expectEqualStrings("beta_tool", hits[1].name);
 }
 
-test "search finds tools that the listing dropped and covers every doc" {
+test "search covers every doc on the face" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    // Simulate a budgeted catalog: only glob_files is listed, but the
-    // index is built over the whole face.
+    // The index is built over every schema, so a search reaches both
+    // entries whichever order the face lists them in.
     const schemas = [_]bindings.ToolSchema{
         .{ .name = "glob_files", .schema_json =
         \\{"description":"match files","inputSchema":{"type":"object","properties":{"pattern":{"type":"string"}}}}

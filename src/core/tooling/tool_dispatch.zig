@@ -1,4 +1,5 @@
 const std = @import("std");
+const tool_arguments_json = @import("../shared/tool_arguments_json.zig");
 const lexical_relevance = @import("../shared/lexical_relevance.zig");
 const observation = @import("../agent/runtime/observation.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -335,9 +336,10 @@ pub const DispatchContext = struct {
     command_timeout_started_ms: ?i64 = null,
     captured_command_host: command_environment.Host = .native,
     run_command_backend: ?RunCommandBackend = null,
-    /// Set for one codemode call: the state its nested bridge records exits
-    /// into and reads the script budget from. Null everywhere else.
-    codemode_host: ?*tool_runtime.CodemodeHostState = null,
+    /// The full tool runtime behind this dispatch, opaque so no tool's state
+    /// type enters the generic contract. A tool that owns a host state of
+    /// its own (codemode) casts it; null where no such runtime exists.
+    runtime_context: ?*const anyopaque = null,
     subagent_provider: ?subagent_tool_provider.Provider = null,
     vision_provider: ?VisionProvider = null,
     host_tool_provider: ?HostToolProvider = null,
@@ -1313,7 +1315,7 @@ pub fn traceDeniedWebSearch(ctx: debug_trace.TraceContext, call: message.ToolCal
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var parsed = std.json.parseFromSlice(std.json.Value, arena, call.arguments_json, .{}) catch {
+    var parsed = std.json.parseFromSlice(std.json.Value, arena, call.arguments_json, tool_arguments_json.parse_options) catch {
         debug_trace.eventf("permission", "web_search_denied", ctx, "call_id={s} tool_name={s} query=<invalid-json> reason={s}", .{ call.id, call.name, @tagName(reason) });
         return;
     };

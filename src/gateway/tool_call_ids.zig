@@ -1,4 +1,5 @@
 const std = @import("std");
+const tool_arguments_json = @import("../core/shared/tool_arguments_json.zig");
 const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const collections = @import("../core/shared/collections.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
@@ -240,7 +241,7 @@ fn sameArguments(arena: std.mem.Allocator, stored: []const u8, sent: []const u8)
 /// which std.json.Stringify must never see. Allocated in `arena`.
 fn requestArguments(arena: std.mem.Allocator, arguments_json: []const u8) std.mem.Allocator.Error!?[]const u8 {
     if (json_depth.exceeds(arguments_json)) return null;
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, arguments_json, .{}) catch |err| switch (err) {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, arguments_json, tool_arguments_json.parse_options) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };

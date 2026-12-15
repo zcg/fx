@@ -1,4 +1,5 @@
 const std = @import("std");
+const tool_arguments_json = @import("../../core/shared/tool_arguments_json.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
 const transcript_blocks = @import("../render_engine/transcript_blocks.zig");
@@ -348,7 +349,7 @@ fn codemodeGroupBlock(
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();
-    const parsed = json_decode.parseFromSliceLeaky(std.json.Value, scratch, arguments_json, .{}) catch return null;
+    const parsed = json_decode.parseFromSliceLeaky(std.json.Value, scratch, arguments_json, tool_arguments_json.parse_options) catch return null;
     const script = switch (parsed) {
         .object => |object| switch (object.get("script") orelse return null) {
             .string => |value| value,
@@ -359,7 +360,7 @@ fn codemodeGroupBlock(
     const card = (codemode_card.render(alloc, .{
         .entry_id = entry_id,
         .script = script,
-        .result = record.result,
+        .result = if (record.outcome == null or record.outcome == .deferred) null else record.result,
         .detail_json = record.detail_json,
         .outcome = record.outcome,
         .result_handle = record.result_handle,
@@ -4098,7 +4099,7 @@ fn savedReadWords(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !
         .cancelled => .cancelled,
         else => return null,
     } else .running;
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, record.arguments_json orelse return null, .{}) catch |err| switch (err) {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, record.arguments_json orelse return null, tool_arguments_json.parse_options) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -18284,12 +18285,14 @@ test "a codemode call draws its script, nested calls, and output in the compact 
     };
     const arguments_json =
         "{\"script\":\"const r = await tools.call(\\\"run_command\\\", {command: \\\"echo CARD\\\"});\\ntext(\\\"OUT\\\");\"}";
-    const result = "Nested tool calls (not undone):\n- run_command: ok (3ms)\n\nCARD\n";
+    const result = "CARD\n";
+    const detail_json = "{\"calls\":[{\"name\":\"run_command\",\"status\":\"ok\",\"duration_ms\":3}]}";
     const details = [_]ToolDetailRecord{.{
         .entry_id = 1,
         .tool_name = @constCast("codemode"),
         .activity_kind = .read,
         .arguments_json = @constCast(arguments_json),
+        .detail_json = @constCast(detail_json),
         .result = @constCast(result),
         .outcome = .completed,
     }};
