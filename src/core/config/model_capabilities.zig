@@ -18,14 +18,13 @@ pub const ResolvedProviderOptions = struct {
     ultrafast: bool = false,
     parallel_tool_calls: ?bool = null,
     prompt_caching: bool = false,
-    /// Marker syntax for flagged messages; written only with
-    /// `prompt_caching`. `none` writes no markers.
+    /// Marker syntax for flagged messages; written only with `prompt_caching`
+    /// or `explicit_prefix_caching`. `none` writes no markers.
     cache_markers: CacheMarkers = .none,
-    /// Asks OpenAI GPT-5.6 and later to write no prompt-cache entries
-    /// (explicit cache mode with no breakpoints), for a request whose prefix
-    /// no later request shares. Such a model otherwise writes the whole
-    /// prompt at the cache-write price on every call.
-    skip_cache_writes: bool = false,
+    /// Caches only flagged system prefixes without Gateway automatic tail
+    /// caching, and on OpenAI GPT-5.6 and later requests explicit cache mode
+    /// so dynamic per-action tails do not trigger implicit cache writes.
+    explicit_prefix_caching: bool = false,
     /// The model takes one system message, at the start of the conversation,
     /// so the Gateway request joins the leading system messages into one.
     single_system_message: bool = false,
@@ -44,6 +43,11 @@ pub const ResolvedProviderOptions = struct {
     /// `reasoning` holds the session's first effort, and the request writer
     /// prints each turn's saved update before its message (D106).
     effort_updates: ?EffortUpdates = null,
+    /// Asks Anthropic to send the notes the model writes between tool calls
+    /// as text (`thinking.display: "updates"`), which its default leaves
+    /// empty. Set for a model that writes them
+    /// (`vercel_model_policy.writesProgressUpdates`).
+    progress_updates: bool = false,
 };
 
 /// A session's AI Gateway provider routing: the `provider_order` and
@@ -82,7 +86,24 @@ pub const GatewayRouting = struct {
         routed.provider_strict = sends and self.strict;
         return routed;
     }
+
+    /// Whether the routing keeps AI Gateway requests with the listed
+    /// providers: `provider_strict` with a list, which `apply` sends as the
+    /// `only` list. A request that cannot carry the list, such as a
+    /// `typesafeai/jev` review on AI Gateway's evaluation endpoint, must not
+    /// go. Strict with no list restricts nothing, as `apply` then sends none.
+    pub fn restricts(self: GatewayRouting) bool {
+        return self.strict and self.order.len > 0;
+    }
 };
+
+test "only a strict routing with a list restricts a request" {
+    const order = [_][]const u8{"azure"};
+    try std.testing.expect((GatewayRouting{ .order = &order, .strict = true }).restricts());
+    try std.testing.expect(!(GatewayRouting{ .order = &order }).restricts());
+    try std.testing.expect(!(GatewayRouting{ .strict = true }).restricts());
+    try std.testing.expect(!GatewayRouting.on(.codex, &order, true).restricts());
+}
 
 test "the agent's requests send the order, and other requests send only a strict list" {
     const order = [_][]const u8{ "azure", "anthropic" };
@@ -273,7 +294,7 @@ pub fn resolveForApp(comptime App: type, app: *App, model: []const u8) Capabilit
 
 // A catalog output limit that fills the whole context window cannot bound a real request, and
 // omitting the limit lets some providers stop replies at a few thousand tokens.
-const full_window_output_tokens: u32 = 32_768;
+const full_window_output_tokens: u32 = 65_536;
 const full_window_output_divisor: u32 = 8;
 
 /// The output limit for the one retry of a reply the provider cut short before
@@ -287,37 +308,28 @@ pub fn emptyLengthRetryOutputTokens(capabilities: Capabilities) ?u32 {
 }
 
 test "empty length retry limit stays inside a known context window" {
-    try std.testing.expectEqual(@as(?u32, 32_768), emptyLengthRetryOutputTokens(.{}));
-    try std.testing.expectEqual(@as(?u32, 32_768), emptyLengthRetryOutputTokens(.{ .context_window = 1_000_000 }));
+    try std.testing.expectEqual(@as(?u32, 65_536), emptyLengthRetryOutputTokens(.{}));
+    try std.testing.expectEqual(@as(?u32, 65_536), emptyLengthRetryOutputTokens(.{ .context_window = 1_000_000 }));
     try std.testing.expectEqual(@as(?u32, 8_192), emptyLengthRetryOutputTokens(.{ .context_window = 65_536 }));
     try std.testing.expectEqual(@as(?u32, null), emptyLengthRetryOutputTokens(.{ .context_window = 7 }));
 }
 
-// The raised limit after a reply was cut while calling tools, when fx chose
-// the first limit itself. Twice the full-window bound, so a reply that needed
-// a little more room fits, and well inside every provider limit fx has seen.
-const cut_reply_output_tokens: u32 = 65_536;
-
-/// The output limit for the rest of a turn after a reply was cut off while
-/// calling tools, or null to keep the limit the request had. Only a limit fx
-/// chose itself goes up: no limit, when the provider's own default ran out,
-/// or its bound on a catalog limit that fills the whole context window. A
-/// catalog limit below the window is the model's own and stays.
+/// The output limit for the rest of a turn after a reply was cut off, or null
+/// to keep the limit the request had. Only an unset limit goes up, when the
+/// provider's own default ran out; a catalog limit or fx's full-window bound
+/// already starts at the safe ceiling and stays.
 pub fn cutReplyOutputTokens(capabilities: Capabilities) ?u32 {
-    const advertised = capabilities.max_output_tokens orelse return emptyLengthRetryOutputTokens(capabilities);
-    const window = capabilities.context_window orelse return null;
-    if (advertised < window) return null;
-    const bound = @min(full_window_output_tokens, window / full_window_output_divisor);
-    const raised = @min(@min(cut_reply_output_tokens, window / full_window_output_divisor), advertised);
-    return if (raised > bound) raised else null;
+    if (capabilities.max_output_tokens != null) return null;
+    return emptyLengthRetryOutputTokens(capabilities);
 }
 
-test "a cut reply raises only a limit fx chose itself" {
+test "a cut reply raises only an unset limit" {
     const cases = [_]struct { capabilities: Capabilities, expected: ?u32 }{
-        .{ .capabilities = .{}, .expected = 32_768 },
-        .{ .capabilities = .{ .context_window = 1_000_000 }, .expected = 32_768 },
-        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 1_000_000 }, .expected = 65_536 },
-        .{ .capabilities = .{ .context_window = 400_000, .max_output_tokens = 400_000 }, .expected = 50_000 },
+        .{ .capabilities = .{}, .expected = 65_536 },
+        .{ .capabilities = .{ .context_window = 1_000_000 }, .expected = 65_536 },
+        .{ .capabilities = .{ .context_window = 400_000 }, .expected = 50_000 },
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 1_000_000 }, .expected = null },
+        .{ .capabilities = .{ .context_window = 400_000, .max_output_tokens = 400_000 }, .expected = null },
         .{ .capabilities = .{ .context_window = 131_072, .max_output_tokens = 131_072 }, .expected = null },
         .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 64_000 }, .expected = null },
         .{ .capabilities = .{ .max_output_tokens = 8_192 }, .expected = null },
@@ -392,7 +404,7 @@ test "request output limit bounds full-window catalog limits" {
         .{ .capabilities = .{ .max_output_tokens = 32_000 }, .expected = 32_000 },
         .{ .capabilities = .{ .context_window = 256_000 }, .expected = null },
         .{ .capabilities = .{ .context_window = 256_000, .max_output_tokens = 32_000 }, .expected = 32_000 },
-        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 1_000_000 }, .expected = 32_768 },
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 1_000_000 }, .expected = 65_536 },
         .{ .capabilities = .{ .context_window = 131_072, .max_output_tokens = 131_072 }, .expected = 16_384 },
         .{ .capabilities = .{ .context_window = 128_000, .max_output_tokens = 256_000 }, .expected = 16_000 },
     };
@@ -401,8 +413,46 @@ test "request output limit bounds full-window catalog limits" {
     }
 }
 
+test "full-window output fallback allows 65536 tokens while staying inside one eighth of the context window" {
+    try std.testing.expectEqual(@as(?u32, 65_536), requestOutputTokens(.{ .context_window = 1_000_000, .max_output_tokens = 1_000_000 }));
+    try std.testing.expectEqual(@as(?u32, 65_536), requestOutputTokens(.{ .context_window = 1_048_576, .max_output_tokens = 1_048_576 }));
+    try std.testing.expectEqual(@as(?u32, 62_500), requestOutputTokens(.{ .context_window = 500_000, .max_output_tokens = 500_000 }));
+    try std.testing.expectEqual(@as(?u32, 32_768), requestOutputTokens(.{ .context_window = 262_144, .max_output_tokens = 262_144 }));
+    try std.testing.expectEqual(@as(?u32, 65_536), emptyLengthRetryOutputTokens(.{}));
+    try std.testing.expectEqual(@as(?u32, 65_536), emptyLengthRetryOutputTokens(.{ .context_window = 1_000_000 }));
+    try std.testing.expectEqual(@as(?u32, 65_536), cutReplyOutputTokens(.{}));
+    try std.testing.expectEqual(@as(?u32, 65_536), cutReplyOutputTokens(.{ .context_window = 1_000_000 }));
+    try std.testing.expectEqual(@as(?u32, null), cutReplyOutputTokens(.{ .context_window = 1_000_000, .max_output_tokens = 1_000_000 }));
+}
+
+/// Whether a model's levels can refuse `effort`. The default effort names no
+/// level, so every model takes it: no host checks it against a catalog, or
+/// waits for one to check it.
+pub fn effortNeedsCatalog(effort: types.ReasoningEffort) bool {
+    return !effort.isDefault();
+}
+
+/// The mark a launch `--effort` puts on a session's turn settings
+/// (`AgentTurnSettings.effort_if_unlisted`): `own`, the effort the session
+/// runs at without the flag, which the turn that checks `launch` runs at
+/// when the model does not list it. Null when `launch` needs no check
+/// (`effortNeedsCatalog`), so no turn waits for the catalog.
+pub fn launchEffortMark(launch: types.ReasoningEffort, own: types.ReasoningEffort) ?types.ReasoningEffort {
+    return if (effortNeedsCatalog(launch)) own else null;
+}
+
+test "only a launch effort that names a level marks the turn's check" {
+    const low = types.ReasoningEffort.literal("low");
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, low), launchEffortMark(.literal("xhigh"), low));
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, low), launchEffortMark(low, low));
+    // `--effort default`, `auto`, and `adaptive` all parse to the default.
+    for ([_][]const u8{ "default", "auto", "adaptive" }) |name| {
+        try std.testing.expectEqual(@as(?types.ReasoningEffort, null), launchEffortMark(types.ReasoningEffort.parse(name).?, low));
+    }
+}
+
 pub fn reasoningEffortSupported(capabilities: Capabilities, effort: types.ReasoningEffort) bool {
-    if (effort.isDefault()) return true;
+    if (!effortNeedsCatalog(effort)) return true;
     for (effectiveReasoningEfforts(capabilities).slice()) |option| {
         if (option.eql(effort)) return true;
     }
@@ -505,6 +555,15 @@ pub const EffortVerdict = union(enum) {
 pub const CatalogRead = struct {
     capabilities: Capabilities,
     catalog_read: bool,
+};
+
+/// What the turn that checked a launch effort settled: the effort it runs
+/// at, and whether the model refused the launch effort, which no later
+/// session of the launch tries again. A refused effort can equal the one
+/// the turn runs at, such as a launch effort equal to the session's own.
+pub const SettledLaunchEffort = struct {
+    effort: types.ReasoningEffort,
+    refused: bool,
 };
 
 /// The one decision on an effort the person chose: `catalog_read` says

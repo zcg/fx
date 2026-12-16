@@ -1,4 +1,5 @@
 const std = @import("std");
+const test_env = @import("build_test_env.zig");
 
 const UpdateChannel = enum { stable, dev };
 
@@ -53,7 +54,7 @@ pub fn build(b: *std.Build) void {
 
     const git_commit = readGitCommit(b);
     const build_number = readBuildNumber(b);
-    const app_version = readAppVersion(b);
+    const app_version = @import("src/version.zig").version;
     const update_channel = b.option(UpdateChannel, "update-channel", "Build update channel (stable or dev)") orelse .stable;
     // Builds and runs the unit suites on Windows, where they are left out by
     // default because most of them model POSIX behavior. A run there reports
@@ -87,7 +88,17 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(bool, "libfx_kernel", false);
     build_options.addOption([]const u8, "google_oauth_client_secret", readGoogleOAuthClientSecret(b));
 
-    const fuzz_corpora = readFuzzCorpora(b);
+    const fuzz_target = b.option(
+        []const u8,
+        "fuzz-target",
+        "Run only this fuzz target from " ++ fuzz_registry_path,
+    );
+    const fuzz_extra_input = b.option(
+        []const u8,
+        "fuzz-extra-input",
+        "Replay this file as one more saved input of the -Dfuzz-target target",
+    );
+    const fuzz_corpora = withFuzzExtraInput(b, readFuzzCorpora(b), fuzz_target, fuzz_extra_input);
     const fuzz_corpus = addFuzzCorpusModule(b, fuzz_corpora);
     // Encodes the fuzz tests' inline seeds the way they read them.
     const fuzz_seed = b.createModule(.{
@@ -140,6 +151,29 @@ pub fn build(b: *std.Build) void {
     }
     b.installArtifact(exe);
 
+    // A single-threaded build that reaches the gateway's cancel watcher must
+    // not compile, because the watcher runs beside its request
+    // (`spawn_gateway_cancel_watcher` in src/gateway/client.zig). This step
+    // builds one that reaches it and expects that refusal, so a change that
+    // drops the refusal fails the step.
+    const watcher_check = b.addObject(.{
+        .name = "single-threaded-watcher-check",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/single_threaded_watcher_check.zig"),
+            .target = target,
+            .optimize = .debug,
+            .single_threaded = true,
+        }),
+    });
+    watcher_check.root_module.addImport("build_options", build_options.createModule());
+    watcher_check.root_module.addImport("fuzz_corpus", fuzz_corpus);
+    watcher_check.root_module.addImport("fuzz_seed", fuzz_seed);
+    _ = addSessionManager(b, watcher_check.root_module, target, .debug, null, fuzz_corpora);
+    attachColdBlobs(b, watcher_check.root_module);
+    watcher_check.expect_errors = .{ .contains = "a gateway request's watcher runs beside the request, so a single-threaded build cannot send one" };
+    const watcher_check_step = b.step("check-single-threaded-watcher", "Check that a single-threaded build refuses the gateway's cancel watcher");
+    watcher_check_step.dependOn(&watcher_check.step);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();
@@ -172,6 +206,7 @@ pub fn build(b: *std.Build) void {
     test_paths.addOptionPathUntracked("source_root", b.path("src"));
     const test_paths_module = test_paths.createModule();
     exe.root_module.addImport("test_paths", test_paths_module);
+    addModsServeLab(b, exe.root_module, target, optimize);
     // The unit tests for the Linux PGSO step that relinks them from
     // transformed code. It builds them position independent: a test there
     // defines the wasm host's `extern "fx"` functions itself, and Zig rejects
@@ -188,6 +223,11 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run tests");
     const session_manager_test_step = b.step("test-session-manager", "Run the session manager's tests");
+    const test_fx_step = b.step("test-fx", "Run fx's own unit tests, without the session manager and fuzz seed tests");
+    // Deferred, so it runs at the end of build(), after the last build joins
+    // `test`, wherever that is.
+    const test_other_step = b.step("test-other", "Run the test builds that `test` runs besides fx's own unit tests");
+    defer addTestOtherStep(test_step, test_fx_step, test_other_step);
 
     // The unit suites model POSIX behavior, so they are not built on Windows.
     // Everything below them - benchmarks and the platform probes - still is,
@@ -207,8 +247,12 @@ pub fn build(b: *std.Build) void {
             exe_tests.pie = true;
             exe_tests.name = "fx-dev";
         }
-        const run_exe_tests = b.addRunArtifact(exe_tests);
+        const run_exe_tests = runTests(b, exe_tests);
         run_exe_tests.step.dependOn(b.getInstallStep());
+        test_fx_step.dependOn(&run_exe_tests.step);
+        // The unit tests run threaded, so they cannot see the refusal; each unit
+        // test run builds the check beside them.
+        test_fx_step.dependOn(&watcher_check.step);
         // Tests launch the installed fx binary, and the session boundary test
         // walks the source tree.
         // The session manager's own tests, as fx compiles it (no hooks).
@@ -217,13 +261,23 @@ pub fn build(b: *std.Build) void {
             .filters = test_filters,
         });
 
-        const run_session_manager_tests = b.addRunArtifact(session_manager_tests);
+        const run_session_manager_tests = runTests(b, session_manager_tests);
         // And with its fault and trace hooks, whose tests fx's build leaves out.
         const session_manager_hook_tests = b.addTest(.{
             .root_module = sessionManagerModule(b, target, optimize, null, true, fuzz_corpora),
             .filters = test_filters,
         });
         session_manager_hook_tests.root_module.sanitize_thread = sanitize_thread;
+        const session_manager_hook_surface_tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tests/tla/session_manager/trace/hooks_surface_test.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        session_manager_hook_surface_tests.root_module.addImport("session_manager", session_manager_hook_tests.root_module);
+        session_manager_hook_surface_tests.root_module.sanitize_thread = sanitize_thread;
         if (sanitize_thread and target.result.os.tag == .linux and
             (target.result.cpu.arch == .x86_64 or target.result.cpu.arch == .aarch64))
         {
@@ -242,30 +296,35 @@ pub fn build(b: *std.Build) void {
             session_manager.addObject(tsan_mremap);
             session_manager_hook_tests.root_module.addObject(tsan_mremap);
         }
-        const run_session_manager_hook_tests = b.addRunArtifact(session_manager_hook_tests);
+        const run_session_manager_hook_tests = runTests(b, session_manager_hook_tests);
+        const run_session_manager_hook_surface_tests = runTests(b, session_manager_hook_surface_tests);
         session_manager_test_step.dependOn(&run_session_manager_tests.step);
         session_manager_test_step.dependOn(&run_session_manager_hook_tests.step);
+        session_manager_test_step.dependOn(&run_session_manager_hook_surface_tests.step);
 
         test_step.dependOn(&run_exe_tests.step);
+        test_step.dependOn(&watcher_check.step);
         test_step.dependOn(&run_session_manager_tests.step);
         test_step.dependOn(&run_session_manager_hook_tests.step);
-        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fuzz_seed })).step);
+        test_step.dependOn(&run_session_manager_hook_surface_tests.step);
+        test_step.dependOn(&runTests(b, b.addTest(.{ .root_module = fuzz_seed })).step);
+        test_step.dependOn(&runTests(b, b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("build_test_env.zig"),
+            .target = target,
+            .optimize = optimize,
+        }) })).step);
     } else {
         // The suites are not built on Windows without the flag, so a bare
         // `zig build test` would exit zero having run nothing. Report that
         // instead of a green build that proves nothing.
         const no_suites = b.addFail("on Windows the unit suites need -Dwindows-tests");
         test_step.dependOn(&no_suites.step);
+        test_fx_step.dependOn(&no_suites.step);
     }
 
     const fuzz_step = b.step(
         "fuzz",
         "Replay the fuzz targets' saved inputs; add --fuzz=N to search N new inputs",
-    );
-    const fuzz_target = b.option(
-        []const u8,
-        "fuzz-target",
-        "Run only this fuzz target from " ++ fuzz_registry_path,
     );
     const fuzz_root = b.createModule(.{
         .root_source_file = b.path("src/fuzz_targets.zig"),
@@ -337,7 +396,7 @@ pub fn build(b: *std.Build) void {
         const flight_recorder_lab_tests = b.addTest(.{
             .root_module = flight_recorder_lab.root_module,
         });
-        const run_flight_recorder_lab_tests = b.addRunArtifact(flight_recorder_lab_tests);
+        const run_flight_recorder_lab_tests = runTests(b, flight_recorder_lab_tests);
         test_step.dependOn(&run_flight_recorder_lab_tests.step);
         const test_flight_recorder_lab_step = b.step(
             "test-flight-recorder-lab",
@@ -471,6 +530,17 @@ pub fn build(b: *std.Build) void {
     const run_bench_step = b.step("run-bench-file-index", "Build and run file_index search benchmark");
     run_bench_step.dependOn(&run_bench.step);
 
+    const file_index_bench_tests = b.addTest(.{
+        .root_module = file_index_bench.root_module,
+    });
+    const run_file_index_bench_tests = runTests(b, file_index_bench_tests);
+    test_step.dependOn(&run_file_index_bench_tests.step);
+    const test_file_index_bench_step = b.step(
+        "test-bench-file-index",
+        "Run the file_index search benchmark's tests",
+    );
+    test_file_index_bench_step.dependOn(&run_file_index_bench_tests.step);
+
     // --- grep_files scan benchmark ---
     const grep_bench = b.addExecutable(.{
         .name = "grep-bench",
@@ -532,7 +602,7 @@ pub fn build(b: *std.Build) void {
         "benchmark_exports",
         benchmark_exports_mod,
     );
-    const run_ui_activity_bench_tests = b.addRunArtifact(ui_activity_bench_tests);
+    const run_ui_activity_bench_tests = runTests(b, ui_activity_bench_tests);
     test_step.dependOn(&run_ui_activity_bench_tests.step);
     const test_ui_activity_bench_step = b.step(
         "test-ui-activity-benchmark",
@@ -584,9 +654,7 @@ pub fn build(b: *std.Build) void {
         "benchmark_exports",
         benchmark_exports_mod,
     );
-    const run_approval_review_bench_tests = b.addRunArtifact(
-        approval_review_bench_tests,
-    );
+    const run_approval_review_bench_tests = runTests(b, approval_review_bench_tests);
     test_step.dependOn(&run_approval_review_bench_tests.step);
     const test_approval_review_bench_step = b.step(
         "test-approval-review-benchmark",
@@ -635,6 +703,56 @@ pub fn build(b: *std.Build) void {
             "pgso-ir requires -Dpgso-artifact",
         );
         pgso_ir_step.dependOn(&missing_artifact.step);
+    }
+
+    addTestCompileStep(b, exe, test_step);
+    refuseTestRunsWithTmux(b);
+}
+
+/// `test-other` runs every build that `test` runs and `test-fx` does not: the
+/// session manager's, fuzz seed's, lab's, and benchmark tests. build() defers
+/// this call, so a build added to `test` anywhere in it lands in `test-other`
+/// with no edit here. Then `test` is exactly `test-fx` and `test-other`
+/// together, unless `test-fx` runs a build that `test` does not, which fails
+/// the build here. Linux CI runs `test-other` in its own unit job, beside the
+/// shards that each run `test-fx` with their filters
+/// (.github/workflows/ci.yml, scripts/unit_test_shards.py).
+fn addTestOtherStep(test_step: *std.Build.Step, test_fx_step: *std.Build.Step, test_other_step: *std.Build.Step) void {
+    for (test_step.dependencies.items) |dependency| {
+        if (std.mem.findScalar(*std.Build.Step, test_fx_step.dependencies.items, dependency) == null) test_other_step.dependOn(dependency);
+    }
+    for (test_fx_step.dependencies.items) |dependency| {
+        if (std.mem.findScalar(*std.Build.Step, test_step.dependencies.items, dependency) == null) {
+            std.debug.panic("test-fx runs '{s}', which test does not run, so test is not test-fx and test-other together", .{dependency.name});
+        }
+    }
+}
+
+/// `test-compile` compiles fx and every unit test binary that `test` runs, for
+/// the build's target, and runs none of them. Each test binary gets a twin
+/// with the same root module and filters that nothing runs or installs, so
+/// Zig analyzes it with -fno-emit-bin: an error in code for that target fails
+/// the step, and no LLVM pass or link runs. Linux CI runs it for the macOS
+/// targets (.github/workflows/ci.yml), since a Run step of a macOS binary
+/// fails on Linux.
+fn addTestCompileStep(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *std.Build.Step) void {
+    const step = b.step("test-compile", "Compile fx and every unit test binary that `test` runs, without running or linking them");
+    step.dependOn(&b.addExecutable(.{ .name = exe.name, .root_module = exe.root_module }).step);
+    for (test_step.dependencies.items) |dependency| {
+        if (dependency.cast(std.Build.Step.Run)) |run| {
+            const tests = run.producer orelse std.debug.panic("test-compile: the test step runs '{s}', which is not a built binary", .{dependency.name});
+            step.dependOn(&b.addTest(.{ .name = tests.name, .root_module = tests.root_module, .filters = tests.filters }).step);
+        } else if (dependency.cast(std.Build.Step.Compile)) |compile| {
+            // A compile that `test` checks itself, such as the single-threaded
+            // watcher check, which expects its compile error.
+            step.dependOn(&compile.step);
+        } else if (dependency.cast(std.Build.Step.Fail) != null) {
+            // A fail step, such as the Windows suites gate, has no compile to check;
+            // it still fails `test` itself when run.
+            continue;
+        } else {
+            std.debug.panic("test-compile: no compile-only form for the test step's '{s}'", .{dependency.name});
+        }
     }
 }
 
@@ -951,22 +1069,6 @@ fn readGoogleOAuthClientSecretFile(b: *std.Build) []const u8 {
     };
 }
 
-fn readAppVersion(b: *std.Build) []const u8 {
-    b.dependOnFileContents(b.path("src/main.zig"));
-    const main_path = b.pathJoin(&.{ b.root.sub_path, "src/main.zig" });
-    const bytes = b.root.root_dir.handle.readFileAlloc(b.graph.io, main_path, b.allocator, .limited(1024 * 1024)) catch
-        @panic("could not read src/main.zig to resolve app version");
-    defer b.allocator.free(bytes);
-
-    const prefix = "pub const version = \"";
-    const start = (std.mem.find(u8, bytes, prefix) orelse
-        @panic("could not find pub const version in src/main.zig")) + prefix.len;
-    const end_rel = std.mem.findScalar(u8, bytes[start..], '"') orelse
-        @panic("could not parse pub const version in src/main.zig");
-    return b.allocator.dupe(u8, bytes[start .. start + end_rel]) catch
-        @panic("could not allocate app version");
-}
-
 const fuzz_registry_path = "tests/fuzz/targets.json";
 const fuzz_corpus_dir = "tests/fuzz/corpus";
 /// A saved input this large is almost certainly a mistake, such as a build
@@ -1032,6 +1134,38 @@ fn readFuzzCorpora(b: *std.Build) []const FuzzCorpus {
         corpus.* = .{ .target = fuzz_target, .inputs = readFuzzInputs(b, fuzz_target.name) };
     }
     rejectUnregisteredCorpusFolders(b, registry.targets);
+    return corpora;
+}
+
+/// `corpora` with the file at `path`, absolute or from the working folder,
+/// as one more saved input of the target that `selected` names, after its
+/// own. A caller such as scripts/fuzz_nightly.py replays an input this way
+/// without writing it into tests/fuzz/corpus/, where a run stopped before
+/// its cleanup would leave it for every later build to replay (FXC-4208).
+/// The file needs a selected target to join, and is held to a saved input's
+/// size limit.
+fn withFuzzExtraInput(
+    b: *std.Build,
+    corpora: []const FuzzCorpus,
+    selected: ?[]const u8,
+    path: ?[]const u8,
+) []const FuzzCorpus {
+    const extra_path = path orelse return corpora;
+    const name = selected orelse
+        std.process.fatal("-Dfuzz-extra-input needs -Dfuzz-target, the target whose saved inputs it joins", .{});
+    for (corpora, 0..) |corpus, index| {
+        if (!std.mem.eql(u8, corpus.target.name, name)) continue;
+        const input = std.Io.Dir.cwd().readFileAlloc(b.graph.io, extra_path, b.allocator, .limited(max_fuzz_input_bytes + 1)) catch |err| switch (err) {
+            error.StreamTooLong => std.process.fatal("{s} is larger than 1 MiB", .{extra_path}),
+            else => std.process.fatal("could not read {s}: {t}", .{ extra_path, err }),
+        };
+        const joined = b.allocator.dupe(FuzzCorpus, corpora) catch |err|
+            std.process.fatal("could not add {s} to {s}: {t}", .{ extra_path, name, err });
+        joined[index].inputs = std.mem.concat(b.allocator, []const u8, &.{ corpus.inputs, &.{input} }) catch |err|
+            std.process.fatal("could not add {s} to {s}: {t}", .{ extra_path, name, err });
+        return joined;
+    }
+    // An unknown target fails the fuzz step itself (`addFuzzStep`).
     return corpora;
 }
 
@@ -1172,19 +1306,79 @@ fn addFuzzStep(
             .filters = binary.filters,
             .use_llvm = true,
         });
-        const run_tests = b.addRunArtifact(tests);
-        withoutTmux(run_tests);
-        step.dependOn(&run_tests.step);
+        step.dependOn(&runTests(b, tests).step);
     }
 }
 
-/// Runs fx's tests outside the developer's tmux: with no `TMUX` or
-/// `TMUX_PANE`, a tmux command a test runs cannot find the server the build
-/// was started in. `src/ui/tmux_command.zig` also gives every test call a
-/// private socket.
-fn withoutTmux(run: *std.Build.Step.Run) void {
-    run.removeEnvironmentVariable("TMUX");
-    run.removeEnvironmentVariable("TMUX_PANE");
+/// Runs the test binary `tests` outside the developer's tmux, with the
+/// environment `build_test_env.zig` names: no `TMUX` or `TMUX_PANE`, and
+/// `TMUX_TMPDIR` the build's cache folder, so tmux puts any server a test or
+/// a program it starts reaches there and never finds the server the build
+/// was started in. Every test run goes through here, and
+/// `refuseTestRunsWithTmux` stops the build at a test run that does not.
+fn runTests(b: *std.Build, tests: *std.Build.Step.Compile) *std.Build.Step.Run {
+    const run = b.addRunArtifact(tests);
+    for (test_env.removed) |name| run.removeEnvironmentVariable(name);
+    run.setEnvironmentVariable("TMUX_TMPDIR", test_env.tmux_tmpdir);
+    return run;
+}
+
+/// Stops the build, before any step runs, at a step that runs a test binary
+/// and did not come from `runTests`, so a test run added later cannot reach
+/// the developer's tmux. It reads every step that a top-level step depends
+/// on, so it finds such a run however the build reaches it.
+fn refuseTestRunsWithTmux(b: *std.Build) void {
+    var seen: std.ArrayList(*std.Build.Step) = .empty;
+    var pending: std.ArrayList(*std.Build.Step) = .empty;
+    var refused: std.ArrayList(u8) = .empty;
+    for (b.top_level_steps.values()) |top| pending.append(b.allocator, &top.step) catch @panic("OOM");
+    while (pending.pop()) |step| {
+        if (std.mem.findScalar(*std.Build.Step, seen.items, step) != null) continue;
+        seen.append(b.allocator, step) catch @panic("OOM");
+        pending.appendSlice(b.allocator, step.dependencies.items) catch @panic("OOM");
+        const run = step.cast(std.Build.Step.Run) orelse continue;
+        const producer = run.producer orelse continue;
+        if (!producer.kind.isTest() or !test_env.keepsTmux(run.environ_map)) continue;
+        const root = if (producer.root_module.root_source_file) |path| path.getDisplayName() else producer.name;
+        refused.print(b.allocator, "\n  {s} ({s})", .{ step.name, root }) catch @panic("OOM");
+    }
+    if (refused.items.len != 0) {
+        std.process.fatal("build.zig: these steps run a test binary with the developer's tmux environment (TMUX, TMUX_PANE, TMUX_TMPDIR); make each with runTests:{s}", .{refused.items});
+    }
+}
+
+/// The `serve-walk` lab of `tests/tla/drivers/mods/driver.ts`. The driver
+/// builds it from a staged copy of `src/`, some copies with planted bugs, so
+/// it passes the lab's root file in. The lab imports every module fx's own
+/// root module imports, so a module added to fx reaches the lab too.
+fn addModsServeLab(
+    b: *std.Build,
+    fx_root: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+) void {
+    const step = b.step("mods-serve-lab", "Build the mod store serve-walk lab from -Dmods-serve-lab-root");
+    const root = b.option(
+        std.Build.LazyPath,
+        "mods-serve-lab-root",
+        "Root file of the mod store serve-walk lab, in a staged copy of src/",
+    ) orelse {
+        step.dependOn(&b.addFail("mods-serve-lab needs -Dmods-serve-lab-root=<staged src>/lab_serve_root.zig").step);
+        return;
+    };
+    const lab = b.addExecutable(.{
+        .name = "lab_serve",
+        .root_module = b.createModule(.{
+            .root_source_file = root,
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    for (fx_root.import_table.keys(), fx_root.import_table.values()) |name, module| {
+        lab.root_module.addImport(name, module);
+    }
+    step.dependOn(&b.addInstallArtifact(lab, .{}).step);
 }
 
 var cached_cold_blobs: ?*std.Build.Module = null;

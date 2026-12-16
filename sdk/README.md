@@ -55,9 +55,11 @@ agent.session(sessionId).prompt("Start with the schema.");
 
 - **One turn at a time.** A prompt sent while a turn runs waits behind it, even when it reaches a different server.
 - **Turns finish on their own.** A turn runs to the end whether or not anyone reads its events, and a turn nobody reads holds no connection open: its view starts reading only once you use its events, `readable` or `result`. Stop it with `session.cancel()`, or with the `signal` you passed to `prompt()`.
-- **Steering.** `session.steer(input)` steers the running turn the way the fx CLI does. While the model streams a reply, the steer cuts it short and the turn continues with it. While a tool runs, the steer waits for the tool. A steer sent while a turn waits to start joins that turn, and when no turn runs or waits, the steer becomes the next turn. A steer with images can't join a turn, so the running turn ends at its next safe point and the steer runs next. Its images are saved once with the session before the steer is sent, as a prompt's are, and a steer whose image can't be saved throws the store's error.
+- **A cancel stops only the running turn.** `session.cancel()` ends the turn that runs when the cancel is stored. A prompt that waits behind that turn is a turn of its own, so it still runs next, once. To stop one prompt whether it runs or waits, abort the `signal` you passed to its `prompt()`.
+- **Steering.** `session.steer(input)` steers the running turn the way the fx CLI does. While the model streams a reply, the steer cuts it short and the turn continues with it. While a tool runs, the steer waits for the tool. A steer sent while a turn waits to start joins that turn, and when no turn runs or waits, the steer becomes the next turn. A steer with images can't join a turn, so the running turn ends at its next safe point and the steer runs next. Its images are saved once with the session before the steer is sent, as a prompt's are, and a steer whose image can't be saved throws the store's error. A steer is guidance for the model, whatever it says: a steer such as "stop it" doesn't cancel the turn, and the turn ends however the model ends it. Use `session.cancel()` or a prompt's `signal` to cancel.
 - **Retries are safe.** Give a prompt or a steer a `messageId`, and a repeated request with the same id runs nothing new. A repeated prompt follows the original turn, and its result has `repeated: true`. One id names one input, so a steer that reuses a prompt's id is rejected with `FX_MESSAGE_ID_IN_USE`. A steer's `user_message` event carries its id as `id` where it joined a turn.
 - **Inputs have a size limit.** A prompt or steer whose input, with the session's `context` and settings, comes to more than 8 MiB of JSON is rejected with `FX_INPUT_TOO_LARGE` before anything is stored. The model can't take a larger one.
+- **A closed agent takes no more calls.** Once `agent.close()` is called, its sessions throw or reject with "agent is closed", so an old session object can't start a turn, steer or cancel one, or read the session, even when another agent now runs it.
 - **A refused prompt is never stored.** `prompt()` checks a prompt as the engine's `prompt()` does and throws a `TypeError` or `RangeError` for one libfx would refuse, such as an empty prompt, base64 that isn't canonical, an image whose bytes aren't its type, or more than 8 images. A prompt whose `signal` aborts before the prompt is stored isn't stored either, and its turn ends `cancelled`.
 
 Each conversation can bring its own settings, which apply to the turns that session object starts:
@@ -313,9 +315,11 @@ Every MCP tool comes with `idempotent: false`, since a server's hints can't be t
 createFxAgent({ model: { id: "anthropic/claude-opus-5.5", effort: "high", fast: true } });
 ```
 
+libfx reads a model id the way the fx CLI reads `FX_MODEL`: it trims the spaces around it, so `" anthropic/claude-opus-5.5 "` is that model, and an id of only spaces, such as `" "`, names no model, so AI Gateway uses fx's built-in one and a provider that needs a model refuses it. An empty string is refused. Earlier versions of libfx sent such an id as written.
+
 `effort` and `fast` mean the same as the fx CLI's `--effort` and `--fast` flags. `ultrafast: true` asks for the faster, more expensive service tier on models that offer it. A setting the model doesn't support fails with an error whose `code` names it, such as `LIBFX_MODEL_UNSUPPORTED_EFFORT`.
 
-`listModels({ apiKey })` returns the ids of AI Gateway's language models. Behind a proxy that forwards only chat requests, pass the catalog yourself as `modelCatalog`, and the agent won't fetch it.
+`listModels({ apiKey })` returns the ids of AI Gateway's chat models: its language models, its routers, such as `vercel/auto`, and your team's virtual models, such as `vmc/<name>`. Behind a proxy that forwards only chat requests, pass the catalog yourself as `modelCatalog`, and the agent won't fetch it.
 
 ## Providers
 
@@ -378,7 +382,7 @@ const credentials = await completeDeviceSignIn(device);
 
 ### Google Gemini
 
-`provider: "google"` runs on Google's Gemini API with a Gemini API key:
+`provider: "google"` runs on Google's Gemini API with a Gemini API key by default:
 
 ```js
 const agent = createFxAgent({
@@ -388,7 +392,26 @@ const agent = createFxAgent({
 });
 ```
 
-Name a Gemini model such as `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, or `gemini-3.5-flash-lite`, here or in `agent.session(id, { model })`. Requests go to `/v1beta/interactions` with `x-goog-api-key`. Keys aren't refreshed, so `onCredentials` and `refreshLock` don't apply. In libfx, only the Gemini API key route is supported; the Google AI Ultra plan sign-in is available in the fx CLI and TUI.
+Name a Gemini model such as `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, or `gemini-3.5-flash-lite`, here or in `agent.session(id, { model })`. Requests go to `/v1beta/interactions` with `x-goog-api-key`. Keys aren't refreshed, so `onCredentials` and `refreshLock` don't apply.
+
+For a local app with an approved Google desktop OAuth client, pass `googlePlan: true` to run on a user's Google AI Ultra plan instead:
+
+```js
+const agent = createFxAgent({
+  provider: "google",
+  googlePlan: true,
+  model: "gemini-4-neon",
+  credentials: async ({ provider, sessionId }) => ({ accessToken: await tokens.load(provider, sessionId) }),
+});
+```
+
+Requests go to `/v1beta/interactions:createPerUserQuota` with `Authorization: Bearer` (never `x-goog-api-key` or `DPoP`). `credentials()` must return only `{ accessToken }`, never a refresh token or API key.
+
+The Google plan route is scoped to local apps only:
+
+- Your app owns user consent, account selection, token renewal, and sign-out. libfx does not run Google OAuth sign-in, does not read fx's saved login, and never switches automatically between plan and API key billing.
+- A rejected token ends the turn with Google's plan error so your app can renew the token or sign the user in again. `onCredentials` and `refreshLock` don't apply.
+- Do not ship Google's desktop OAuth client secret to a browser.
 
 ### Several servers, one account
 
@@ -424,7 +447,7 @@ Saved sessions follow the agent's provider: point an agent at another base URL a
 
 ### Where credentials go
 
-libfx adds Google, ChatGPT, Grok and custom-provider credentials to each request in JavaScript, just before it's sent, and sends them only to that provider. They never reach the engine. No credential is written to a saved session or passed to `onEvent`, and if a server quotes a key or token back in an error, libfx masks it before the error reaches the turn.
+libfx adds Google, ChatGPT, Grok and custom-provider credentials to each request in JavaScript, just before it's sent, and sends them only to that provider. They never reach the engine. A request with credentials, AI Gateway's key or token included, doesn't follow a redirect, so the turn ends on it as an error; a `fetch` you pass must keep the request's `redirect: "manual"`. No credential is written to a saved session or passed to `onEvent`, and if a server quotes a key or token back in an error, libfx masks it before the error reaches the turn.
 
 ## Images
 
@@ -504,7 +527,7 @@ An engine differs from a session:
 
 - On AI Gateway, it needs an `apiKey`.
 - One prompt runs at a time, and breaking out of a turn's events cancels the turn.
-- The turn itself has `cancel()` and `steer()`. Like a session's steer, it cuts a streaming reply short and waits for a running tool, and it takes text only.
+- The turn itself has `cancel()` and `steer()`. Like a session's steer, it cuts a streaming reply short and waits for a running tool, and it takes text only. `steer()` resolves `{ id }` once the turn takes the steer, and with `persistence` once its acceptance is stored too. When the turn ends first, as a cancel or an abort ends it, the model never saw the steer, and `steer()` rejects with "the turn ended before it took the steer". An `id` names one steer of the turn: a steer with the `id` of an earlier steer in the turn, open, taken, or withdrawn, rejects at once with "Invalid or repeated input id", as a saved session's journal takes each id once per turn. One the turn refused before accepting it, such as when its queue is full, holds no `id`, and `withdraw()` finds nothing to take back. The next turn takes the `id` again. A steer sent while a tool runs is taken after that tool, so await it outside the tool; code that awaited `steer()` inside a tool before the tool could finish now waits forever.
 
 To have the engine record the conversation as it runs, pass a `persistence` store instead of a checkpoint. A new engine on the same store can then `resume()` a turn the last process left open. A store needs two methods and can add a third, and the bytes are opaque, so it never has to understand them:
 
@@ -534,7 +557,9 @@ The engine sends one `append()` at a time, and everything that happens while one
 
 When a turn has crashed the engine three times, `resume()` does not continue it: fx sends no model request and runs no tool again, the stream sends fx's notice as text, the stream and `result` reject with an error whose `code` is `"crash_loop"`, and a later `resume()` returns `null`. In a durable session, the turn ends with a `turn_end` whose `stopReason` is `"error"` and whose `error.code` is `"crash_loop"`. Each resume counts the crash it resumes from. A yield, a durable hand-off, and a deadline cut-off are not crashes, but a process that dies during the turn, such as on an unhandled SIGTERM, is.
 
-A journal or `checkpoint` from a newer libfx fails with `FxJournalVersionError`. `createMemoryPersistence()` is a reference store for tests.
+A turn's `cancel()` goes into the journal ahead of the turn's end: on the native backend as soon as it is called, and on WebAssembly when the turn next sees it, such as when the tool call it waits for comes back. The turn's `result` says `cancelled` only once the turn's records are stored. A cancel that comes after the turn yielded ends the turn first; when fx cannot end it then, as when the core stops, the result says `yielded`, and the turn stays open as any yielded turn does. If the process stops after the cancel is stored and before the turn's end is, `resume()`, or `prompt()` with that turn's `turnId`, ends the turn as `cancelled`: it sends no model request, runs no tool call again, and asks `onAmbiguous` about none. A new `prompt()` ends that turn as cancelled too. In a durable session, a worker that finds a cancel of the open turn in the session's log ends the turn the same way.
+
+A journal or `checkpoint` from a newer libfx fails with `FxJournalVersionError`. So does a journal that holds a cancel, when an older libfx loads it. `createMemoryPersistence()` is a reference store for tests.
 
 ## Runtimes
 
@@ -569,6 +594,8 @@ await terminal.interactive;
 ```
 
 This is the fx CLI's interface compiled to WebAssembly. Your page supplies storage for its sessions, settings and sign-in, and can give it a workspace that runs commands. See [Terminal](https://fx.sh/docs/lib/terminal).
+
+The terminal's sign-in, model and usage requests carry a credential or a sign-in code, so none follows a redirect: fx takes a redirect as a refused or failed request. A `fetch` you pass must keep each request's `redirect: "manual"`.
 
 ## Entry points
 

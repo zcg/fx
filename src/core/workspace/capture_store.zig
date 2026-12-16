@@ -79,6 +79,17 @@ const session_adapter = @import("../session/session_adapter.zig");
 
 const Allocator = std.mem.Allocator;
 
+/// Whether a test runs as the POSIX superuser, who ignores file modes and can
+/// read or write a folder whose bits deny it. Windows has no uid: access is
+/// decided by ACLs and mode bits never grant or deny it.
+fn runsAsRoot() bool {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
+        return false;
+    } else {
+        return std.c.getuid() == 0;
+    }
+}
+
 /// The repository a capture read, as absolute paths with every symlink
 /// resolved, so two spellings of one repository name the same one.
 pub const Repository = struct {
@@ -404,7 +415,7 @@ const Run = struct {
             error.Canceled => return self.ioFail("lock_stat", path, err),
             else => return self.fail(.unavailable, .capture_locked),
         };
-        const age_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds() - stat.mtime.toMilliseconds();
+        const age_ms = io_mod.fileAgeMs(std.Io.Timestamp.now(self.io, .real).toMilliseconds(), stat.mtime);
         if (age_ms < stale_lock_ms) return self.fail(.unavailable, .capture_locked);
         std.Io.Dir.deleteFileAbsolute(self.io, path) catch |err| switch (err) {
             error.FileNotFound => {},
@@ -1022,7 +1033,7 @@ fn ensurePrivateDir(io: std.Io, path: []const u8) !void {
     // which fchmod rejects with EBADF (as `settings_store` opens its home).
     var dir = try std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true, .follow_symlinks = false });
     defer dir.close(io);
-    try dir.setPermissions(io, io_mod.permissionsForMode(0o700));
+    try io_mod.setPermissions(dir, io_mod.permissionsForMode(0o700));
 }
 
 fn withFailure(base: Outcome, status: Status, reason: policy.Reason) Outcome {
@@ -1321,7 +1332,7 @@ fn removeStaleTemporaryPack(io: std.Io, dir: std.Io.Dir, pack_dir: []const u8, n
         return;
     };
     if (stat.kind != .file) return;
-    const age_ms = now_ms - stat.mtime.toMilliseconds();
+    const age_ms = io_mod.fileAgeMs(now_ms, stat.mtime);
     if (age_ms < stale_lock_ms) return;
     if (dir.deleteFile(io, name)) {
         debug_trace.logf("workspace", "event=workspace_capture_temp_pack_removed dir={s} name={s} age_ms={d}", .{ pack_dir, name, age_ms });
@@ -2322,6 +2333,7 @@ const worktree_progress_name = "index.progress";
 // ---- Tests below this line ----
 
 const testing = std.testing;
+const testing_tmpfs = @import("../shared/testing_tmpfs.zig");
 
 /// Plain git for fixtures and oracles. The capture itself finds its own git.
 const test_git = "/usr/bin/git";
@@ -2437,7 +2449,7 @@ const TestRepos = struct {
     }
 
     fn chmod(self: TestRepos, sub_path: []const u8, mode: std.posix.mode_t) !void {
-        try std.Io.Dir.cwd().setFilePermissions(testing.io, try self.path(sub_path), io_mod.permissionsForMode(@intCast(mode)), .{});
+        try io_mod.setPathPermissions(std.Io.Dir.cwd(), try self.path(sub_path), io_mod.permissionsForMode(@intCast(mode)), .{});
     }
 
     fn remove(self: TestRepos, sub_path: []const u8) !void {
@@ -2757,7 +2769,7 @@ const TestRepos = struct {
                 continue;
             }
             try testing.expectEqualSlices(u8, try readAbsolute(self.arena, source), try readAbsolute(self.arena, restored));
-            try testing.expectEqual(source_stat.permissions.toMode() & 0o100, restored_stat.permissions.toMode() & 0o100);
+            if (comptime io_mod.modeIsEnforced) try testing.expectEqual(source_stat.permissions.toMode() & 0o100, restored_stat.permissions.toMode() & 0o100);
         }
     }
 
@@ -2992,6 +3004,7 @@ fn captureBesideFifo(repos: TestRepos, repo: Repository, fifo: []const u8, budge
 }
 
 test "FXC-2533: copyPreservingTime refuses a FIFO index at once instead of waiting for a writer" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3254,10 +3267,14 @@ test "capture store: the object copy stops at the deadline, and a failed copy le
     try testing.expect(try repos.storeAloneHas(repo, try repos.arena.print("{s}:late.txt", .{tree})));
 
     // A copy that fails moves no ref, and the capture claims no tree.
-    if (std.c.getuid() == 0) return;
+    if (runsAsRoot()) return;
+    // Windows mode bits do not deny writes (its ACLs decide) and Zig 0.17
+    // has no directory permission setter there, so the read-only pack
+    // fixture below is POSIX-only; the assertions above already ran.
+    if (comptime !io_mod.modeIsEnforced) return error.SkipZigTest;
     const pack_dir = try std.Io.Dir.path.join(repos.arena, &.{ store.git_dir, "objects", "pack" });
-    try std.Io.Dir.cwd().setFilePermissions(testing.io, pack_dir, io_mod.permissionsForMode(0o500), .{});
-    defer std.Io.Dir.cwd().setFilePermissions(testing.io, pack_dir, io_mod.permissionsForMode(0o700), .{}) catch {};
+    try io_mod.setPathPermissions(std.Io.Dir.cwd(), pack_dir, io_mod.permissionsForMode(0o500), .{});
+    defer io_mod.setPathPermissions(std.Io.Dir.cwd(), pack_dir, io_mod.permissionsForMode(0o700), .{}) catch {};
     // Staged, so only the user's objects hold it and the copy must write a
     // pack; what the store already holds in its packs is not copied again.
     try repos.write("repo/later.txt", "later\n");
@@ -3266,7 +3283,7 @@ test "capture store: the object copy stops at the deadline, and a failed copy le
     try expectNotStored(failed);
     try testing.expectEqual(policy.Reason.io_error, failed.reason.?);
     try testing.expectEqualStrings(first.commit.?, (try repos.storeRef(repo, try repos.sessionRef(repo, "s"))).?);
-    try std.Io.Dir.cwd().setFilePermissions(testing.io, pack_dir, io_mod.permissionsForMode(0o700), .{});
+    try io_mod.setPathPermissions(std.Io.Dir.cwd(), pack_dir, io_mod.permissionsForMode(0o700), .{});
     _ = try expectComplete(try repos.captureRepo(repo, "s"));
 }
 
@@ -3447,7 +3464,7 @@ test "capture store: repository filters, fsmonitor and hooks never run during a 
     try repos.makeShapes("trap");
     try repos.dirtyShapes("trap");
     try TestRepos.writeAbsolute(repos.sentinel, try repos.arena.print("#!/bin/sh\necho ran >> '{s}'\ncat\n", .{repos.sentinel_log}));
-    try std.Io.Dir.cwd().setFilePermissions(testing.io, repos.sentinel, io_mod.permissionsForMode(0o755), .{});
+    try io_mod.setPathPermissions(std.Io.Dir.cwd(), repos.sentinel, io_mod.permissionsForMode(0o755), .{});
     try repos.write("trap/.gitattributes", "*.txt filter=evil\n");
     _ = try repos.gitIn("trap", &.{ "config", "filter.evil.clean", repos.sentinel });
     _ = try repos.gitIn("trap", &.{ "config", "filter.evil.process", repos.sentinel });
@@ -4130,6 +4147,46 @@ test "capture store: a fresh capture index lock is reported, and one older than 
     try testing.expectEqualStrings(third.commit.?, (try repos.storeRef(repo, try repos.sessionRef(repo, "l"))).?);
 }
 
+test "capture store: a capture index lock with a far time is no panic: far future is fresh, far past is removed (R3.1)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var home = try testing_tmpfs.TmpfsDir.make(testing.allocator, testing.io, "fx-capture-lock-mtime");
+    defer home.deinit(testing.allocator, testing.io);
+    const repos = try TestRepos.init(arena_state.allocator(), home.dir);
+    defer repos.deinit();
+    try repos.makeShapes("repo");
+    const repo = try repos.repository("repo");
+    _ = try expectStored(try repos.captureRepo(repo, "l"));
+    const worktree_dir = try worktreeDir(repos.arena, try storeDir(repos.arena, repos.profile, repo.common_dir), repo.git_dir);
+    const lock = try std.Io.Dir.path.join(repos.arena, &.{ worktree_dir, "index.lock" });
+    try TestRepos.writeAbsolute(lock, "");
+    const lock_from_home = lock[home.path.len + 1 ..];
+
+    try home.setTimes(testing.io, lock_from_home, testing_tmpfs.far_future_ns);
+    try repos.append("repo/a.txt", "more\n");
+    const locked = try repos.captureRepo(repo, "l");
+    try testing.expectEqual(policy.Reason.capture_locked, locked.reason.?);
+    try testing.expect(try TestRepos.existsAbsolute(lock));
+
+    try home.setTimes(testing.io, lock_from_home, testing_tmpfs.far_past_ns);
+    _ = try expectComplete(try repos.captureRepo(repo, "l"));
+    try testing.expect(!try TestRepos.existsAbsolute(lock));
+}
+
+test "a temporary pack with a far time is no panic: far past is removed, far future is kept (R3.1)" {
+    var home = try testing_tmpfs.TmpfsDir.make(testing.allocator, testing.io, "fx-capture-pack-mtime");
+    defer home.deinit(testing.allocator, testing.io);
+    try home.dir.writeFile(testing.io, .{ .sub_path = "tmp_pack_past", .data = "x" });
+    try home.dir.writeFile(testing.io, .{ .sub_path = "tmp_pack_future", .data = "x" });
+    try home.setTimes(testing.io, "tmp_pack_past", testing_tmpfs.far_past_ns);
+    try home.setTimes(testing.io, "tmp_pack_future", testing_tmpfs.far_future_ns);
+    const now_ms = std.Io.Timestamp.now(testing.io, .real).toMilliseconds();
+    removeStaleTemporaryPack(testing.io, home.dir, home.path, "tmp_pack_past", now_ms);
+    removeStaleTemporaryPack(testing.io, home.dir, home.path, "tmp_pack_future", now_ms);
+    try testing.expectError(error.FileNotFound, home.dir.access(testing.io, "tmp_pack_past", .{}));
+    try home.dir.access(testing.io, "tmp_pack_future", .{});
+}
+
 test "capture store: a fresh session ref lock is reported, and one older than any capture is removed" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -4254,7 +4311,7 @@ test "capture store: repository-local filters or attributes make a capture not c
 }
 
 test "capture store: a folder that cannot be read fails the capture instead of dropping its files" {
-    if (std.c.getuid() == 0) return error.SkipZigTest;
+    if (runsAsRoot()) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var tmp = testing.tmpDir(.{});
@@ -4358,6 +4415,7 @@ test "capture store: every session id fx accepts names its own ref" {
 }
 
 test "capture store: every folder the capture creates is private" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var tmp = testing.tmpDir(.{});
@@ -4904,6 +4962,7 @@ test "capture store: a gitdir file into another checkout's separate git director
 }
 
 test "capture store: a user's index that is a pipe is rebuilt from HEAD, never opened" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     if (!builtin.link_libc) return error.SkipZigTest;
     defer {
         test_hooks.first_capture_budget_ms_override = null;
@@ -4932,6 +4991,7 @@ test "capture store: a user's index that is a pipe is rebuilt from HEAD, never o
 }
 
 test "capture store: a linked worktree's gitdir record that is a pipe is never opened" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     if (!builtin.link_libc) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -5346,6 +5406,7 @@ test "capture store: a capture index that is gone drops the progress of the one 
 }
 
 test "capture store: a progress file that is a symlink is replaced, and the file it names is left alone" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var tmp = testing.tmpDir(.{});
@@ -5439,7 +5500,7 @@ test "capture store: a pack index is searched on disk and in memory alike, and a
     };
     const idx_path = try std.Io.Dir.path.join(repos.arena, &.{ pack_dir, idx_name.? });
     const bytes = try TestRepos.readAbsolute(repos.arena, idx_path);
-    try std.Io.Dir.cwd().setFilePermissions(testing.io, idx_path, io_mod.permissionsForMode(0o644), .{});
+    try io_mod.setPathPermissions(std.Io.Dir.cwd(), idx_path, io_mod.permissionsForMode(0o644), .{});
     try TestRepos.writeAbsolute(idx_path, bytes[0 .. bytes.len / 2]);
     var truncated = try OwnPacks.load(repos.arena, testing.allocator, testing.io, try repos.path("repo/.git"), .sha1);
     defer truncated.deinit(testing.io);
@@ -5843,7 +5904,7 @@ fn unblock(path: []const u8) void {
 fn setFolderMode(path: []const u8, mode: std.posix.mode_t) !void {
     var parent = try std.Io.Dir.openDirAbsolute(testing.io, std.Io.Dir.path.dirname(path).?, .{});
     defer parent.close(testing.io);
-    try parent.setFilePermissions(testing.io, std.Io.Dir.path.basename(path), io_mod.permissionsForMode(@intCast(mode)), .{});
+    try io_mod.setPathPermissions(parent, std.Io.Dir.path.basename(path), io_mod.permissionsForMode(@intCast(mode)), .{});
 }
 
 fn markerPath(repos: TestRepos, repo: Repository) ![]const u8 {
@@ -6103,8 +6164,8 @@ test "capture retention: a store that cannot be pruned stops eviction after the 
     const pack = try std.Io.Dir.path.join(repos.arena, &.{ try repos.store(repo), "objects", "pack" });
     var pack_dir = try std.Io.Dir.openDirAbsolute(testing.io, pack, .{ .iterate = true });
     defer pack_dir.close(testing.io);
-    try pack_dir.setPermissions(testing.io, io_mod.permissionsForMode(0o500));
-    defer pack_dir.setPermissions(testing.io, io_mod.permissionsForMode(0o700)) catch {};
+    try io_mod.setPermissions(pack_dir, io_mod.permissionsForMode(0o500));
+    defer io_mod.setPermissions(pack_dir, io_mod.permissionsForMode(0o700)) catch {};
     const probe = try std.Io.Dir.path.join(repos.arena, &.{ pack, "probe" });
     if (std.Io.Dir.createFileAbsolute(testing.io, probe, .{})) |file| {
         // A user that ignores permissions, such as root, can still write.

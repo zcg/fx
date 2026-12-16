@@ -2,6 +2,7 @@ const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
+const self_exe = @import("../shared/self_exe.zig");
 const process_group = @import("../shared/process_group.zig");
 const testing_close_hold = @import("../shared/testing_close_hold.zig");
 const tls_roots = @import("../shared/tls_roots.zig");
@@ -797,17 +798,13 @@ pub const ExecutablePathError = error{
     PathTooLong,
 };
 
+/// The fx installed where this one started (`self_exe.installedPath`), which
+/// the update replaces and the restart starts.
 pub fn currentExecutablePath(out: []u8) ExecutablePathError![]const u8 {
-    const n = std.process.executablePath(io_mod.getIo(), out) catch |err| switch (err) {
+    return self_exe.installedPath(out) catch |err| switch (err) {
         error.NameTooLong => return error.PathTooLong,
         else => return error.SelfExeNotFound,
     };
-    const path = out[0..n];
-    const linux_deleted_suffix = " (deleted)";
-    if (builtin.target.os.tag == .linux and std.mem.endsWith(u8, path, linux_deleted_suffix)) {
-        return path[0 .. path.len - linux_deleted_suffix.len];
-    }
-    return path;
 }
 
 fn copyBinary(src_path: []const u8, dest_path: []const u8) !void {
@@ -944,8 +941,8 @@ test "a fetched .sha256 file yields part of its text or nothing on fuzzed bytes"
     });
 }
 
-test "every saved input of the checksum_hex fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").checksum_hex);
+test "every saved input of the checksum_hex fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").checksum_hex, checksum_max_bytes);
 }
 
 test "bytesToHex renders lowercase sha256 digest" {
@@ -997,6 +994,7 @@ test "replaceBinary keeps the target when the copy fallback fails" {
 }
 
 test "replaceBinary fallback copy keeps the new binary executable" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1006,10 +1004,10 @@ test "replaceBinary fallback copy keeps the new binary executable" {
     var src_dir = try tmp.dir.openDir(io_mod.getIo(), "fx-src", .{});
     defer src_dir.close(io_mod.getIo());
     try writeTempFile(src_dir, "fx-new", "new");
-    try tmp.dir.setFilePermissions(io_mod.getIo(), "fx-src/fx-new", std.Io.File.Permissions.fromMode(0o755), .{});
-    try tmp.dir.setFilePermissions(io_mod.getIo(), "fx-src", std.Io.File.Permissions.fromMode(0o555), .{});
+    try tmp.dir.setFilePermissions(io_mod.getIo(), "fx-src/fx-new", io_mod.permissionsForMode(0o755), .{});
+    try tmp.dir.setFilePermissions(io_mod.getIo(), "fx-src", io_mod.permissionsForMode(0o555), .{});
     // Cleanup needs fx-src writable again; if this fails, only the temp dir is left, and cleanup ignores that.
-    defer tmp.dir.setFilePermissions(io_mod.getIo(), "fx-src", std.Io.File.Permissions.fromMode(0o755), .{}) catch {};
+    defer tmp.dir.setFilePermissions(io_mod.getIo(), "fx-src", io_mod.permissionsForMode(0o755), .{}) catch {};
     // Root and CAP_DAC_OVERRIDE write into fx-src whatever its mode, so the rename
     // succeeds, the copy never runs, and this test has nothing to prove.
     if (tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "fx-src/mode-probe", .data = "" })) |_| {
@@ -1146,6 +1144,7 @@ fn acceptEncodingLine(head: []const u8) []const u8 {
 const sha256_of_x_hex = "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881";
 
 test "an upgrade transfer whose request is canceled ends as a cancel" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(error.Cancelled, openFailure(error.Canceled));
     try std.testing.expectEqual(error.Failed, openFailure(error.ProxyConnectFailed));
     try std.testing.expectEqual(error.Failed, openFailure(error.ConnectionRefused));

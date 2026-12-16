@@ -24,14 +24,17 @@ import contextlib
 import os
 import pathlib
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
 from collections.abc import Iterator, Mapping, Sequence
 
 from scripts import child_process
-from scripts.pgso.model import PgsoError
-from scripts.pgso.runner import emit_progress
+from scripts.clean_git import clean_git_environment, git_command
+from scripts.pgso.model import PgsoError, checked_is_dir, checked_is_file, copy_file, path_error, remove_file, resolved
+from scripts.pgso.runner import display_text, emit_progress
+from scripts.zig_imports import display
 
 GIT_TIMEOUT_S = 600
 
@@ -45,13 +48,22 @@ def placed_parts(relative: str) -> tuple[str, ...]:
     return parts
 
 
+def _reason(stderr: bytes) -> str:
+    """Git's message, made safe to print: it is outside text, such as a path
+    or a value from the repository's config. Its line breaks and tabs stay,
+    so a message of several lines, such as the safe.directory advice, stays
+    readable (`display_text`)."""
+    return display_text(os.fsdecode(stderr).strip())
+
+
 def _head(repo_root: pathlib.Path) -> str:
     try:
-        result = child_process.run(("git", "rev-parse", "--verify", "HEAD^{commit}"), timeout_s=GIT_TIMEOUT_S, cwd=repo_root)
+        result = child_process.run(git_command(repo_root, "rev-parse", "--verify", "HEAD^{commit}"), timeout_s=GIT_TIMEOUT_S, cwd=repo_root, env=clean_git_environment())
     except (OSError, subprocess.TimeoutExpired) as error:
         raise PgsoError(f"could not read the repository's HEAD: {error}") from error
     if result.returncode != 0:
-        raise PgsoError(f"git rev-parse HEAD failed in {repo_root}: {os.fsdecode(result.stderr).strip()}")
+        reason = _reason(result.stderr)
+        raise PgsoError(f"git rev-parse HEAD failed in {display(str(repo_root))}" + (f": {reason}" if reason else ""))
     return result.stdout.decode("ascii").strip()
 
 
@@ -60,23 +72,26 @@ def require_committed(repo_root: pathlib.Path) -> None:
     `--no-optional-locks` keeps git from writing its index."""
     try:
         result = child_process.run(
-            ("git", "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=no"),
-            timeout_s=GIT_TIMEOUT_S, cwd=repo_root,
+            git_command(repo_root, "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=no"),
+            timeout_s=GIT_TIMEOUT_S, cwd=repo_root, env=clean_git_environment(),
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise PgsoError(f"could not read the repository's status: {error}") from error
     if result.returncode != 0:
-        raise PgsoError(f"git status failed in {repo_root}: {os.fsdecode(result.stderr).strip()}")
+        reason = _reason(result.stderr)
+        raise PgsoError(f"git status failed in {display(str(repo_root))}" + (f": {reason}" if reason else ""))
     changed = []
     entries = iter(result.stdout.split(b"\0"))
     for entry in entries:
         if len(entry) > 3:
-            changed.append(os.fsdecode(entry[3:]))
+            # A tracked name is outside text: a line break or any other
+            # control byte in it is escaped too (the deep review of #4620).
+            changed.append(display(os.fsdecode(entry[3:])))
             # A rename or a copy is followed by its old name, with no status.
             if entry[:1] in (b"R", b"C") or entry[1:2] in (b"R", b"C"):
                 old = next(entries, b"")
                 if old:
-                    changed.append(os.fsdecode(old))
+                    changed.append(display(os.fsdecode(old)))
     if changed:
         shown = ", ".join(changed[:10]) + (f", and {len(changed) - 10} more" if len(changed) > 10 else "")
         raise PgsoError(f"tracked files have changes that are not committed: {shown}; commit or stash them; the pipeline runs on HEAD")
@@ -84,22 +99,23 @@ def require_committed(repo_root: pathlib.Path) -> None:
 
 def _extract(repo_root: pathlib.Path, commit: str, folder: pathlib.Path) -> None:
     """Writes the tree of `commit` into `folder`, as `git archive` gives it.
-    The child and its pipes end with the read, whatever ends it: an error, or
-    the PgsoError that the cancellation guard raises on SIGINT or SIGTERM.
-    When git fails, it writes no tree or a cut one, so its own error names the
-    cause, before the error of the read."""
+    The child and its pipes end with the read, whatever ends it: an error, the
+    time limit, or a signal. A signal stops git, the read meets the end, and
+    leaving the block raises the signal again, to the PgsoError of the
+    cancellation guard. When git fails, it writes no tree or a cut one, so its
+    own error names the cause, before the error of the read."""
     with contextlib.ExitStack() as owned:
         try:
             archive = owned.enter_context(
-                child_process.started(("git", "archive", "--format=tar", commit), cwd=repo_root, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                child_process.started(git_command(repo_root, "archive", "--format=tar", commit), cwd=repo_root, env=clean_git_environment(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             )
         except OSError as error:
             raise PgsoError(f"could not start git archive: {error}") from error
-        # This function reads stdout itself; the child reads stderr.
+        # This function reads stdout itself; the child reads stderr meanwhile.
         errors = archive.collect("stderr")
         read_error: OSError | tarfile.TarError | None = None
         try:
-            with tarfile.open(fileobj=archive.process.stdout, mode="r|") as tree:
+            with tarfile.open(fileobj=archive.stream("stdout", GIT_TIMEOUT_S), mode="r|") as tree:
                 # `tar` keeps the tracked links and modes as git holds them,
                 # and refuses an entry whose own path leaves the folder.
                 tree.extractall(folder, filter="tar")
@@ -111,7 +127,7 @@ def _extract(repo_root: pathlib.Path, commit: str, folder: pathlib.Path) -> None
             raise PgsoError(f"could not write the snapshot of {commit}: git archive did not end in {GIT_TIMEOUT_S} s")
         archive.finish()
         status = archive.process.returncode
-        reason = os.fsdecode(errors()).strip()
+        reason = _reason(errors())
         if status != 0 and reason:
             raise PgsoError(f"git archive {commit} failed: {reason}") from read_error
         if read_error is not None:
@@ -124,12 +140,23 @@ def _snapshot_folder(folder: pathlib.Path, parts: tuple[str, ...], shown: str) -
     """The folder at `parts` in the snapshot `folder`, made where it is
     missing, for `shown`. Each folder on the way must be a real folder of the
     snapshot, never a link, even one that leads back inside, so what is made
-    there stays inside the snapshot and holds only what is made for it."""
+    there stays inside the snapshot and holds only what is made for it.
+    `shown` and `parts` can come from outside, such as a name in zig-out, so
+    each message escapes them (`display`)."""
+    shown = display(shown)
     here = folder
     for count, part in enumerate(parts, 1):
         here = here / part
-        if here.is_symlink() or (os.path.lexists(here) and not here.is_dir()):
-            raise PgsoError(f"{shown} goes through {'/'.join(parts[:count])}, which is not a folder of the snapshot")
+        # One lstat, as in _place: is_symlink() and is_dir() raise a raw
+        # PermissionError on 3.12 and 3.13 in a folder that cannot be searched.
+        try:
+            mode = here.lstat().st_mode
+        except FileNotFoundError:
+            mode = None
+        except OSError as error:
+            raise PgsoError(f"could not read the snapshot's {shown}: {path_error(here, error)}") from error
+        if mode is not None and not stat.S_ISDIR(mode):
+            raise PgsoError(f"{shown} goes through {display('/'.join(parts[:count]))}, which is not a folder of the snapshot")
         try:
             here.mkdir(exist_ok=True)
         except OSError as error:
@@ -155,8 +182,21 @@ def _link_outputs(repo_root: pathlib.Path, folder: pathlib.Path, name: str, plac
     a tracked file is kept too. A tracked file stays the tracked one, and a
     placed path is left for its own file. Each folder walked into is a real
     folder of the snapshot (`_snapshot_folder`), so nothing is made outside it
-    or through a tracked link."""
-    for here, folders, files in os.walk(repo_root / name):
+    or through a tracked link. A repository with no folder `name` has nothing
+    to link. A folder it cannot list is an error that names it: os.walk
+    would skip it, and its outputs would be missing from the snapshot without
+    a word."""
+    outputs = repo_root / name
+
+    def unlisted(error: OSError) -> None:
+        raise PgsoError(f"could not read build outputs under {path_error(outputs, error)}") from error
+
+    try:
+        if not checked_is_dir(outputs):
+            return
+    except OSError as error:
+        unlisted(error)
+    for here, folders, files in os.walk(outputs, onerror=unlisted):
         source = pathlib.Path(here)
         relative = source.relative_to(repo_root)
         destination = _snapshot_folder(folder, relative.parts, relative.as_posix())
@@ -167,25 +207,53 @@ def _link_outputs(repo_root: pathlib.Path, folder: pathlib.Path, name: str, plac
                 continue
             target = destination / entry
             holds_placed = any(path[: len(parts)] == parts for path in placed)
-            real_folder = entry in folders and not (source / entry).is_symlink()
+            # One lstat, as in _place: is_symlink() raises a raw
+            # PermissionError on 3.12 and 3.13 in an output folder that can be
+            # listed but not searched, and says False there on 3.14.
+            real_folder = False
+            if entry in folders:
+                try:
+                    real_folder = not stat.S_ISLNK((source / entry).lstat().st_mode)
+                except OSError as error:
+                    unlisted(error)
             if holds_placed and not real_folder:
-                raise PgsoError(f"{source / entry} is not a folder, so the snapshot cannot hold a placed file inside it")
+                raise PgsoError(f"{display(str(source / entry))} is not a folder, so the snapshot cannot hold a placed file inside it")
             if real_folder and (holds_placed or os.path.lexists(target)):
                 walked.append(entry)
             elif not os.path.lexists(target):
-                os.symlink(source / entry, target)
+                try:
+                    os.symlink(source / entry, target)
+                except OSError as error:
+                    # The error's filename is the link's source; the link is
+                    # what could not be made.
+                    raise PgsoError(
+                        f"could not link the snapshot's {display((relative / entry).as_posix())}: {display(str(target))}: {error.strerror or error}"
+                    ) from error
         folders[:] = walked
 
 
 def _place(folder: pathlib.Path, parts: tuple[str, ...], source: pathlib.Path) -> None:
     """Writes `source` at `parts` in the snapshot, in a real folder of it
     (`_snapshot_folder`), so the file stays inside."""
-    destination = _snapshot_folder(folder, parts[:-1], "/".join(parts)) / parts[-1]
-    if destination.is_symlink() or destination.is_file():
-        destination.unlink()
-    elif os.path.lexists(destination):
-        raise PgsoError(f"{'/'.join(parts)} is a folder in the snapshot")
-    shutil.copyfile(source, destination)
+    name = "/".join(parts)
+    destination = _snapshot_folder(folder, parts[:-1], name) / parts[-1]
+    shown = display(name)
+    # One lstat in place of is_symlink() and is_file(): on 3.12 and 3.13 they
+    # raise a raw PermissionError in a folder that cannot be searched, and
+    # on 3.14 they say False there.
+    try:
+        mode = destination.lstat().st_mode
+    except FileNotFoundError:
+        mode = None
+    except OSError as error:
+        raise PgsoError(f"could not read the snapshot's {shown}: {path_error(destination, error)}") from error
+    if mode is not None and (stat.S_ISLNK(mode) or stat.S_ISREG(mode)):
+        remove_file(destination, f"the snapshot's {shown}")
+    elif mode is not None:
+        raise PgsoError(f"{shown} is a folder in the snapshot")
+    # The file was checked before (`repository_copy`), but one that cannot be
+    # read, such as one at mode 000, fails only here (`copy_file`).
+    copy_file(source, destination, f"the file to place at {shown}", f"the snapshot's {shown}")
 
 
 @contextlib.contextmanager
@@ -196,22 +264,28 @@ def repository_copy(
     path in `placed` holds its own file, and each other entry of a `linked`
     folder, such as `zig-out`, that HEAD does not hold is a link to the
     repository's, at any depth. Removes the snapshot when the block ends."""
-    repo_root = repo_root.resolve()
+    repo_root = resolved(repo_root, "repository root")
     wanted = {}
     for relative, source in placed.items():
         wanted[placed_parts(relative)] = source
-        if not source.is_file() or source.stat().st_size == 0:
-            raise PgsoError(f"the file to place at {relative} is missing or empty: {source}")
+        try:
+            missing = not checked_is_file(source) or source.stat().st_size == 0
+        except OSError as error:
+            # A file in a folder without search permission is an error that
+            # names it, not a missing one (`checked_is_file`).
+            raise PgsoError(f"could not read the file to place at {display(relative)}: {display(str(source))}: {error.strerror or error}") from error
+        if missing:
+            raise PgsoError(f"the file to place at {display(relative)} is missing or empty: {display(str(source))}")
     require_committed(repo_root)
     commit = _head(repo_root)
     folder = pathlib.Path(tempfile.mkdtemp(prefix=f"fx-pgso-{label}-"))
     try:
-        emit_progress(f"{label}: running from a snapshot of {commit} at {folder}")
+        emit_progress(f"{label}: running from a snapshot of {commit} at {display(str(folder))}")
         _extract(repo_root, commit, folder)
         for parts in _outermost(linked):
             name = "/".join(parts)
             # A placed file at the folder's own path takes its place whole.
-            if (repo_root / name).is_dir() and parts not in wanted:
+            if parts not in wanted:
                 _link_outputs(repo_root, folder, name, set(wanted))
         for parts, source in wanted.items():
             _place(folder, parts, source)
@@ -222,4 +296,4 @@ def repository_copy(
         except OSError as error:
             # The snapshot is in a temporary folder of its own, so one left
             # behind changes nothing the repository holds; say so and go on.
-            emit_progress(f"could not remove the repository snapshot {folder}: {error}")
+            emit_progress(f"could not remove the repository snapshot {display(str(folder))}: {display(str(error))}")

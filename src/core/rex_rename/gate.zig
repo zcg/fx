@@ -185,13 +185,13 @@ test "rex must be a private executable file outside the workspace" {
     try testing.expect(rexPath(testing.allocator, bin, work) == null);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "bin/rex", .data = "#!/bin/sh\n" });
-    try tmp.dir.setFilePermissions(io, "bin/rex", std.Io.File.Permissions.fromMode(0o644), .{});
+    try tmp.dir.setFilePermissions(io, "bin/rex", io_mod.permissionsForMode(0o644), .{});
     try testing.expect(rexPath(testing.allocator, bin, work) == null);
 
-    try tmp.dir.setFilePermissions(io, "bin/rex", std.Io.File.Permissions.fromMode(0o775), .{});
+    try tmp.dir.setFilePermissions(io, "bin/rex", io_mod.permissionsForMode(0o775), .{});
     try testing.expect(rexPath(testing.allocator, bin, work) == null);
 
-    try tmp.dir.setFilePermissions(io, "bin/rex", std.Io.File.Permissions.fromMode(0o755), .{});
+    try tmp.dir.setFilePermissions(io, "bin/rex", io_mod.permissionsForMode(0o755), .{});
     const real = rexPath(testing.allocator, bin, work).?;
     defer testing.allocator.free(real);
     try testing.expect(std.mem.endsWith(u8, real, "/bin/rex"));

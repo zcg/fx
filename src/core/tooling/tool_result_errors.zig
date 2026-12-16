@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const auto_classifier = @import("../permissions/auto_classifier.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const error_words = @import("../shared/error_words.zig");
 const types = @import("../shared/types.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 
@@ -10,6 +11,10 @@ const Allocator = std.mem.Allocator;
 
 pub const DetailValue = union(enum) {
     string: []const u8,
+    /// A URL as `url_reader.writeDisplay` already shows it. It is written as
+    /// it is: a `maskSecrets` pass would cut its tail after a credential key
+    /// it already hides.
+    shown_url: []const u8,
     integer: i64,
     unsigned: u64,
     boolean: bool,
@@ -455,6 +460,41 @@ pub fn formatToolExecutionErrorJson(
     });
 }
 
+/// Why a tool call failed, as a sentence a person reads, for a failure whose
+/// model text names the error: never the error's own name
+/// (`error_words`). The caller owns the result.
+fn personText(alloc: Allocator, err: anyerror) Allocator.Error![]u8 {
+    const text = try alloc.print("{f}.", .{error_words.of(err)});
+    if (!std.mem.startsWith(u8, text, "fx ")) text[0] = std.ascii.toUpper(text[0]);
+    return text;
+}
+
+/// A failure that gives the model `model_text`, which names `err`, and a
+/// person `personText(err)`. Takes ownership of `model_text`.
+pub fn failureForError(ctx: tool_dispatch.DispatchContext, model_text: []u8, err: anyerror) Allocator.Error!tool_dispatch.ToolResult {
+    const person = personText(ctx.allocator, err) catch |text_err| {
+        ctx.allocator.free(model_text);
+        return text_err;
+    };
+    tool_dispatch.recordFailureDisplayOutput(ctx, person);
+    return .{ .failure = model_text };
+}
+
+test "a failure a person reads says why in words, and the model's text keeps the error's name" {
+    const alloc = std.testing.allocator;
+    for ([_]anyerror{ error.FileNotFound, error.AccessDenied, error.ResultHandleNotFound, error.SomethingNoOneNamed }) |err| {
+        const text = try personText(alloc, err);
+        defer alloc.free(text);
+        try std.testing.expect(std.mem.find(u8, text, @errorName(err)) == null);
+    }
+    var display: ?[]u8 = null;
+    defer if (display) |text| alloc.free(text);
+    const result = try failureForError(.{ .allocator = alloc, .display_output_sink = &display }, try alloc.dupe(u8, "skill failed: FileNotFound"), error.FileNotFound);
+    defer result.deinit(alloc);
+    try std.testing.expectEqualStrings("skill failed: FileNotFound", result.failure);
+    try std.testing.expectEqualStrings("The file was not found.", display.?);
+}
+
 pub fn executionErrorMessage(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.McpInputTimedOut => "MCP elicitation timed out while user input was pending",
@@ -623,6 +663,7 @@ fn isToolErrorOutputType(output: []const u8, expected_type: []const u8) bool {
 fn writeDetailValue(alloc: Allocator, writer: *std.Io.Writer, value: DetailValue) !void {
     switch (value) {
         .string => |text| try writeMaskedJsonString(alloc, writer, text),
+        .shown_url => |url| try text_utils.writeJsonCompact(url, writer),
         .integer => |number| try writer.print("{d}", .{number}),
         .unsigned => |number| try writer.print("{d}", .{number}),
         .boolean => |flag| try writer.writeAll(if (flag) "true" else "false"),
@@ -633,6 +674,19 @@ fn writeMaskedJsonString(alloc: Allocator, writer: *std.Io.Writer, value: []cons
     const masked = try text_utils.maskSecrets(alloc, value);
     defer if (masked.ptr != value.ptr) alloc.free(masked);
     try text_utils.writeJsonCompact(masked, writer);
+}
+
+test "a failure writes a shown URL detail as it is and masks every other string detail" {
+    const alloc = std.testing.allocator;
+    const shown = "https://example.com/p?a&token=[redacted]&b=1#x&y";
+    const details = [_]Detail{
+        .{ .name = "url", .value = .{ .shown_url = shown } },
+        .{ .name = "note", .value = .{ .string = "MY_NOTE_" ++ "TOKEN=abcdefgh" } },
+    };
+    const body = try toolExecutionFailureJson(alloc, .{ .tool_name = "web_fetch", .message = "web_fetch failed", .details = &details });
+    defer alloc.free(body);
+    try std.testing.expect(std.mem.find(u8, body, "\"url\":\"" ++ shown ++ "\"") != null);
+    try std.testing.expect(std.mem.find(u8, body, "abcdefgh") == null);
 }
 
 test "tool permission denied JSON carries stable fields only" {

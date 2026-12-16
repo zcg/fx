@@ -18,6 +18,8 @@ const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const image_attachments = @import("image_attachments.zig");
 const io_mod = @import("../shared/io.zig");
+const cond_wait = @import("../shared/cond_wait.zig");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 
 const Allocator = std.mem.Allocator;
 const CaptureBudget = image_attachments.CaptureBudget;
@@ -58,11 +60,13 @@ pub const NoImage = enum { notice, paste_text };
 
 /// A read the loop took. `requester` is the agent that asked, compared by
 /// address only and never read, or null once that agent has closed
-/// (`Runtime.forget`). `on_no_image` is what the read was started with. The
-/// caller owns `outcome`.
+/// (`Runtime.forget`). `on_no_image` is what the read was started with.
+/// `key_field_opened` says a key field opened while the read ran or waited
+/// to be taken (`Runtime.noteKeyEntriesOpened`). The caller owns `outcome`.
 pub const Finished = struct {
     requester: ?*const anyopaque,
     on_no_image: NoImage,
+    key_field_opened: bool = false,
     outcome: Outcome,
 };
 
@@ -74,11 +78,12 @@ pub const Loader = struct {
     supported: bool = true,
 };
 
-/// osascript on macOS. Over SSH the caller asks the terminal for the image
-/// instead and never starts this read (`image_commands.ctrlVAsksTerminalForImage`).
+/// The system clipboard on macOS and Windows. Over SSH the caller asks the
+/// terminal for the image instead and never starts this read
+/// (`image_commands.ctrlVAsksTerminalForImage`).
 pub const system_loader: Loader = .{
     .load = loadSystemClipboard,
-    .supported = builtin.target.os.tag == .macos,
+    .supported = builtin.target.os.tag == .macos or builtin.target.os.tag == .windows,
 };
 
 fn loadSystemClipboard(_: ?*anyopaque, alloc: Allocator, budget: CaptureBudget) anyerror!ClipboardImageAttachment {
@@ -96,6 +101,8 @@ pub const Runtime = struct {
     timeout: std.Io.Clock.Duration = default_timeout,
     mutex: std.Io.Mutex = .init,
     phase: Phase = .idle,
+    /// Signaled under `mutex` when the read's task finishes (`waitFinished`).
+    finished: std.Io.Condition = .init,
     outcome: ?Outcome = null,
     cancel: std.atomic.Value(bool) = .init(false),
     /// The running read's task, which `take` and `deinit` await. Loop
@@ -104,6 +111,12 @@ pub const Runtime = struct {
     requester: ?*const anyopaque = null,
     /// Loop thread only.
     on_no_image: NoImage = .notice,
+    /// How many key fields had opened when the loop last said
+    /// (`noteKeyEntriesOpened`). Loop thread only.
+    key_entries_seen: u32 = 0,
+    /// A key field opened while this read ran or waited to be taken. Loop
+    /// thread only.
+    key_field_opened: bool = false,
     /// Tests only: the next task fails to start with this error.
     test_spawn_error: if (builtin.is_test) ?anyerror else void = if (builtin.is_test) null else {},
 
@@ -161,6 +174,23 @@ pub const Runtime = struct {
         defer self.mutex.unlock(io);
         self.outcome = outcome;
         self.phase = .done;
+        self.finished.broadcast(io);
+    }
+
+    /// Waits until no read runs, a started one having finished, or until
+    /// `limit` passes, counted from this call. For a test that takes the
+    /// read once it is done.
+    pub fn waitFinished(self: *Runtime, limit: std.Io.Timeout) std.Io.Condition.WaitTimeoutError!void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const NotReading = struct {
+            runtime: *const Runtime,
+            pub fn done(ready: @This()) bool {
+                return ready.runtime.phase != .reading;
+            }
+        };
+        if (!try cond_wait.waitUntil(io, &self.finished, &self.mutex, limit, NotReading{ .runtime = self })) return error.Timeout;
     }
 
     /// The finished read, once; null while one runs or none was started.
@@ -173,21 +203,54 @@ pub const Runtime = struct {
         }
         const outcome = self.outcome.?;
         self.outcome = null;
+        self.mutex.unlock(io);
+        // The task set `.done` last, under the mutex, so it is returning.
+        if (self.task) |*task| {
+            const finished_wait = input_loop_guard.beginFinishedWait(self.readDone());
+            task.await(io);
+            finished_wait.end();
+        }
+        self.task = null;
+        self.mutex.lockUncancelable(io);
         self.phase = .idle;
         self.mutex.unlock(io);
-        // The task stored its outcome last, so it is returning.
-        if (self.task) |*task| task.await(io);
-        self.task = null;
         const requester = self.requester;
         self.requester = null;
         const on_no_image = self.on_no_image;
         self.on_no_image = .notice;
-        debug_trace.logf("images", "event=clipboard_read_taken outcome={s} requester={s} on_no_image={s}", .{
+        const key_field_opened = self.key_field_opened;
+        self.key_field_opened = false;
+        debug_trace.logf("images", "event=clipboard_read_taken outcome={s} requester={s} on_no_image={s} key_field_opened={}", .{
             @tagName(outcome),
             if (requester == null) "closed" else "open",
             @tagName(on_no_image),
+            key_field_opened,
         });
-        return .{ .requester = requester, .on_no_image = on_no_image, .outcome = outcome };
+        return .{ .requester = requester, .on_no_image = on_no_image, .key_field_opened = key_field_opened, .outcome = outcome };
+    }
+
+    /// The loop says how many key fields have opened so far
+    /// (`auth_runtime.Runtime.secretEntriesOpened`) before it starts a read
+    /// and before it takes one. When one opened since it last said, the read
+    /// still running or waiting to be taken is marked, and it writes nothing
+    /// to the composer: the clipboard may hold the key the person copied for
+    /// that field, even once it has closed (`ClipboardRead.tla`
+    /// NoWriteAfterKeyFieldOpened). The count is compared, not watched, so a
+    /// field that opened and closed within one read of input still counts.
+    pub fn noteKeyEntriesOpened(self: *Runtime, opened: u32) void {
+        if (opened == self.key_entries_seen) return;
+        self.key_entries_seen = opened;
+        if (self.task == null or self.key_field_opened) return;
+        self.key_field_opened = true;
+        debug_trace.logf("images", "event=clipboard_read_marked reason=key_field_opened", .{});
+    }
+
+    /// Whether the read's task has set `.done`, its last step.
+    fn readDone(self: *Runtime) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.phase == .done;
     }
 
     /// `agent` is closing: a read it started finishes without it, so a new
@@ -224,6 +287,8 @@ pub const Runtime = struct {
 /// Blocks until released or cancelled, then ends as `verdict` says.
 const ScriptedLoader = struct {
     entered: std.atomic.Value(u32) = .init(0),
+    /// Set as the read first enters the loader (`waitEntered`).
+    entered_once: std.Io.Event = .unset,
     release: std.atomic.Value(bool) = .init(false),
     cancelled: std.atomic.Value(u32) = .init(0),
     verdict: std.atomic.Value(u8) = .init(@backingInt(Verdict.no_image)),
@@ -244,6 +309,7 @@ const ScriptedLoader = struct {
     fn load(ctx: ?*anyopaque, _: Allocator, budget: CaptureBudget) anyerror!ClipboardImageAttachment {
         const self: *ScriptedLoader = @ptrCast(@alignCast(ctx.?));
         _ = self.entered.fetchAdd(1, .seq_cst);
+        self.entered_once.set(io_mod.getIo());
         var waited_ms: u32 = 0;
         while (!self.release.load(.seq_cst)) : (waited_ms += 1) {
             budget.check() catch |err| {
@@ -262,25 +328,35 @@ const ScriptedLoader = struct {
     }
 };
 
+/// How long a test here waits for the read or its loader to reach a state.
+const test_wait_limit: std.Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } };
+
 fn waitEntered(loader: *ScriptedLoader) !void {
-    var waited_ms: usize = 0;
-    while (loader.entered.load(.seq_cst) == 0) : (waited_ms += 1) {
-        if (waited_ms > 10_000) return error.TestTimedOut;
-        io_mod.sleep(std.time.ns_per_ms);
-    }
+    loader.entered_once.waitTimeout(io_mod.getIo(), test_wait_limit) catch return error.ReadNeverEnteredTheLoader;
 }
 
+/// Waits on the runtime's own signal for the read to finish, then takes it.
 fn waitTake(runtime: *Runtime) !Finished {
-    var waited_ms: usize = 0;
-    while (true) : (waited_ms += 1) {
-        if (runtime.take()) |finished| return finished;
-        if (waited_ms > 10_000) return error.TestTimedOut;
-        io_mod.sleep(std.time.ns_per_ms);
-    }
+    runtime.waitFinished(test_wait_limit) catch return error.ReadNeverFinished;
+    return runtime.take() orelse error.ReadNeverStarted;
 }
 
 const agent_a: u8 = 'a';
 const agent_b: u8 = 'b';
+
+test "a wait for the read to finish counts its limit from the call, not from each wake" {
+    // A read that never finishes, and a waker that wakes the wait each time
+    // it waits again without finishing it. A limit counted from each wake
+    // would not run out while the wakes come.
+    var runtime: Runtime = .{ .phase = .reading };
+    defer runtime.phase = .idle;
+    var waker: cond_wait.TestWaker = .{ .condition = &runtime.finished, .mutex = &runtime.mutex };
+    try waker.start();
+    defer waker.finish();
+    try std.testing.expectError(error.Timeout, runtime.waitFinished(.{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(200) } }));
+    try std.testing.expect(waker.wakes.load(.seq_cst) > 0);
+    try std.testing.expect(!waker.gave_up.load(.seq_cst));
+}
 
 test "a clipboard read returns at once while the export blocks, refuses a second start, and is taken once with what it was started for" {
     var scripted: ScriptedLoader = .{};
@@ -321,6 +397,25 @@ test "a clipboard read returns at once while the export blocks, refuses a second
     try std.testing.expectEqual(NoImage.paste_text, third.on_no_image);
 }
 
+test "taking a finished read on the input loop awaits its task as a finished wait, which the guard does not report" {
+    var scripted: ScriptedLoader = .{};
+    var runtime: Runtime = .{ .loader = scripted.loader() };
+    defer runtime.deinit(std.testing.allocator);
+    try std.testing.expectEqual(Start.started, try runtime.start(std.testing.allocator, &agent_a, .notice));
+    scripted.finish(.no_image);
+    // Off the input loop: this wait is the test's own.
+    runtime.waitFinished(test_wait_limit) catch return error.ReadNeverFinished;
+
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    const taken = runtime.take();
+    input_loop_guard.leave();
+    var finished = taken orelse return error.ReadNeverStarted;
+    defer finished.outcome.deinit(std.testing.allocator);
+    try std.testing.expect(finished.outcome == .no_image);
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+}
+
 test "shutdown cancels a blocked clipboard read and joins its worker" {
     var scripted: ScriptedLoader = .{};
     var runtime: Runtime = .{ .loader = scripted.loader() };
@@ -350,15 +445,7 @@ test "a finished clipboard image nobody took is freed at shutdown" {
     };
     var runtime: Runtime = .{ .loader = .{ .load = ImageLoader.load } };
     try std.testing.expectEqual(Start.started, try runtime.start(std.testing.allocator, &agent_a, .notice));
-    var waited_ms: usize = 0;
-    while (true) : (waited_ms += 1) {
-        runtime.mutex.lockUncancelable(std.testing.io);
-        const done = runtime.phase == .done;
-        runtime.mutex.unlock(std.testing.io);
-        if (done) break;
-        try std.testing.expect(waited_ms < 10_000);
-        io_mod.sleep(std.time.ns_per_ms);
-    }
+    runtime.waitFinished(test_wait_limit) catch return error.ReadNeverFinished;
     const dir = try std.testing.allocator.dupe(u8, runtime.outcome.?.image.source_dir);
     defer std.testing.allocator.free(dir);
 

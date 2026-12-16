@@ -13,6 +13,7 @@ const host_model_catalog = @import("host_model_catalog.zig");
 const xai_grok = @import("xai_grok.zig");
 const xai_grok_models = @import("xai_grok_models.zig");
 const vercel_model_policy = @import("vercel_model_policy.zig");
+const secret = @import("../core/auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -63,7 +64,8 @@ fn fetchCatalog(raw: ?*anyopaque, alloc: Allocator, input: model_catalog.FetchIn
         .body => |body| body,
         .failure => |failure| return .{ .failure = failure },
     };
-    defer alloc.free(body);
+    // The host sent the account's token, which each answer can quote.
+    defer secret.zeroAndFree(alloc, body);
 
     // Modalities only enrich the list; without them every model reads as text-only.
     const modalities_url = xai_grok_models.modalitiesUrl(alloc) catch |err| {
@@ -80,7 +82,7 @@ fn fetchCatalog(raw: ?*anyopaque, alloc: Allocator, input: model_catalog.FetchIn
             break :blk null;
         },
     };
-    defer if (modalities) |value| alloc.free(value);
+    defer if (modalities) |value| secret.zeroAndFree(alloc, value);
     return xai_grok_models.catalogFromBodies(alloc, body, modalities);
 }
 
@@ -91,7 +93,8 @@ fn buildRequest(_: ?*anyopaque, alloc: Allocator, request: stream_provider.Reque
 fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequest) anyerror!stream_provider.Result {
     if (host_stream.deadlineExpired(request.deadline)) return error.Timeout;
     if (request.cancel_flag.load(.seq_cst)) return stream_provider.failResult(error.Cancelled);
-    if (!xai_grok.acceptsCredential(request.credential)) {
+    // The host adds the account's token and id, so a direct lease would go out with neither.
+    if (request.credential.credentialSource() != .host_managed) {
         return stream_provider.failResult(error.GrokSubscriptionCredentialRequired);
     }
     // The model travels in a header too.
@@ -122,6 +125,7 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
 
     var reader: host_stream.HostStreamReader = undefined;
     reader.init(transport, opened.handle, request.cancel_flag, request.deadline, request.cooperative_pulse);
+    defer reader.deinit();
     const result = xai_grok.completeFromStream(alloc, request, &reader.interface, null) catch |err| switch (err) {
         error.ReadFailed => return host_stream.readFailure(&reader, request.cancel_flag),
         else => return err,
@@ -202,29 +206,34 @@ test "host Grok stream returns the error body of a rejected request" {
     try std.testing.expectEqual(fake.calls, fake.closed);
 }
 
-test "host Grok stream masks the token a refusal quotes, plain and JSON-escaped" {
-    const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
-    const alloc = std.testing.allocator;
+test "host Grok stream refuses a direct Grok lease before it opens a request" {
+    // The host adds the account's token and id, so a direct lease would go out
+    // with neither. Its token never reaches a request, so no refusal can quote it.
+    var fake = FakeTransport{ .model = "grok-4.5", .responses = &.{.{ .status = 401, .body = "{\"error\":\"token SECRET_MARK was refused\"}" }} };
+    defer fake.deinit();
+    var context = Context{ .transport = fake.transport() };
     const lease: stream_provider.CredentialLease = .{ .direct = .{ .secret_bytes = "SECRET_MARK", .source = .grok_subscription } };
-    for ([_][]const u8{
-        "{\"error\":\"token SECRET_MARK was refused\"}",
-        "{\"error\":\"token \\u0053ECRET_MARK was refused\"}",
-    }) |body| {
-        var fake = FakeTransport{ .model = "grok-4.5", .responses = &.{.{ .status = 401, .body = body }} };
+    try std.testing.expectError(
+        error.GrokSubscriptionCredentialRequired,
+        provider(&context).stream(std.testing.allocator, fake.request(lease)),
+    );
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+}
+
+test "host Grok stream wipes every block that held a refusal's body" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    // The marker is not the token, so only wipes keep it out of freed blocks.
+    for (FakeTransport.quoting_refusals) |refusal| {
+        var fake = FakeTransport{ .model = "grok-4.5", .responses = &.{refusal} };
         defer fake.deinit();
         var context = Context{ .transport = fake.transport() };
-        var result = try provider(&context).stream(alloc, fake.request(lease));
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const alloc = scan.allocator();
+        var result = try provider(&context).stream(alloc, fake.request(.host_managed));
         defer result.deinit(alloc);
-        try std.testing.expectEqual(stream_provider.FailureKind.unauthorized, result.failed.kind);
-        const detail = result.failed.detail.?;
-        // The host shows the detail as the recovery diagnostic, which decodes JSON escapes.
-        const shown = try gateway_error_format.formatHttpRecoveryDiagnostic(alloc, .unauthorized, detail);
-        defer alloc.free(shown);
-        for ([_][]const u8{ detail, shown }) |text| {
-            try std.testing.expect(std.mem.find(u8, text, "SECRET_MARK") == null);
-            try std.testing.expect(std.mem.find(u8, text, "u0053ECRET_MARK") == null);
-            try std.testing.expect(std.mem.find(u8, text, "was refused") != null);
-        }
+        try std.testing.expectEqual(@as(?std.http.Status, host_stream.httpStatus(refusal.status)), result.failed.http_status);
+        // The detail keeps the body's own text; every other block went back wiped.
+        try scan.expectWiped();
     }
 }
 
@@ -281,6 +290,32 @@ test "host Grok catalog joins the subscription list and modalities through the h
     try std.testing.expectEqualStrings("https://api.x.ai/v1/language-models", fake.urls[1]);
     try std.testing.expectEqual(@as(usize, 2), catalog.items.len);
     try std.testing.expectEqualStrings("grok-4.5", catalog.items[0].id);
+}
+
+test "FXC-4107: host Grok catalog gives back wiped every block of both answers, which quote a secret" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    // Each answer outgrows the 16 KiB read, and quotes the secret in a field
+    // the catalog does not keep.
+    const padding: [40_000]u8 = @splat('x');
+    const models = "{\"note\":\"refused SECRET_MARK\",\"pad\":\"" ++ &padding ++ "\",\"data\":[" ++
+        "{\"id\":\"grok-4.5\",\"model\":\"grok-4.5\",\"api_backend\":\"responses\",\"context_window\":500000,\"supports_reasoning_effort\":false,\"reasoning_efforts\":[]}]}";
+    const modalities = "{\"note\":\"refused SECRET_MARK\",\"pad\":\"" ++ &padding ++ "\",\"models\":[" ++
+        "{\"id\":\"grok-4.5\",\"input_modalities\":[\"text\",\"image\"],\"output_modalities\":[\"text\"]}]}";
+    var fake = FakeTransport{ .responses = &.{
+        .{ .status = 200, .body = models },
+        .{ .status = 200, .body = modalities },
+    } };
+    defer fake.deinit();
+    var context = Context{ .transport = fake.transport() };
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var result = try modelCatalogProvider(&context).fetch_fn(&context, scan.allocator(), .{
+        .access = .host_managed,
+        .endpoint = "",
+        .view = .picker,
+    });
+    if (result == .catalog) model_catalog.freeModelCatalog(scan.allocator(), &result.catalog) else return error.TestExpectedCatalog;
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    try scan.expectWiped();
 }
 
 test "host Grok catalog loads without modalities and refuses unmanaged access" {

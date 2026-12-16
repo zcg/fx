@@ -1,5 +1,6 @@
-//! The MCP owner process: one per profile, running every shared server once
-//! for all fx sessions (`tests/tla/mcp_host/SharedServers.tla`). It is started
+//! The MCP owner process: one per profile and build, running every shared
+//! server once for all fx sessions of that build
+//! (`tests/tla/mcp_host/SharedServers.tla`). It is started
 //! detached as `fx --fx-internal-mcp-owner <fx_home>` (`run`), or on a thread
 //! by a test (`serve`).
 //!
@@ -19,12 +20,14 @@ const collections = @import("../shared/collections.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const json_decode = @import("../shared/json_decode.zig");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const io_mod = @import("../shared/io.zig");
 const child_wait = @import("../shared/child_wait.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const tls_roots = @import("../shared/tls_roots.zig");
 const net_proxy = @import("../shared/net_proxy.zig");
 const mcp = @import("../../mcp/mcp.zig");
+const secret = @import("../auth/secret.zig");
 const core = @import("owner_core.zig");
 const owner_test_controls = @import("owner_test_controls.zig");
 const wire = @import("owner_wire.zig");
@@ -38,10 +41,71 @@ const engine = mcp.engine;
 /// The internal mode's flag; exactly one argument follows it, fx's home.
 pub const mode = "--fx-internal-mcp-owner";
 pub const run_dir_name = "run";
-/// The socket and the lock carry the wire version, so a build that speaks
-/// another protocol gets its own and two versions never misread each other.
-pub const socket_name = std.fmt.comptimePrint("mcp-owner-v{d}.sock", .{wire.version});
-pub const lock_name = std.fmt.comptimePrint("mcp-owner-v{d}.lock", .{wire.version});
+
+/// Set by tests, 1 to 64 bytes: the build the owner's names carry in place of
+/// the version and the commit, so one binary can run two builds' owners.
+const test_build_env = "FX_TEST_MCP_OWNER_BUILD";
+const test_build_max_bytes = 64;
+const name_prefix = "mcp-owner-";
+/// 40 bits of the hash: one person's builds never meet on a collision.
+const build_id_bytes = 5;
+const name_bytes = name_prefix.len + 2 * build_id_bytes + ".sock".len;
+
+pub const Names = struct {
+    socket: [name_bytes]u8,
+    lock: [name_bytes]u8,
+};
+
+/// The socket's and the lock's names. They carry a hash of the wire version
+/// and this build's version and commit, so a session joins only an owner of
+/// its own build and never one that speaks another protocol
+/// (`tests/tla/mcp_host/SharedServers.tla` OwnerMatchesBuild).
+pub fn names() Names {
+    return namesFor(testBuild(io_mod.getenv(test_build_env)) orelse .{ .release = .{
+        .version = build_options.app_version,
+        .commit = build_options.git_commit,
+    } });
+}
+
+const BuildId = union(enum) {
+    release: struct { version: []const u8, commit: []const u8 },
+    test_build: []const u8,
+};
+
+/// A test's build, or null when `text` is absent, empty, or over the limit.
+fn testBuild(text: ?[]const u8) ?BuildId {
+    const build = text orelse return null;
+    if (build.len == 0 or build.len > test_build_max_bytes) return null;
+    return .{ .test_build = build };
+}
+
+fn namesFor(build: BuildId) Names {
+    var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
+    hashPart(&hash, std.fmt.comptimePrint("{d}", .{wire.version}));
+    switch (build) {
+        .release => |release| {
+            hashPart(&hash, release.version);
+            hashPart(&hash, release.commit);
+        },
+        .test_build => |test_build| hashPart(&hash, test_build),
+    }
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    hash.final(&digest);
+    const id = std.fmt.bytesToHex(digest[0..build_id_bytes].*, .lower);
+    return .{
+        .socket = name_prefix.* ++ id ++ ".sock".*,
+        .lock = name_prefix.* ++ id ++ ".lock".*,
+    };
+}
+
+/// Each part goes in after its length, so no two lists of parts hash alike.
+fn hashPart(hash: *std.crypto.hash.sha2.Sha256, part: []const u8) void {
+    var length: [4]u8 = undefined;
+    std.mem.writeInt(u32, &length, @intCast(part.len), .little);
+    hash.update(&length);
+    hash.update(part);
+}
+
 /// How long the owner waits for a client to reconnect after the last one left.
 pub const exit_grace_ms: i64 = 500;
 const poll_ms = 20;
@@ -186,6 +250,11 @@ const Connection = struct {
 const Owner = struct {
     io: std.Io,
     gpa: Allocator,
+    /// `gpa`, wiping each block before it goes back, for the engine entries'
+    /// arenas: each holds its server's environment and client secret
+    /// (`RULES.md` R4.8). Here, not in an entry, since the entries move as
+    /// their list grows.
+    wiping: secret.Wiping,
     stop: *std.atomic.Value(bool),
     /// The fx version every server this owner runs is told, the one a session
     /// that runs its own copy sends, so sharing changes nothing a server sees.
@@ -283,6 +352,7 @@ const Owner = struct {
                 .gone => |id| id,
                 .bye => |id| id,
                 .need => |n| n.client,
+                .peek => |p| p.client,
                 .call => |c| c.client,
                 .cancel => |c| c.client,
                 .respond => |r| r.client,
@@ -585,16 +655,19 @@ const OwnedConfig = struct {
         client_name: []u8,
     },
 
+    /// Frees the config. An env value and the client secret can be
+    /// credentials, so each goes back wiped (`RULES.md` R4.8).
     fn deinit(c: *OwnedConfig, gpa: Allocator) void {
         for (c.argv) |arg| gpa.free(arg);
         gpa.free(c.argv);
         for (c.env) |pair| {
             gpa.free(pair[0]);
-            gpa.free(pair[1]);
+            secret.zeroAndFree(gpa, pair[1]);
         }
         gpa.free(c.env);
         if (c.cwd) |cwd| gpa.free(cwd);
-        inline for (.{ "client_id", "client_secret", "client_metadata_url", "resource", "scopes" }) |field| {
+        if (c.auth.client_secret) |value| secret.zeroAndFree(gpa, value);
+        inline for (.{ "client_id", "client_metadata_url", "resource", "scopes" }) |field| {
             if (@field(c.auth, field)) |value| gpa.free(value);
         }
         gpa.free(c.auth.client_name);
@@ -631,6 +704,15 @@ fn ownConfig(gpa: Allocator, config: wire.ServerConfig) Allocator.Error!OwnedCon
     }
     owned.auth.client_name = try gpa.dupe(u8, config.auth.client_name);
     return owned;
+}
+
+/// The engine entry for `key`'s `config`. Its arena holds the server's
+/// environment and client secret, so it sits on `owner.wiping`.
+fn engineEntry(owner: *Owner, key: core.Key, config: *const OwnedConfig) Allocator.Error!EngineEntry {
+    var entry: EngineEntry = .{ .config = undefined, .arena = .init(owner.wiping.allocator()) };
+    errdefer entry.arena.deinit();
+    entry.config = try engineConfig(entry.arena.allocator(), key, config);
+    return entry;
 }
 
 /// The engine's copy of a key's config, built in `arena`. Every string is
@@ -857,13 +939,14 @@ fn serveInternal(
     };
     var dir: io_mod.VerifiedDir = .{ .dir = try std.Io.Dir.openDirAbsolute(io, run_dir, .{ .iterate = true }) };
     defer dir.close();
-    var held = io_mod.acquireTimedAdvisoryLock(&dir, lock_name, 0) catch |err| switch (err) {
+    const build_names = names();
+    var held = io_mod.acquireTimedAdvisoryLock(&dir, &build_names.lock, 0) catch |err| switch (err) {
         error.LockBusy => return error.LockBusy,
         else => return err,
     };
     defer held.release();
 
-    const socket_path = try std.Io.Dir.path.join(gpa, &.{ run_dir, socket_name });
+    const socket_path = try std.Io.Dir.path.join(gpa, &.{ run_dir, &build_names.socket });
     defer gpa.free(socket_path);
     // A socket file an owner that was killed left behind; often there is none.
     std.Io.Dir.cwd().deleteFile(io, socket_path) catch {};
@@ -882,7 +965,7 @@ fn serveInternal(
     }
     if (signal_stdout) signalReadyOnFd(io, std.posix.STDOUT_FILENO);
 
-    var owner: Owner = .{ .io = io, .gpa = gpa, .stop = stop, .client_version = client_version };
+    var owner: Owner = .{ .io = io, .gpa = gpa, .wiping = .init(gpa), .stop = stop, .client_version = client_version };
     owner.last_open_ms = owner.now();
     var loop = io.concurrent(ownerLoopTask, .{&owner}) catch |err| {
         listener.deinit(io);
@@ -1073,6 +1156,7 @@ fn frameAbout(a: Allocator, message: wire.OwnerMessage) Allocator.Error![]const 
         .stopped_idle => |m| fmt_rt.allocPrint(a, "key={s}", .{m.key[0..]}),
         .refused => |m| if (m.key) |key| fmt_rt.allocPrint(a, "key={s} reason={s}", .{ key[0..], @tagName(m.reason) }) else a.print("call={?d} reason={s}", .{ m.call, @tagName(m.reason) }),
         .status => |m| fmt_rt.allocPrint(a, "key={s}", .{m.key[0..]}),
+        .peeked => |m| fmt_rt.allocPrint(a, "key={s} peek={d}", .{ m.key[0..], m.id }),
         .called => |m| fmt_rt.allocPrint(a, "call={d}", .{m.id}),
         .progress => |m| fmt_rt.allocPrint(a, "call={d}", .{m.id}),
         .input => |m| fmt_rt.allocPrint(a, "call={d}", .{m.id}),
@@ -1141,9 +1225,7 @@ fn apply(owner: *Owner, state: *core.State, engine_value: *engine.Engine, scratc
                 owner.configs_mutex.unlock(owner.io);
                 continue;
             };
-            var entry: EngineEntry = .{ .config = undefined, .arena = .init(owner.gpa) };
-            entry.config = engineConfig(entry.arena.allocator(), slot.key, config) catch {
-                entry.arena.deinit();
+            const entry = engineEntry(owner, slot.key, config) catch {
                 owner.configs_mutex.unlock(owner.io);
                 debug_trace.logf("mcp-owner", "owner server not registered reason=out of memory key={s}", .{slot.key[0..]});
                 continue;
@@ -1169,6 +1251,10 @@ fn apply(owner: *Owner, state: *core.State, engine_value: *engine.Engine, scratc
             // tells its clients the list is pending, and its end clears it").
             const index = liveSlotOf(owner, engine_value, need.key) orelse continue;
             if (engine_value.status(index).tools_pending) owner.push(.{ .core = .{ .engine_status = .{ .key = need.key } } });
+        },
+        .peek => |peek| {
+            const conn = owner.connectionOf(peek.to) orelse continue;
+            sendFrame(owner, conn, peekedMessage(owner, engine_value, peek.id, peek.key, peek.held), a);
         },
         .call => |call| {
             const handle = engine_value.call(&call.key, call.tool, call.arguments) catch |err| {
@@ -1229,6 +1315,24 @@ fn apply(owner: *Owner, state: *core.State, engine_value: *engine.Engine, scratc
         },
         .log => |log| debug_trace.logf("mcp-owner", "owner dropped user state what={s} client={?d}", .{ @tagName(log.what), if (log.client) |c| @backingInt(c) else null }),
     };
+}
+
+/// What the owner runs for one peeked key, read from the engine's status. A
+/// key the owner holds no slot for, or whose slot the engine does not have,
+/// answers not held.
+fn peekedMessage(owner: *Owner, engine_value: *engine.Engine, id: u32, key: core.Key, held: bool) wire.OwnerMessage {
+    const not_held: wire.OwnerMessage = .{ .peeked = .{ .id = id, .key = key, .held = false } };
+    if (!held) return not_held;
+    const index = liveSlotOf(owner, engine_value, key) orelse return not_held;
+    const status = engine_value.status(index);
+    return .{ .peeked = .{
+        .id = id,
+        .key = key,
+        .held = true,
+        .phase = status.phase,
+        .tools = std.math.cast(u32, status.tools) orelse std.math.maxInt(u32),
+        .tools_known = status.tools_known,
+    } };
 }
 
 fn broadcastMessage(owner: *Owner, engine_value: *engine.Engine, a: Allocator, key: core.Key, what: core.Broadcast) ?wire.OwnerMessage {
@@ -1443,10 +1547,12 @@ fn readerLoop(conn: *Connection) !void {
     while (true) {
         try readExact(conn, &header);
         const length = wire.readLength(&header) catch return error.Malformed;
+        // A registration's frame, and what is decoded from it, hold the
+        // server's environment and client secret, so both go back wiped.
         const payload = owner.gpa.alloc(u8, length) catch return error.OutOfMemory;
-        defer owner.gpa.free(payload);
+        defer secret.zeroAndFree(owner.gpa, payload);
         try readExact(conn, payload);
-        var arena = std.heap.ArenaAllocator.init(owner.gpa);
+        var arena = std.heap.ArenaAllocator.init(owner.wiping.allocator());
         defer arena.deinit();
         const message = wire.decode(arena.allocator(), payload) catch return error.Malformed;
         switch (message) {
@@ -1488,6 +1594,7 @@ fn readerLoop(conn: *Connection) !void {
                     owner.push(.{ .core = .{ .bye = conn.id } });
                     return error.Left;
                 },
+                .peek => |peek| for (peek.keys) |key| owner.push(.{ .core = .{ .peek = .{ .client = conn.id, .id = peek.id, .key = key } } }),
             },
             // The owner's messages are not for it.
             .owner => return error.WrongDirection,
@@ -1555,8 +1662,58 @@ const test_key: core.Key = "00112233445566778899aabbccddeeff".*;
 /// What a test owner tells every server it runs, in place of the fx version.
 pub const test_client_version = "0.0.0-test";
 
-fn socketPath(alloc: Allocator, home: []const u8) ![]u8 {
-    return std.Io.Dir.path.join(alloc, &.{ home, run_dir_name, socket_name });
+/// The owner's socket path under `home`, for tests. The caller frees it.
+pub fn socketPathForTest(alloc: Allocator, home: []const u8) ![]u8 {
+    return std.Io.Dir.path.join(alloc, &.{ home, run_dir_name, &names().socket });
+}
+
+/// `part` after its length as 4 little-endian bytes, as `hashPart` writes it.
+fn lengthPrefixed(comptime part: []const u8) []const u8 {
+    return &std.mem.toBytes(std.mem.nativeToLittle(u32, part.len)) ++ part;
+}
+
+test "the owner's names hash the wire version, the version, and the commit, each after its length" {
+    const input = comptime lengthPrefixed(std.fmt.comptimePrint("{d}", .{wire.version})) ++
+        lengthPrefixed("0.0.19") ++ lengthPrefixed("0242551abcde");
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(input, &digest, .{});
+    const id = std.fmt.bytesToHex(digest[0..5].*, .lower);
+
+    const built = namesFor(.{ .release = .{ .version = "0.0.19", .commit = "0242551abcde" } });
+    try testing.expectEqualStrings("mcp-owner-" ++ id ++ ".sock", &built.socket);
+    try testing.expectEqualStrings("mcp-owner-" ++ id ++ ".lock", &built.lock);
+    // A new version, a new commit, or the same bytes split another way is another build.
+    const other_version = namesFor(.{ .release = .{ .version = "0.0.20", .commit = "0242551abcde" } });
+    const other_commit = namesFor(.{ .release = .{ .version = "0.0.19", .commit = "3fb3179abcde" } });
+    const split_elsewhere = namesFor(.{ .release = .{ .version = "0.0.190242551abcde", .commit = "" } });
+    try testing.expect(!std.mem.eql(u8, &built.socket, &other_version.socket));
+    try testing.expect(!std.mem.eql(u8, &built.socket, &other_commit.socket));
+    try testing.expect(!std.mem.eql(u8, &built.socket, &split_elsewhere.socket));
+}
+
+test "a test build of 1 to 64 bytes takes the place of the version and the commit" {
+    try testing.expect(testBuild(null) == null);
+    try testing.expect(testBuild("") == null);
+    const at_limit: [test_build_max_bytes]u8 = @splat('x');
+    const over_limit: [test_build_max_bytes + 1]u8 = @splat('x');
+    try testing.expect(testBuild(&at_limit) != null);
+    try testing.expect(testBuild(&over_limit) == null);
+
+    const one = namesFor(testBuild("one").?);
+    const two = namesFor(testBuild("two").?);
+    const release = namesFor(.{ .release = .{ .version = build_options.app_version, .commit = build_options.git_commit } });
+    try testing.expect(!std.mem.eql(u8, &one.socket, &two.socket));
+    try testing.expect(!std.mem.eql(u8, &one.socket, &release.socket));
+    // Without the variable, a session's names are its own build's.
+    if (io_mod.getenv(test_build_env) == null) try testing.expectEqualSlices(u8, &release.socket, &names().socket);
+}
+
+test "the names fit 25 bytes, so an fx home of up to 73 bytes keeps the socket path within 103" {
+    try testing.expectEqual(@as(usize, 25), name_bytes);
+    const built = names();
+    try testing.expect(std.mem.startsWith(u8, &built.socket, name_prefix));
+    try testing.expect(std.mem.endsWith(u8, &built.socket, ".sock"));
+    try testing.expect(std.mem.endsWith(u8, &built.lock, ".lock"));
 }
 
 fn serveThread(io: std.Io, gpa: Allocator, home: []const u8, stop: *std.atomic.Value(bool)) void {
@@ -1571,6 +1728,7 @@ const TestClient = struct {
     next: u32 = 1,
 
     fn connect(path: []const u8) !TestClient {
+        if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
         const address = try std.Io.net.UnixAddress.init(path);
         return .{ .stream = try address.connect(testing.io) };
     }
@@ -1583,6 +1741,7 @@ const TestClient = struct {
 
     /// The next frame, skipping the welcome the owner opens with.
     fn receive(c: *TestClient, arena: Allocator, timeout_ms: i64) !wire.Message {
+        if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
         const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + timeout_ms;
         while (true) {
             const left = deadline - std.Io.Clock.awake.now(testing.io).toMilliseconds();
@@ -1626,6 +1785,18 @@ const TestClient = struct {
 };
 
 fn readExactFd(fd: std.posix.socket_t, buffer: []u8) !void {
+    if (comptime builtin.target.os.tag == .windows) {
+        var read: usize = 0;
+        while (read < buffer.len) {
+            const n = io_mod.readFd(fd, buffer[read..]) catch |err| switch (err) {
+                error.WouldBlock => continue,
+                else => return err,
+            };
+            if (n == 0) return error.Closed;
+            read += n;
+        }
+        return;
+    }
     var read: usize = 0;
     while (read < buffer.len) {
         const n = std.posix.read(fd, buffer[read..]) catch |err| switch (err) {
@@ -1638,6 +1809,10 @@ fn readExactFd(fd: std.posix.socket_t, buffer: []u8) !void {
 }
 
 fn writeAllFd(fd: std.posix.socket_t, bytes: []const u8) !void {
+    if (comptime builtin.target.os.tag == .windows) {
+        io_mod.writeFd(fd, bytes) catch return error.WriteFailed;
+        return;
+    }
     var written: usize = 0;
     while (written < bytes.len) {
         const rc = std.c.write(fd, bytes[written..].ptr, bytes.len - written);
@@ -1662,7 +1837,7 @@ fn testSocketPair(tag: []const u8) !struct { server: std.Io.net.Stream, peer: st
     const io = testing.io;
     const n = socket_count.fetchAdd(1, .monotonic);
     var buffer: [129]u8 = undefined;
-    const path = try fmt_rt.bufPrint(buffer[0..128], "/tmp/fx-owner-{s}-{d}-{d}.sock", .{ tag, std.c.getpid(), n });
+    const path = try fmt_rt.bufPrint(buffer[0..128], "/tmp/fx-owner-{s}-{d}-{d}.sock", .{ tag, io_mod.currentProcessIdNumber(), n });
     buffer[path.len] = 0;
     const path_z = buffer[0..path.len :0];
     // A file an earlier run left; there need not be one.
@@ -1683,7 +1858,7 @@ fn testSocketPair(tag: []const u8) !struct { server: std.Io.net.Stream, peer: st
 /// test's tmpDir path is longer than that.
 fn shortHome(alloc: Allocator) ![]u8 {
     const n = home_count.fetchAdd(1, .monotonic);
-    const path = try fmt_rt.allocPrint(alloc, "/tmp/fx-owner-test-{d}-{d}", .{ std.c.getpid(), n });
+    const path = try fmt_rt.allocPrint(alloc, "/tmp/fx-owner-test-{d}-{d}", .{ io_mod.currentProcessIdNumber(), n });
     // A folder left by an earlier run of this test; there need not be one.
     std.Io.Dir.cwd().deleteTree(testing.io, path) catch {};
     try std.Io.Dir.cwd().createDir(testing.io, path, io_mod.permissionsForMode(0o700));
@@ -1868,7 +2043,7 @@ test "an owner takes 300 connections in turn and still serves a new one" {
         stop.store(true, .release);
         thread.join();
     };
-    const path = try socketPath(alloc, home);
+    const path = try socketPathForTest(alloc, home);
     defer alloc.free(path);
     const listen_deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + reap_timeout_ms;
     ListeningSignal.mutex.lockUncancelable(testing.io);
@@ -1960,7 +2135,7 @@ test "reapConnections with nothing to reap does not invoke on_connections_reaped
     defer owner_test_controls.on_connections_reaped = null;
 
     var stop = std.atomic.Value(bool).init(false);
-    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .stop = &stop, .client_version = test_client_version };
+    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .wiping = .init(alloc), .stop = &stop, .client_version = test_client_version };
     defer owner.deinit();
     owner.reapConnections();
     try testing.expectEqual(@as(usize, 0), Counter.calls);
@@ -1970,7 +2145,7 @@ test "the event list's cap drops the frame and still takes the connection's leav
     if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     var stop = std.atomic.Value(bool).init(false);
-    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .stop = &stop, .client_version = test_client_version };
+    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .wiping = .init(alloc), .stop = &stop, .client_version = test_client_version };
     defer owner.deinit();
     const pair = try testSocketPair("cap");
     defer pair.peer.close(testing.io);
@@ -2010,7 +2185,7 @@ test "a connection whose reader cannot start is reaped, not freed under the tabl
     if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     var stop = std.atomic.Value(bool).init(false);
-    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .stop = &stop, .client_version = test_client_version };
+    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .wiping = .init(alloc), .stop = &stop, .client_version = test_client_version };
     owner.fail_task_start = .reader;
     defer owner.deinit();
     const pair = try testSocketPair("no-reader");
@@ -2031,7 +2206,7 @@ test "a connection whose writer cannot start ends its reader and is reaped" {
     if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     var stop = std.atomic.Value(bool).init(false);
-    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .stop = &stop, .client_version = test_client_version };
+    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .wiping = .init(alloc), .stop = &stop, .client_version = test_client_version };
     owner.fail_task_start = .writer;
     defer owner.deinit();
     const pair = try testSocketPair("no-writer");
@@ -2055,7 +2230,7 @@ test "a client the owner disconnects is ended, reaped, and its id used again" {
     if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     var stop = std.atomic.Value(bool).init(false);
-    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .stop = &stop, .client_version = test_client_version };
+    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .wiping = .init(alloc), .stop = &stop, .client_version = test_client_version };
     defer owner.deinit();
     const first = try testSocketPair("owner-drop-1");
     defer first.peer.close(testing.io);
@@ -2105,7 +2280,7 @@ test "a registration the route table refuses stores no config, so the map stays 
     if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     var stop = std.atomic.Value(bool).init(false);
-    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .stop = &stop, .client_version = test_client_version };
+    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .wiping = .init(alloc), .stop = &stop, .client_version = test_client_version };
     defer owner.deinit();
     const id: core.ClientId = @fromBackingInt(1);
     var state: core.State = .{};
@@ -2134,7 +2309,7 @@ test "an event still queued when the owner stops is freed with its strings" {
     if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     var stop = std.atomic.Value(bool).init(false);
-    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .stop = &stop, .client_version = test_client_version };
+    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .wiping = .init(alloc), .stop = &stop, .client_version = test_client_version };
     const tool = try alloc.dupe(u8, "echo");
     const arguments = try alloc.dupe(u8, "{}");
     owner.push(.{ .call = .{ .client = @fromBackingInt(1), .id = 1, .key = test_key, .tool = tool, .arguments = arguments } });
@@ -2187,7 +2362,7 @@ test "every key a session leaves is free for the next one, past the slot limit" 
         stop.store(true, .release);
         thread.join();
     }
-    const path = try socketPath(alloc, home);
+    const path = try socketPathForTest(alloc, home);
     defer alloc.free(path);
     try waitForSocket(path);
 
@@ -2255,7 +2430,7 @@ test "a key's config goes when its last client leaves, and its engine slot stays
     if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     var stop = std.atomic.Value(bool).init(false);
-    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .stop = &stop, .client_version = test_client_version };
+    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .wiping = .init(alloc), .stop = &stop, .client_version = test_client_version };
     defer owner.deinit();
     storeConfig(&owner, test_key, try ownConfig(alloc, .{ .argv = &.{"server"} }));
     try testing.expectEqual(@as(usize, 1), owner.configs.count());
@@ -2264,6 +2439,77 @@ test "a key's config goes when its last client leaves, and its engine slot stays
     // A key the owner never held is nothing to drop.
     forgetConfig(&owner, test_key);
     try testing.expectEqual(@as(usize, 0), owner.configs.count());
+}
+
+/// A registered config whose env value and client secret are credentials,
+/// each with a quote, so a decode of them on the wire makes a copy of its own.
+const secret_config: wire.ServerConfig = .{
+    .argv = &.{"server"},
+    .env = &.{.{ .name = "API_KEY", .value = "SECRET_MARK-env\"q" }},
+    .auth = .{ .client_id = "c1", .client_secret = "SECRET_MARK-secret\"q" },
+};
+
+test "a key's config and its engine entry give back wiped every block that held its environment or client secret" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    var scan: mcp.http.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    {
+        const alloc = scan.allocator();
+        var stop = std.atomic.Value(bool).init(false);
+        var owner: Owner = .{ .io = testing.io, .gpa = alloc, .wiping = .init(alloc), .stop = &stop, .client_version = test_client_version };
+        defer owner.deinit();
+        storeConfig(&owner, test_key, try ownConfig(alloc, secret_config));
+        var entry = try engineEntry(&owner, test_key, owner.configs.getPtr(&test_key).?);
+        try testing.expectEqualStrings("SECRET_MARK-env\"q", entry.config.transport.stdio.environ_map.?.get("API_KEY").?);
+        entry.deinit();
+        forgetConfig(&owner, test_key);
+    }
+    try scan.expectWiped();
+}
+
+test "an owner gives back wiped every block that held a registration's environment or client secret" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc);
+    defer removeHome(alloc, home);
+    var scan: mcp.http.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var stop = std.atomic.Value(bool).init(false);
+    const thread = try std.Thread.spawn(.{}, serveThread, .{ testing.io, scan.allocator(), home, &stop });
+    var joined = false;
+    defer if (!joined) {
+        stop.store(true, .release);
+        thread.join();
+    };
+    const path = try socketPathForTest(alloc, home);
+    defer alloc.free(path);
+    try waitForSocket(path);
+
+    var client = try TestClient.connect(path);
+    defer client.close();
+    try client.send(.{ .hello = .{ .pid = 1 } });
+    try client.send(.{ .register = .{ .key = test_key, .config = secret_config, .ask_form = true, .ask_url = true } });
+    // The owner answers a peek after it took the registration before it.
+    try client.send(.{ .peek = .{ .id = 7, .keys = &.{test_key} } });
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    const held = for (0..100) |_| {
+        const message = client.receive(arena.allocator(), 100) catch continue;
+        switch (message) {
+            .owner => |said| switch (said) {
+                .peeked => |p| if (p.id == 7) break p.held,
+                else => {},
+            },
+            .client => {},
+        }
+    } else return error.NoPeekAnswer;
+    try testing.expect(held);
+
+    client.close();
+    stop.store(true, .release);
+    thread.join();
+    joined = true;
+    try scan.expectWiped();
 }
 
 test "two clients registered for one key share one server process" {
@@ -2281,7 +2527,7 @@ test "two clients registered for one key share one server process" {
         stop.store(true, .release);
         thread.join();
     };
-    const path = try socketPath(alloc, home);
+    const path = try socketPathForTest(alloc, home);
     defer alloc.free(path);
     try waitForSocket(path);
 
@@ -2328,7 +2574,7 @@ test "a client's 33rd key is refused for that key, and the connection keeps the 
         stop.store(true, .release);
         thread.join();
     }
-    const path = try socketPath(alloc, home);
+    const path = try socketPathForTest(alloc, home);
     defer alloc.free(path);
     try waitForSocket(path);
 
@@ -2431,7 +2677,7 @@ test "a client that leaves during a slow call does not end the other client's ca
         stop.store(true, .release);
         thread.join();
     };
-    const path = try socketPath(alloc, home);
+    const path = try socketPathForTest(alloc, home);
     defer alloc.free(path);
     try waitForSocket(path);
 
@@ -2477,7 +2723,7 @@ test "a server stops when its last client leaves, and the owner returns" {
     defer fixture.deinit();
     var stop = std.atomic.Value(bool).init(false);
     const thread = try std.Thread.spawn(.{}, serveThread, .{ testing.io, alloc, home, &stop });
-    const path = try socketPath(alloc, home);
+    const path = try socketPathForTest(alloc, home);
     defer alloc.free(path);
     try waitForSocket(path);
 
@@ -2515,7 +2761,7 @@ test "a second owner on one fx home returns at once with the lock busy" {
         stop.store(true, .release);
         thread.join();
     };
-    const path = try socketPath(alloc, home);
+    const path = try socketPathForTest(alloc, home);
     defer alloc.free(path);
     try waitForSocket(path);
 
@@ -2536,7 +2782,7 @@ test "stopping the owner with a connected client returns within 2 s, and the cli
     defer removeHome(alloc, home);
     var stop = std.atomic.Value(bool).init(false);
     const thread = try std.Thread.spawn(.{}, serveThread, .{ testing.io, alloc, home, &stop });
-    const path = try socketPath(alloc, home);
+    const path = try socketPathForTest(alloc, home);
     defer alloc.free(path);
     try waitForSocket(path);
     var client = try TestClient.connect(path);
@@ -2573,7 +2819,7 @@ test "a registered client hears connecting and ready before the tool list" {
         stop.store(true, .release);
         thread.join();
     };
-    const path = try socketPath(alloc, home);
+    const path = try socketPathForTest(alloc, home);
     defer alloc.free(path);
     try waitForSocket(path);
 
@@ -2660,7 +2906,7 @@ test "a need that lists a ready server's tools again tells its clients the list 
         stop.store(true, .release);
         thread.join();
     };
-    const path = try socketPath(alloc, home);
+    const path = try socketPathForTest(alloc, home);
     defer alloc.free(path);
     try waitForSocket(path);
     var client = try TestClient.connect(path);
@@ -2737,7 +2983,7 @@ test "the owner's list holds the first tool that passes both checks, and its cou
         stop.store(true, .release);
         thread.join();
     }
-    const path = try socketPath(alloc, home);
+    const path = try socketPathForTest(alloc, home);
     defer alloc.free(path);
     try waitForSocket(path);
 
@@ -2801,7 +3047,7 @@ test "a failing server's status reaches a client before the phase frame that end
         stop.store(true, .release);
         thread.join();
     };
-    const path = try socketPath(alloc, home);
+    const path = try socketPathForTest(alloc, home);
     defer alloc.free(path);
     try waitForSocket(path);
 
@@ -2925,7 +3171,6 @@ test "signalReadyOnFd restores SIGPIPE disposition and returns cleanly when the 
     debug_trace.resetForTest();
     try debug_trace.configureForTestWithScopes(alloc, trace_path, "mcp-owner");
     defer debug_trace.resetForTest();
-    defer debug_trace.shutdown();
 
     var before: std.posix.Sigaction = undefined;
     std.posix.sigaction(std.posix.SIG.PIPE, null, &before);
@@ -2985,7 +3230,7 @@ test "a server process spawned by the owner starts with the default SIGPIPE disp
     var byte: [1]u8 = undefined;
     try testing.expectEqual(@as(isize, 1), std.c.read(out.handle, &byte, 1));
 
-    const path = try socketPath(alloc, home);
+    const path = try socketPathForTest(alloc, home);
     defer alloc.free(path);
     var client = try TestClient.connect(path);
     defer client.close();

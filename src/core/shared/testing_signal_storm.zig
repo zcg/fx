@@ -27,6 +27,7 @@ pub const Storm = struct {
     /// signal reaches the thread that waits. `storm` must not move until
     /// `stop`.
     pub fn start(storm: *Storm) !void {
+        if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
         const action: std.posix.Sigaction = .{
             .handler = .{ .handler = ignoreSignal },
             .mask = std.posix.sigemptyset(),
@@ -40,6 +41,7 @@ pub const Storm = struct {
     /// Ends the stream and joins its thread before the old handler comes
     /// back, so no signal meets the old handler.
     pub fn stop(storm: *Storm) void {
+        if (comptime @import("builtin").target.os.tag == .windows) return;
         storm.stop_flag.store(true, .seq_cst);
         storm.thread.join();
         std.posix.sigaction(.USR1, &storm.old_action, null);

@@ -164,6 +164,7 @@ fn missingFrames(header: format.SegmentHeader, counted: usize) u64 {
 }
 
 test "a committed segment reads every frame with its header fields" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var buffer: [512]u8 = @splat(0);
     var end: usize = format.segment_header_bytes;
     end = try putFrame(&buffer, end, 1, 0, "first");
@@ -196,6 +197,7 @@ test "a committed segment reads every frame with its header fields" {
 }
 
 test "a frame whose trailer is missing is torn and keeps its seq" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var buffer: [512]u8 = @splat(0);
     var end: usize = format.segment_header_bytes;
     end = try putFrame(&buffer, end, 1, 0, "ok");
@@ -215,6 +217,7 @@ test "a frame whose trailer is missing is torn and keeps its seq" {
 }
 
 test "a payload whose CRC fails its trailer is torn" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var buffer: [512]u8 = @splat(0);
     var end: usize = format.segment_header_bytes;
     end = try putFrame(&buffer, end, 5, 0, "payload");
@@ -230,6 +233,7 @@ test "a payload whose CRC fails its trailer is torn" {
 }
 
 test "a hole in the middle is skipped, reported as a range, and counted missing" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var buffer: [512]u8 = @splat(0);
     var end: usize = format.segment_header_bytes;
     end = try putFrame(&buffer, end, 1, 0, "aaa");
@@ -249,6 +253,7 @@ test "a hole in the middle is skipped, reported as a range, and counted missing"
 }
 
 test "two touching holes are counted as missing 2" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var buffer: [512]u8 = @splat(0);
     var end: usize = format.segment_header_bytes;
     end = try putFrame(&buffer, end, 1, 0, "aaa");
@@ -267,6 +272,7 @@ test "two touching holes are counted as missing 2" {
 }
 
 test "a hole at the end is counted missing" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var buffer: [512]u8 = @splat(0);
     var end: usize = format.segment_header_bytes;
     end = try putFrame(&buffer, end, 1, 0, "aaa");
@@ -284,6 +290,7 @@ test "a hole at the end is counted missing" {
 }
 
 test "a newer format version reports no frames and no counts" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var buffer: [512]u8 = @splat(0);
     _ = try putFrame(&buffer, format.segment_header_bytes, 1, 0, "hidden");
     buffer[0..format.segment_header_bytes].* = format.encodeSegmentHeader(.{
@@ -308,6 +315,7 @@ test "a newer format version reports no frames and no counts" {
 }
 
 test "a cursor past capacity walks only to capacity" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var buffer: [256]u8 = @splat(0);
     var end: usize = format.segment_header_bytes;
     end = try putFrame(&buffer, end, 1, 0, "fits");
@@ -323,6 +331,7 @@ test "a cursor past capacity walks only to capacity" {
 }
 
 test "overflowed reservations are not counted as missing" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var buffer: [512]u8 = @splat(0);
     var end: usize = format.segment_header_bytes;
     end = try putFrame(&buffer, end, 1, 0, "kept");
@@ -336,6 +345,7 @@ test "overflowed reservations are not counted as missing" {
 }
 
 test "missing clamps at zero when the counts disagree" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var buffer: [512]u8 = @splat(0);
     var end: usize = format.segment_header_bytes;
     end = try putFrame(&buffer, end, 1, 0, "one");
@@ -348,6 +358,7 @@ test "missing clamps at zero when the counts disagree" {
 }
 
 test "garbage bytes are refused with a clean error" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     try testing.expectError(error.TooShort, read(testing.allocator, ""));
     try testing.expectError(error.TooShort, read(testing.allocator, "FXFR"));
 
@@ -370,6 +381,7 @@ test "garbage bytes are refused with a clean error" {
 }
 
 test "a valid header over random bytes reads without a crash and stays inside its input" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var prng = std.Random.DefaultPrng.init(0x5EED);
     const random = prng.random();
     var buffer: [1024]u8 = undefined;

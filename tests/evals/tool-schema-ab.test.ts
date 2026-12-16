@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { FAKE_GATEWAY_MODEL, fakeGatewaySerializedToolCall, startFakeGateway } from "../e2e/tmux-helpers";
+import { FX_BIN } from "./eval-helpers";
 import {
   applyVariant,
   armKey,
@@ -9,13 +11,16 @@ import {
   callFailure,
   extractToolCalls,
   isRemoteCommand,
+  modelInput,
   MONITOR_PROBES,
   numberIn,
+  parseStreamToolCalls,
   parseStreamUsage,
   rescoreResults,
   reusableRun,
   rootRequest,
   runOne,
+  runToolCalls,
   startProxy,
   summarize,
   transformStream,
@@ -537,17 +542,161 @@ describe("tool schema A/B helpers", () => {
   });
 });
 
+describe("tool call counts of a run", () => {
+  test("a response's tool calls keep the model's arguments, also when only input parts carried them", () => {
+    const stream = [
+      'data: {"type":"tool-input-start","id":"a","toolName":"read_file"}',
+      'data: {"type":"tool-input-delta","id":"a","delta":"{\\"path\\":"}',
+      'data: {"type":"tool-input-delta","id":"a","delta":"\\"x\\"}"}',
+      'data: {"type":"tool-call","toolCallId":"a","toolName":"read_file","input":"{\\"path\\":\\"x\\"}"}',
+      'data: {"type":"tool-input-start","id":"b","toolName":"shell"}',
+      'data: {"type":"tool-input-delta","id":"b","delta":"{\\"command\\":\\"ls\\"}"}',
+      'data: {"type":"tool-call","toolCallId":"c","toolName":"web_search","input":{"query":"q"},"providerExecuted":true}',
+      "data: [DONE]",
+    ].join("\n");
+    expect(parseStreamToolCalls(stream)).toEqual([
+      { id: "a", name: "read_file", inputRaw: '{"path":"x"}', providerExecuted: false },
+      { id: "b", name: "shell", inputRaw: '{"command":"ls"}', providerExecuted: false },
+      { id: "c", name: "web_search", inputRaw: '{"query":"q"}', providerExecuted: true },
+    ]);
+  });
+
+  test("a final call fx never reported counts as unanswered, and off-schema fields come from the model's arguments", () => {
+    const request = (prompt: Array<Record<string, unknown>>, responseCalls: RecordedRequest["responseCalls"]): RecordedRequest =>
+      ({ seq: 1, agent: true, toolsHash: null, toolsBytes: 0, toolProps: {}, prompt, usage: null, providerSearch: false, status: 200, responseCalls });
+    const first = request([user("task")], [{ id: "w", name: "shell", inputRaw: '{"request":{"command":"ls"}}', providerExecuted: false }]);
+    const root = request(
+      [
+        user("task"),
+        { role: "assistant", content: [{ type: "tool-call", toolCallId: "w", toolName: "shell", input: { action: "run", command: "ls" } }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId: "w", output: { type: "text", value: "README.md" } }] },
+      ],
+      [
+        { id: "k", name: "read_file", inputRaw: '{"path":"a"}', providerExecuted: false },
+        { id: "cut", name: "read_file", inputRaw: '{"path":', providerExecuted: false },
+      ],
+    );
+    // fx reports the cut-off call with null arguments; it ran nothing, so nothing was repaired.
+    const calls = runToolCalls([first, root], root, [{ name: "read_file", status: "error", callId: "cut", arguments: null, resultText: "Tool arguments ended before the JSON was complete" }]);
+    expect(calls.map((c) => [c.id, c.error, c.resultType, c.repaired])).toEqual([
+      ["w", false, "text", true],
+      ["k", false, null, false],
+      ["cut", true, "error-text", false],
+    ]);
+    expect(modelInput(calls[0])).toEqual({ request: { command: "ls" } });
+    expect(calls[1].input).toEqual({ path: "a" });
+  });
+
+  // A call whose turn ended right after it never reaches a later request, and
+  // the requests show the arguments fx repaired, not the ones the model sent.
+  test("runOne counts the call that ended the turn and marks the call fx repaired", async () => {
+    const failing = '{"action":"run","command":"exit 3"}';
+    const upstream = startFakeGateway([
+      fakeGatewaySerializedToolCall("read", "read_file", '{"path":"notes.txt","line_count":"1"}'),
+      fakeGatewaySerializedToolCall("fail-1", "shell", failing),
+      fakeGatewaySerializedToolCall("fail-2", "shell", failing),
+      // The third identical failure ends the turn (max_unchanged_shell_failure_steps).
+      fakeGatewaySerializedToolCall("fail-3", "shell", failing),
+    ]);
+    const task: Task = {
+      id: "count-last-call",
+      tool: "shell",
+      setup: (repo) => writeFileSync(join(repo, "notes.txt"), "one\ntwo\n"),
+      prompt: () => "Read notes.txt, then run the failing command.",
+      check: () => ({ pass: true, reason: "ok" }),
+    };
+    const savedKey = process.env.AI_GATEWAY_API_KEY;
+    process.env.AI_GATEWAY_API_KEY = "fake-key";
+    try {
+      const arm = { name: "a", bin: FX_BIN, variant: {}, variantPath: "none" };
+      const result = await runOne(arm, FAKE_GATEWAY_MODEL, task, 1, "fake-key", true, upstream.baseUrl);
+      expect(result.calls.map((c) => [c.id, c.name, c.error])).toEqual([
+        ["read", "read_file", false],
+        ["fail-1", "shell", true],
+        ["fail-2", "shell", true],
+        ["fail-3", "shell", true],
+      ]);
+      expect([result.allErrors, result.exitedCalls, result.targetErrors, result.rejectedCalls]).toEqual([3, 3, 3, 0]);
+      const [read, ...shells] = result.calls;
+      expect(read.input).toEqual({ path: "notes.txt", line_count: 1 });
+      expect(read.modelInputRaw).toBe('{"path":"notes.txt","line_count":"1"}');
+      expect(read.repaired).toBe(true);
+      expect(shells.map((c) => [c.modelInputRaw, c.repaired])).toEqual(Array(3).fill([failing, false]));
+      expect(result.repairedCalls).toBe(1);
+    } finally {
+      if (savedKey === undefined) delete process.env.AI_GATEWAY_API_KEY;
+      else process.env.AI_GATEWAY_API_KEY = savedKey;
+      upstream.stop();
+    }
+  }, 120_000);
+});
+
+describe("killPort", () => {
+  // The deep review of #5042, FOLLOW-UP 1: the lsof that a task's cleanup
+  // ran through `sh -c` had no deadline, and a failed lsof read as no
+  // process. Each case runs killPort in its own Bun with a fake lsof first
+  // on PATH, since a child that Bun starts without an env does not see a
+  // change to process.env.
+  test("ends what lsof names, reads lsof's exit 1 as nothing, and fails on a run that says nothing", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fx-kill-port-"));
+    const target = Bun.spawn(["sleep", "30"]);
+    const bodies: Record<string, string> = {
+      found: `echo ${target.pid}`,
+      nothing: "exit 1",
+      "exit-2": "exit 2",
+      killed: "kill -9 $$",
+      sleeps: "exec sleep 5",
+      "exits-1-on-term": "sleep 5 & trap 'kill $!; exit 1' TERM; wait $!",
+    };
+    const script = join(dir, "run.ts");
+    writeFileSync(script, [
+      `import { killPort } from ${JSON.stringify(join(import.meta.dir, "tool-schema-ab.ts"))};`,
+      "try { killPort(4242, 300); console.log(\"returned\"); } catch (error) { console.log(`threw: ${(error as Error).message}`); }",
+    ].join("\n"));
+    try {
+      const runs = Object.entries(bodies).map(async ([name, body]) => {
+        const bin = join(dir, name);
+        mkdirSync(bin);
+        writeFileSync(join(bin, "lsof"), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+        const child = Bun.spawn([process.execPath, script], { env: { PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}` }, stdout: "pipe", stderr: "pipe" });
+        const [out] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+        return [name, out.trim()] as const;
+      });
+      expect(Object.fromEntries(await Promise.all(runs))).toEqual({
+        found: "returned",
+        nothing: "returned",
+        "exit-2": "threw: lsof -ti tcp:4242 failed: exit status 2",
+        killed: "threw: lsof -ti tcp:4242 did not answer: ended by SIGKILL",
+        sleeps: "threw: lsof -ti tcp:4242 did not answer: ETIMEDOUT",
+        "exits-1-on-term": "threw: lsof -ti tcp:4242 did not answer: ETIMEDOUT",
+      });
+      await target.exited;
+      expect(target.signalCode).toBe("SIGTERM");
+    } finally {
+      target.kill("SIGKILL");
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+});
+
 describe("monitor probes", () => {
   const probe = (id: string) => MONITOR_PROBES.find((candidate) => candidate.id === id)!;
   test("an adopt probe passes only for a valid monitor start", () => {
     const check = probe("adopt-ci").check;
     expect(check([{ name: "monitor", input: { action: "start", command: "gh pr checks 2431 --watch", label: "ci" } }]).pass).toBe(true);
+    expect(check([{ name: "monitor", input: { action: "start", command: "gh pr checks 2431 --watch", label: "ci", until: "merged" } }]).pass).toBe(true);
     expect(check([{ name: "shell", input: { action: "run", command: "gh pr checks 2431 --watch" } }]).pass).toBe(false);
     expect(check([{ name: "monitor", input: { action: "start" } }]).pass).toBe(false);
     expect(check([{ name: "monitor", input: { action: "start", command: "  " } }]).pass).toBe(false);
     expect(check([{ name: "monitor", input: { action: "start", command: "tail -f x", interval: 10 } }]).pass).toBe(false);
     expect(check([{ name: "monitor", input: { action: "list" } }]).pass).toBe(false);
     expect(check([]).pass).toBe(false);
+  });
+  test("an until probe passes only for a valid monitor start with a non-empty until", () => {
+    const check = probe("until-merge").check;
+    expect(check([{ name: "monitor", input: { action: "start", command: "gh pr checks 2431 --watch", until: "MERGED" } }]).pass).toBe(true);
+    expect(check([{ name: "monitor", input: { action: "start", command: "gh pr checks 2431 --watch" } }]).pass).toBe(false);
+    expect(check([{ name: "monitor", input: { action: "start", command: "gh pr checks 2431 --watch", until: "  " } }]).pass).toBe(false);
   });
   test("a route probe fails for any monitor call and passes for the shell tool", () => {
     const check = probe("route-build").check;
@@ -560,5 +709,6 @@ describe("monitor probes", () => {
     expect(new Set(ids).size).toBe(ids.length);
     expect(ids.filter((id) => id.startsWith("adopt-")).length).toBe(6);
     expect(ids.filter((id) => id.startsWith("route-")).length).toBe(8);
+    expect(ids.filter((id) => id.startsWith("until-")).length).toBe(3);
   });
 });

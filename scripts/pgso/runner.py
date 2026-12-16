@@ -5,24 +5,24 @@ import dataclasses
 import json
 import os
 import pathlib
-import select
+import selectors
 import shlex
 import signal
 import subprocess
 import sys
-import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from typing import TextIO
+from typing import Any, TextIO
 
 from scripts import child_process
-from scripts.pgso.model import PgsoError, require_empty_stderr as ensure_empty_stderr
+from scripts.zig_imports import display
+from scripts.pgso.model import PgsoError, make_folder, write_text
 
 
 COMMAND_HEARTBEAT_SECONDS = 30.0
 # How long a write to the script's own stdout or stderr waits for room, when
-# that stream does not block (`_show`).
+# that stream does not block (`show`).
 SINK_WAIT_SECONDS = 30.0
 # How often such a wait looks whether the command got a signal. The signal's
 # handler only records it and wakes nothing that the wait watches.
@@ -92,17 +92,79 @@ class _BoundedCapture:
         return f"[pgso truncated {omitted} earlier characters]\n{retained}"
 
 
-def emit_progress(message: str, give_up: Callable[[], bool] | None = None) -> None:
-    _show(sys.stdout, f"[pgso] {message}\n", give_up)
+# GitHub Actions also reads the older "##[command]" form of a workflow
+# command, and finds it anywhere in a line, not only at its start, so no
+# gutter can stop it. The runner looks for these exact three characters.
+LEGACY_COMMAND_MARKER = "##["
 
 
-def _show(sink: TextIO, text: str, give_up: Callable[[], bool] | None = None) -> bool:
-    """Writes `text` to `sink`, the script's stdout or stderr, and flushes it.
-    A stream the script inherits can be set not to block, as `bun test`
-    leaves its pipe, so a write it cannot take now waits for room, up to
-    SINK_WAIT_SECONDS, and not once `give_up` says so, as it does once the
-    command got a signal and the script is ending. False when not all of
-    `text` got there."""
+def display_line(text: str) -> str:
+    """`text` made safe to print on one line, as `display` makes it, and safe
+    in a CI log too: the "[" of every LEGACY_COMMAND_MARKER is written as
+    \\x5b, as display() writes a byte it escapes, so outside text such as a
+    path cannot start a "##[add-mask]" or "##[error]" command. The result
+    holds no marker, so it stays the same when it is shown again."""
+    return display(text).replace(LEGACY_COMMAND_MARKER, "##\\x5b")
+
+
+def display_text(text: str) -> str:
+    """`text` made safe to print, as `display_line` makes it, but with its
+    line breaks and tabs kept: an error can hold outside text of several
+    lines, such as git's advice or a tool's stderr, and it must stay readable.
+    Each line, and each part between tabs, is escaped on its own, so a
+    carriage return or any other control byte still cannot drive the
+    terminal."""
+    return "\n".join("\t".join(display_line(part) for part in line.split("\t")) for line in text.split("\n"))
+
+
+PROGRESS_PREFIX = "[pgso] "
+
+# Every line after the first of one entry starts with this gutter, as wide as
+# PROGRESS_PREFIX. It is not only spaces: GitHub Actions strips the white space
+# at the start of a line before it looks for a "::command::", so a gutter of
+# spaces alone would let outside text such as "\n::error::" start one.
+CONTINUATION_GUTTER = " " * (len(PROGRESS_PREFIX) - 2) + "| "
+
+
+def entry_text(text: str) -> str:
+    """`text` made safe as display_text makes it, with each line after the
+    first behind CONTINUATION_GUTTER, so a line break in outside text cannot
+    start a line that looks like a progress entry, an error, or a workflow
+    command. Text a caller already escaped stays the same, because display()
+    leaves a backslash."""
+    return display_text(text).replace("\n", "\n" + CONTINUATION_GUTTER)
+
+
+def error_with_notes(error: BaseException) -> str:
+    """`error` as a failed command shows it: its message, then each note on
+    it (BaseException.add_note), such as where an old binary that could not
+    be put back is, on a line of its own. Not escaped: the caller shows it
+    through entry_text or emit_progress, which put each note behind
+    CONTINUATION_GUTTER."""
+    notes = getattr(error, "__notes__", ())
+    return "\n".join([str(error), *(str(note) for note in notes)])
+
+
+def emit_progress(
+    message: str,
+    give_up: Callable[[], bool] | None = None,
+    sink: TextIO | None = None,
+) -> None:
+    """Writes one progress entry to `sink`, stdout unless a caller names
+    another. Its message often names outside text, such as a command's
+    arguments, a log path under TMPDIR, or a tool's error, so it goes through
+    entry_text here, once for every caller. A message of several lines, such
+    as git's advice, keeps its lines."""
+    show(sys.stdout if sink is None else sink, f"{PROGRESS_PREFIX}{entry_text(message)}\n", give_up)
+
+
+def show(sink: TextIO, text: str, give_up: Callable[[], bool] | None = None) -> bool:
+    """Writes `text` to `sink`, the script's stdout or stderr, and flushes it:
+    the one way a pgso script writes there. A stream the script inherits can
+    be set not to block, as `bun test` leaves its pipe, so a write it cannot
+    take now waits for room, up to SINK_WAIT_SECONDS, and not once `give_up`
+    says so, as it does once the command got a signal and the script is
+    ending. False when not all of `text` got there."""
     try:
         fd = sink.fileno()
     except (AttributeError, OSError, ValueError):
@@ -129,19 +191,37 @@ def _show(sink: TextIO, text: str, give_up: Callable[[], bool] | None = None) ->
     return True
 
 
+def json_result(value: object, **dumps_options: Any) -> str:
+    """`value` as one JSON result line, as `json.dumps(value, **dumps_options)`
+    writes it, with every LEGACY_COMMAND_MARKER written as "##\\u005b". A
+    result can hold outside text, such as a child's error, and json.dumps
+    leaves "##[" as it is; "#" appears in JSON only inside a string, so the
+    escape is always valid there and the value reads back the same."""
+    return json.dumps(value, **dumps_options).replace(LEGACY_COMMAND_MARKER, "##\\u005b") + "\n"
+
+
+def show_result(text: str) -> None:
+    """Writes `text`, a command's result, to stdout as `show` does, and
+    raises PgsoError when not all of it got there, so that a script whose
+    result was lost does not end as if it gave it."""
+    if not show(sys.stdout, text):
+        raise PgsoError(f"could not write the result to stdout: it took no more for {SINK_WAIT_SECONDS:g} s")
+
+
 def _writable(fd: int, deadline: float, give_up: Callable[[], bool] | None = None) -> bool:
     """Whether `fd` has room for a write before `deadline` passes, and before
     `give_up` says to stop, which it looks at every
     SINK_SIGNAL_RECHECK_SECONDS."""
-    while give_up is None or not give_up():
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return False
-        if give_up is not None:
-            remaining = min(remaining, SINK_SIGNAL_RECHECK_SECONDS)
-        _, ready, _ = select.select([], [fd], [], remaining)
-        if ready:
-            return True
+    with selectors.DefaultSelector() as selector:
+        selector.register(fd, selectors.EVENT_WRITE)
+        while give_up is None or not give_up():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            if give_up is not None:
+                remaining = min(remaining, SINK_SIGNAL_RECHECK_SECONDS)
+            if selector.select(remaining):
+                return True
     return False
 
 
@@ -155,26 +235,34 @@ def hermetic_environment(home: pathlib.Path) -> dict[str, str]:
     return environment
 
 
+class CommandFailed(PgsoError):
+    """A command that ran and failed on its own: an exit code it may not
+    return, a timeout, or stderr where none may be. Its run was real, unlike
+    a command that could not start or was cancelled."""
+
+
+class PipelineCancelled(PgsoError):
+    """SIGINT or SIGTERM ended a `cancellation_guard` block. A loop that goes
+    on past one failed item, such as a measure job, stops for this one."""
+
+
 @contextlib.contextmanager
 def cancellation_guard() -> Iterator[None]:
-    if threading.current_thread() is not threading.main_thread():
+    """Turns SIGINT and SIGTERM on the main thread into PipelineCancelled, a
+    PgsoError, for the block. The handler tells each command that runs off the main thread
+    (`child_process.pass_on`), and puts the script's handlers back before it
+    raises, so a signal as the block ends leaves nothing swapped
+    (`child_process.Handlers`), and a second signal goes to the script's own
+    handler. Off the main thread it changes nothing."""
+
+    def cancel(signum: int, _frame: object) -> None:
+        child_process.pass_on(signum)
+        handlers.restore()
+        raise PipelineCancelled(f"pipeline cancelled by {signal.Signals(signum).name}")
+
+    handlers = child_process.Handlers({signal.SIGINT: cancel, signal.SIGTERM: cancel})
+    with handlers:
         yield
-        return
-
-    handled = (signal.SIGINT, signal.SIGTERM)
-    previous = {item: signal.getsignal(item) for item in handled}
-
-    def cancel(signum, _frame) -> None:
-        name = signal.Signals(signum).name
-        raise PgsoError(f"pipeline cancelled by {name}")
-
-    try:
-        for item in handled:
-            signal.signal(item, cancel)
-        yield
-    finally:
-        for item, handler in previous.items():
-            signal.signal(item, handler)
 
 
 def _write_log(
@@ -208,29 +296,50 @@ def _write_log(
         ),
         "stdout_truncated": stdout_truncated,
     }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(payload, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    make_folder(path.parent, "command log folder")
+    write_text(path, json.dumps(payload, indent=2, sort_keys=True) + "\n", "command log")
 
 
 class _Shown:
     """A take for `child_process.Child.read`: keeps each chunk of a command's
-    output in `capture` and shows it on `sink`."""
+    output in `capture` and shows it on `sink`. The Child calls it on the
+    block's own thread, the one that reads `capture` after."""
 
     def __init__(self, sink: TextIO, capture: _BoundedCapture, give_up: Callable[[], bool]) -> None:
         self.sink = sink
         self.capture = capture
-        # `_show`'s: a wait for room on `sink` ends once this says so.
+        # `show`'s: a wait for room on `sink` ends once this says so.
         self.give_up = give_up
         # Whether some output did not reach `sink`; the log keeps it all.
         self.dropped = False
 
     def __call__(self, chunk: str) -> None:
         self.capture.append(chunk)
-        if not _show(self.sink, chunk, self.give_up):
+        if not show(self.sink, chunk, self.give_up):
             self.dropped = True
+
+
+def _wait_for_command(child: child_process.Child, started: float, timeout_s: float, heartbeat: Callable[[float], None]) -> bool:
+    """Waits for the command to end within `timeout_s` seconds of `started`,
+    and calls `heartbeat` with the seconds it has run every
+    COMMAND_HEARTBEAT_SECONDS while it runs; whether it ran past its limit.
+    The command's output is read only while this waits, and a heartbeat can
+    take long, such as one that waits for room on a full stdout, so the next
+    one is due a whole period after the last one ends."""
+    deadline = started + timeout_s
+    next_heartbeat = started + COMMAND_HEARTBEAT_SECONDS
+    while True:
+        now = time.monotonic()
+        if now >= deadline:
+            return True
+        # Below zero only when the script was stopped, such as by SIGSTOP,
+        # between the heartbeat and here; then the wait is a look.
+        if child.wait(max(min(deadline, next_heartbeat) - now, 0.0)):
+            return False
+        now = time.monotonic()
+        if next_heartbeat <= now < deadline:
+            heartbeat(now - started)
+            next_heartbeat = time.monotonic() + COMMAND_HEARTBEAT_SECONDS
 
 
 def run_checked(
@@ -253,8 +362,10 @@ def run_checked(
     argv_tuple = tuple(os.fspath(argument) for argument in argv)
     if not argv_tuple:
         raise PgsoError("cannot run an empty command")
-    if timeout_s <= 0:
-        raise PgsoError("command timeout must be positive")
+    try:
+        child_process.check_time_limit(timeout_s)
+    except ValueError as error:
+        raise PgsoError(f"command timeout: {error}") from error
     capture_limit = MAX_CAPTURED_OUTPUT_CHARS if max_capture_chars is None else max_capture_chars
     if capture_limit <= 0:
         raise PgsoError("command capture limit must be positive")
@@ -265,10 +376,12 @@ def run_checked(
     stdout_capture = _BoundedCapture(capture_limit)
     stderr_capture = _BoundedCapture(capture_limit)
     cancelled_by: int | None = None
-    # The child owns the command's process group, its pipes, and the threads
-    # that read them, and ends them all on every way out of the block. A
-    # signal stops the command; the block logs it as cancelled, and leaving
-    # the block raises the signal again to the script's handler.
+    # The child owns the command's process group and its pipes, and ends them
+    # all on every way out of the block; it reads the output while this
+    # thread waits in it. A signal stops the command; the block logs it as
+    # cancelled, and leaving the block raises the signal again to the
+    # script's handler. Off the main thread, only the main thread's guard
+    # tells the child of a signal (`child_process.pass_on`).
     with contextlib.ExitStack() as owned:
         try:
             child = owned.enter_context(child_process.started(
@@ -310,25 +423,12 @@ def run_checked(
         stderr_shown = _Shown(sys.stderr, stderr_capture, signalled)
         child.read("stdout", stdout_shown)
         child.read("stderr", stderr_shown)
-        timed_out = False
-        deadline = started + timeout_s
-        next_heartbeat = started + COMMAND_HEARTBEAT_SECONDS
-        while True:
-            now = time.monotonic()
-            if now >= deadline:
-                timed_out = True
-                break
-            if child.wait(min(deadline, next_heartbeat) - now):
-                break
-            now = time.monotonic()
-            if next_heartbeat <= now < deadline:
-                emit_progress(
-                    f"command still running after {now - started:.1f}s: "
-                    f"{command_display} (log: {log_path})",
-                    signalled,
-                )
-                while next_heartbeat <= now:
-                    next_heartbeat += COMMAND_HEARTBEAT_SECONDS
+        timed_out = _wait_for_command(
+            child,
+            started,
+            timeout_s,
+            lambda seconds: emit_progress(f"command still running after {seconds:.1f}s: {command_display} (log: {log_path})", signalled),
+        )
         # What is left of the group, such as a grandchild that holds the
         # output pipes open, ends with the command, so the reads end too.
         child.finish()
@@ -363,16 +463,29 @@ def run_checked(
 
     if cancelled_by is not None:
         # The script's handler of the signal did not raise.
-        raise PgsoError(f"command cancelled by {signal.Signals(cancelled_by).name}: {argv_tuple[0]}")
+        raise PipelineCancelled(f"command cancelled by {signal.Signals(cancelled_by).name}: {argv_tuple[0]}")
+
+    def fail(status: str, message: str) -> CommandFailed:
+        """The CommandFailed to raise after its status is logged. A log that
+        cannot be written, which `_write_log` reports as a PgsoError, is the
+        cause of the error, not a replacement for it, so the command's
+        failure is never lost. The run fails either way."""
+        failure = CommandFailed(message)
+        try:
+            write_status(status)
+        except PipelineCancelled:
+            raise
+        except (OSError, PgsoError) as log_error:
+            failure.add_note(f"its log could not be written: {log_error}")
+            failure.__cause__ = log_error
+        return failure
 
     if timed_out:
-        write_status("timed_out")
+        failure = fail("timed_out", f"command timed out after {timeout_s:g} seconds: {argv_tuple[0]}")
         emit_progress(
             f"command timed out in {elapsed_seconds:.3f}s: {command_display}"
         )
-        raise PgsoError(
-            f"command timed out after {timeout_s:g} seconds: {argv_tuple[0]}"
-        )
+        raise failure
 
     result = CommandResult(
         argv=argv_tuple,
@@ -386,21 +499,19 @@ def run_checked(
         stderr_truncated=stderr_capture.truncated,
     )
     if result.returncode not in allowed_returncodes:
-        write_status("failed")
+        failure = fail("failed", f"command failed with exit code {result.returncode}: {argv_tuple[0]}")
         emit_progress(
             f"command failed in {elapsed_seconds:.3f}s: {command_display} "
             f"(exit: {result.returncode})"
         )
-        raise PgsoError(
-            f"command failed with exit code {result.returncode}: {argv_tuple[0]}"
-        )
+        raise failure
 
     if require_empty_stderr and stderr:
-        write_status("unexpected_stderr")
+        failure = fail("unexpected_stderr", f"command wrote unexpected stderr: {stderr}")
         emit_progress(
             f"command rejected stderr in {elapsed_seconds:.3f}s: {command_display}"
         )
-        ensure_empty_stderr("command", stderr)
+        raise failure
 
     write_status("passed")
     emit_progress(f"command passed in {elapsed_seconds:.3f}s: {command_display}")

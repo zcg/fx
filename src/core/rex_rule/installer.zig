@@ -248,7 +248,7 @@ test "rex resume installer runs the attempt and reports a trusted record as skip
         \\
     ;
     try tmp.dir.writeFile(io, .{ .sub_path = "bin/rex", .data = script });
-    try tmp.dir.setFilePermissions(io, "bin/rex", std.Io.File.Permissions.fromMode(0o755), .{});
+    try tmp.dir.setFilePermissions(io, "bin/rex", io_mod.permissionsForMode(0o755), .{});
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
 

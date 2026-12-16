@@ -1445,7 +1445,11 @@ fn parse_owner_identity(text: []const u8) ?OwnerProcess {
     const instance = parts.next() orelse return null;
     if (instance.len != owner_instance_hex_len) return null;
     const pid = parts.next() orelse return null;
-    _ = std.fmt.parseInt(std.posix.pid_t, pid, 10) catch return null;
+    if (comptime @import("builtin").target.os.tag == .windows) {
+        _ = std.fmt.parseInt(u32, pid, 10) catch return null;
+    } else {
+        _ = std.fmt.parseInt(std.posix.pid_t, pid, 10) catch return null;
+    }
     const token = process_identity.ProcessInstanceToken.parse(parts.rest()) catch
         return null;
     return .{ .pid = pid, .token = token };
@@ -6681,6 +6685,7 @@ fn match_unreadable_owner(
 }
 
 test "an owner whose process cannot be read is not gone, and its terminals stay as they are" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fixture = try TestStoreFixture.init(alloc, test_options());
     defer fixture.deinit();

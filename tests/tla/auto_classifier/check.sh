@@ -29,6 +29,10 @@
 # and must pass. review-wait-hold-child.cfg is fx before it, which held a
 # subagent's action silently (NoSilentHold), and review-wait-today.cfg is fx
 # before both, which held it silently with a person present (NoSilentHold).
+# fx before both also gave a held action no second review; that config leaves
+# out ReviewsAgain, so it breaks one rule and its verdict does not depend on
+# which TLC worker finds a violation first. review-wait.cfg and
+# review-wait-mutation-no-review-again.cfg check ReviewsAgain.
 # Each review-wait-mutation-*.cfg plants one defect:
 #
 #   retry-permanent    a 401, 400, or content filter is sent again       NoRetryAfterPermanent
@@ -79,4 +83,13 @@ TrustedContext trusted-context-b-queued-report TrustOnlyUser
 TrustedContext trusted-context-b-continued-report TrustOnlyUser
 TrustedContext trusted-context-b-trust-none OwnRequestTrusted
 TrustedContext trusted-context-b-simulate simulate -simulate num=20000 -depth 30 -seed 1
+ResultViewsTrust result-views-trust-current-main NoUnreadTrustedClear
+ResultViewsTrust result-views-trust-current-64k NoUnreadTrustedClear
+ResultViewsTrust result-views-trust-design -
+ResultViewsTrust result-views-trust-mutant-partial-read NoUnreadTrustedClear
+ResultViewsTrust result-views-trust-mutant-query-counts NoUnreadTrustedClear
+ResultViewsTrust result-views-trust-mutant-model-coupling NoUnreadTrustedClear
+ResultViewsTrust result-views-trust-mutant-oversize-clear NoUnreadTrustedClear
+ResultViewsTrust result-views-trust-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1
+ResultViewsTrust result-views-trust-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
 VERDICTS

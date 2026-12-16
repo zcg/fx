@@ -1,6 +1,6 @@
 //! `fx mcp call TOOL [JSON | -]`: runs one of the session's MCP tools from
 //! a command that fx's shell tool runs, through the session's bridge
-//! (`mcp_call_bridge.zig`). It prints just the tool's data on stdout, so
+//! (`src/core/tool_bridge/bridge.zig`). It prints just the tool's data on stdout, so
 //! the command can write it to a file or pipe it into `jq`, and only what
 //! the command prints reaches the model. When stdout is not a terminal, one
 //! stderr line describes the data (`shapeSummary`), so the agent can filter
@@ -15,6 +15,13 @@
 //! `fx mcp call list SERVER`, `search QUERY`, and `help TOOL` print plain
 //! text about the tools that agent may use, so a command can find a tool and
 //! learn its arguments the same way.
+//!
+//! `fx session info` asks the same bridge, with the same token, what the
+//! command runs in: the chat and agent it acts for, its folder, this fx's
+//! version, and the operations and limits of its token (`runSessionInfo`).
+//! `fx session status TEXT` sets the command's status line, which the
+//! session shows on the command's row (`runSessionStatus`). Both exit by the
+//! same table (`exit`).
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
@@ -24,9 +31,9 @@ const server_json_depth = @import("../mcp/server_json_depth.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
-const capability_mod = @import("../tooling/mcp_call_capability.zig");
-const mcp_call = @import("mcp_call.zig");
-const wire = @import("mcp_call_wire.zig");
+const capability_mod = @import("../tool_bridge/tool_bridge.zig").capability;
+const mcp_call = @import("../tool_bridge/tool_bridge.zig").core;
+const wire = @import("../tool_bridge/tool_bridge.zig").wire;
 
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
@@ -139,11 +146,18 @@ fn connect(io: std.Io, socket_path: []const u8, wait_ms: u32) (std.Io.net.UnixAd
 /// Whether the fx that made the socket at `socket_path` still runs: its bridge
 /// holds the exclusive lock on the live file beside the socket until fx ends
 /// (`wire.live_file`). When that cannot be told, fx counts as running, so the
-/// client waits as for a full queue.
+/// client waits as for a full queue, which ends.
 fn bridgeRuns(io: std.Io, socket_path: []const u8) bool {
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const live_path = wire.livePath(&buffer, socket_path) orelse return true;
-    const live = std.Io.Dir.cwd().openFile(io, live_path, .{}) catch |err| return err != error.FileNotFound;
+    // Only a bridge's own live file can tell: a regular file with one name,
+    // opened through no link and without waiting (`wire.openLiveFile`, which
+    // the socket sweep uses too). The open of a FIFO or a device that another
+    // user put beside the socket could wait forever, and the kind and the
+    // links are read from the open file, so no swap of the name after a check
+    // gets past them. Anything else there cannot tell, so fx counts as
+    // running. Only a missing file means the fx that made the socket stopped.
+    const live = wire.openLiveFile(io, std.Io.Dir.cwd(), live_path) catch |err| return err != error.FileNotFound;
     defer live.close(io);
     // A shared lock is free only when no fx holds the exclusive one. Closing the file lets it go.
     return !(live.tryLock(io, .shared) catch return true);
@@ -195,7 +209,7 @@ fn readArguments(arena: Allocator, err: *Writer, arguments: ?[]const u8) !?[]con
 }
 
 fn readArgumentsFromPipeText(arena: Allocator, text: []const u8) ![]const u8 {
-    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    const pipe = try io_mod.pipe2Cloexec();
     const reader_end: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
     defer reader_end.close(io_mod.getIo());
     const writer_end: std.Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
@@ -263,6 +277,7 @@ test "FXC-2444: readStdinArguments reads a Linux /proc file that reports size 0"
 }
 
 test "FXC-2444: readStdinArguments reads a piped object and keeps the exact request limit" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -330,6 +345,125 @@ pub fn run(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, command: Co
         else => return commandEndedOrExited(err, e),
     };
     return printReply(arena, io, out, err, operation, reply);
+}
+
+/// Runs `fx session info`, `--json` when `json`, and returns the exit code.
+/// The bridge answers it at once, without a check or a wait for room
+/// (`src/core/tool_bridge/bridge.zig` `answerContext`).
+pub fn runSessionInfo(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, json: bool) !u8 {
+    switch (try askSession(arena, io, err, .info)) {
+        .exit => |code| return code,
+        .answer => |bytes| {
+            if (json) try writeLine(out, bytes) else try writeInfoText(arena, out, bytes);
+            return exit.ok;
+        },
+    }
+}
+
+/// Runs `fx session status TEXT` and returns the exit code: the bridge shows
+/// `text`, cleaned, as the command's status line, and empty clears it. It
+/// prints nothing on success.
+pub fn runSessionStatus(arena: Allocator, io: std.Io, err: *Writer, text: []const u8) !u8 {
+    return switch (try askSession(arena, io, err, .{ .status = text })) {
+        .exit => |code| code,
+        .answer => exit.ok,
+    };
+}
+
+/// What a question to the live session came to: the bytes of an `ok`
+/// answer, or the exit code after `err` said why.
+const SessionAnswer = union(enum) { answer: []const u8, exit: u8 };
+
+/// Sends `operation`, a context request, as the command's token, for `fx
+/// session <op>`. Allocates in `arena`.
+fn askSession(arena: Allocator, io: std.Io, err: *Writer, operation: wire.Operation) !SessionAnswer {
+    const verb = @tagName(operation);
+    const socket_path = io_mod.getenv(wire.socket_env) orelse return .{ .exit = try sessionUnavailable(err, verb) };
+    const token = wire.parseToken(io_mod.getenv(wire.token_env) orelse "") orelse return .{ .exit = try sessionUnavailable(err, verb) };
+    const reply = call(arena, io, socket_path, token, operation) catch |e| switch (e) {
+        error.OutOfMemory => return e,
+        error.UnsupportedReply => return .{ .exit = try olderSession(err, verb) },
+        error.FxBusy => {
+            try err.print("fx session {s}: fx did not answer within ", .{verb});
+            try capability_mod.formatWait(capability_mod.roomWaitMs(), err);
+            try err.writeAll(": its queue of connections was full, or it stopped answering.\n");
+            return .{ .exit = exit.busy };
+        },
+        error.ConnectionLost, error.MalformedReply => {
+            try err.print("fx session {s}: the connection to fx was lost ({s}).\n", .{ verb, @errorName(e) });
+            return .{ .exit = exit.failed };
+        },
+        else => {
+            try err.print("fx session {s}: cannot reach fx ({s}). The command that asked has ended, or fx has exited.\n", .{ verb, @errorName(e) });
+            return .{ .exit = exit.unavailable };
+        },
+    };
+    switch (reply.header.status) {
+        .ok => return .{ .answer = reply.bytes },
+        .refused => {
+            // A session that does not know the op refuses it as malformed.
+            if (reply.header.reason == .malformed) return .{ .exit = try olderSession(err, verb) };
+            try err.print("fx session {s}: ", .{verb});
+            try writeTerminalSafeLine(arena, err, reply.bytes);
+            return .{ .exit = if (reply.header.reason == .busy) exit.busy else exit.unavailable };
+        },
+        .failed, .denied, .tool_error => {
+            try err.print("fx session {s}: ", .{verb});
+            try writeTerminalSafeLine(arena, err, reply.bytes);
+            return .{ .exit = exit.failed };
+        },
+    }
+}
+
+fn sessionUnavailable(err: *Writer, verb: []const u8) !u8 {
+    try err.print("fx session {s}: no live fx session to ask. It works only in a command that fx's shell tool runs, until that command ends.\n", .{verb});
+    return exit.unavailable;
+}
+
+fn olderSession(err: *Writer, verb: []const u8) !u8 {
+    try err.print("fx session {s}: the running fx session is older and cannot answer {s}. Run the fx that started the session, or restart the session with this one.\n", .{ verb, verb });
+    return exit.unavailable;
+}
+
+/// `info`'s answer as one `key: value` line per field, in the bridge's order:
+/// a list joined by commas, an object as `key=value` pairs, and null as
+/// `none`. Text that is not a JSON object shows as it is, made safe.
+fn writeInfoText(arena: Allocator, out: *Writer, bytes: []const u8) !void {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch return writeTerminalSafeLine(arena, out, bytes);
+    if (value != .object) return writeTerminalSafeLine(arena, out, bytes);
+    var it = value.object.iterator();
+    while (it.next()) |entry| {
+        try out.print("{f}: ", .{text_utils.terminalSafe(entry.key_ptr.*)});
+        switch (entry.value_ptr.*) {
+            .array => |items| for (items.items, 0..) |item, index| {
+                if (index > 0) try out.writeAll(", ");
+                try writeInfoScalar(out, item);
+            },
+            .object => |fields| {
+                var fields_it = fields.iterator();
+                var first = true;
+                while (fields_it.next()) |field| : (first = false) {
+                    if (!first) try out.writeAll(", ");
+                    try out.print("{f}=", .{text_utils.terminalSafe(field.key_ptr.*)});
+                    try writeInfoScalar(out, field.value_ptr.*);
+                }
+            },
+            else => |scalar| try writeInfoScalar(out, scalar),
+        }
+        try out.writeByte('\n');
+    }
+}
+
+fn writeInfoScalar(out: *Writer, value: std.json.Value) !void {
+    switch (value) {
+        .null => try out.writeAll("none"),
+        .string => |text| try out.print("{f}", .{text_utils.terminalSafe(text)}),
+        .integer => |n| try out.print("{d}", .{n}),
+        .bool => |b| try out.writeAll(if (b) "true" else "false"),
+        .float => |f| try out.print("{d}", .{f}),
+        .number_string => |text| try out.print("{f}", .{text_utils.terminalSafe(text)}),
+        .array, .object => try out.writeAll("..."),
+    }
 }
 
 /// Shows the bridge's reply: the data on `out`, anything else on `err`.
@@ -712,16 +846,20 @@ test "a reply's text reaches stderr terminal-safe whatever bytes the server send
     });
 }
 
-test "every saved input of the mcp_call_error_text fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_call_error_text);
+test "every saved input of the mcp_call_error_text fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_call_error_text, mcp_call_error_text_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzReplyText` reads. A saved input past it
+/// reads as empty.
+const mcp_call_error_text_buffer_bytes = 4096;
 
 /// Whatever the bytes, the reply's text on stderr holds no control but line
 /// breaks and tabs, is valid UTF-8 with no C1 control, ends with one line
 /// break, and costs at most four bytes for each byte of the text. Text that
 /// is already safe prints as it is. The text's length picks the reply.
 fn fuzzReplyText(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [4096]u8 = undefined;
+    var buffer: [mcp_call_error_text_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const text = buffer[0..len];
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -851,7 +989,7 @@ const TestBridgeDir = struct {
         io.random(&suffix);
         const dir = try std.testing.allocator.print("/tmp/fxmc-{s}", .{std.fmt.bytesToHex(suffix, .lower)});
         errdefer std.testing.allocator.free(dir);
-        try std.Io.Dir.cwd().createDir(io, dir, .fromMode(0o700));
+        try std.Io.Dir.cwd().createDir(io, dir, io_mod.permissionsForMode(0o700));
         const socket = try std.testing.allocator.print("{s}/s", .{dir});
         errdefer std.testing.allocator.free(socket);
         const live = try std.testing.allocator.print("{s}/{s}", .{ dir, wire.live_file });
@@ -882,6 +1020,49 @@ test "a socket that a killed fx left behind fails at once as unavailable, not bu
     const started_ms = io_mod.awakeMilliTimestamp();
     try std.testing.expectError(error.ConnectionRefused, connect(io, paths.socket, 5_000));
     try std.testing.expect(io_mod.awakeMilliTimestamp() - started_ms < 1_000);
+}
+
+test "the live file counts only as a regular file read through no link, so a link or a FIFO in its place counts as running, at once" {
+    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const fifo_c = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    const paths = try TestBridgeDir.make(io);
+    defer paths.remove(io);
+    // No live file: the fx that made the socket stopped cleanly.
+    try std.testing.expect(!bridgeRuns(io, paths.socket));
+    // A live file no one locks: that fx was killed.
+    (try cwd.createFile(io, paths.live, .{})).close(io);
+    try std.testing.expect(!bridgeRuns(io, paths.socket));
+    // Locked: that fx runs.
+    {
+        const held = try cwd.openFile(io, paths.live, .{ .lock = .exclusive });
+        defer held.close(io);
+        try std.testing.expect(bridgeRuns(io, paths.socket));
+    }
+    try cwd.deleteFile(io, paths.live);
+
+    // No fx makes a link there, so it cannot tell, though the file it names has no lock.
+    const target = try std.testing.allocator.print("{s}/target", .{paths.dir});
+    defer std.testing.allocator.free(target);
+    (try cwd.createFile(io, target, .{})).close(io);
+    try cwd.symLink(io, target, paths.live, .{});
+    try std.testing.expect(bridgeRuns(io, paths.socket));
+    try cwd.deleteFile(io, paths.live);
+
+    // A bridge's own live file has one name, so a second name of a file that
+    // no fx locks cannot tell either, as the socket sweep counts it.
+    try cwd.hardLink(target, cwd, paths.live, io, .{});
+    try std.testing.expect(bridgeRuns(io, paths.socket));
+    try cwd.deleteFile(io, paths.live);
+
+    // No process writes the FIFO, so an open that reads it would never return.
+    const fifo = try std.testing.allocator.dupeSentinel(u8, paths.live, 0);
+    defer std.testing.allocator.free(fifo);
+    try std.testing.expectEqual(@as(c_int, 0), fifo_c.mkfifo(fifo, 0o600));
+    try std.testing.expect(bridgeRuns(io, paths.socket));
 }
 
 test "where a full listen queue refuses a connection, the client connects again until there is room, or fails busy" {

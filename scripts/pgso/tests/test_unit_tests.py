@@ -219,6 +219,121 @@ class TransformedUnitTestsTests(unittest.TestCase):
         self.assertEqual(("failed", "passed"), (first["status"], retry["status"]))
         self.assertIn("reached unreachable code", first["stderr"])
 
+    def test_the_retry_warning_shows_a_test_name_escaped_on_one_line(self) -> None:
+        # The deep review of #4639: the names come from the run's stderr and
+        # went into the annotation raw.
+        marker = self.root / "first-run-done"
+        binary = self.write_executable(
+            "fx-test",
+            "import os, pathlib, sys\n"
+            f"marker = pathlib.Path({str(marker)!r})\n"
+            "if not marker.exists():\n"
+            "    marker.touch()\n"
+            "    sys.stderr.write('1/2 a...OK\\n2/2 b\\x1b[2J\\u202ec...FAIL (TestExpectedEqual)\\n1 passed; 0 skipped; 1 failed.\\n')\n"
+            "    sys.exit(1)\n"
+            "sys.stderr.write('1/2 a...OK\\n2/2 b...OK\\nAll 2 tests passed.\\n')",
+        )
+
+        summary, stdout = self.run_tests_capturing_stdout(binary)
+
+        self.assertTrue(summary["retried"])
+        self.assertIn("::warning title=Unit tests passed only on retry::b\\x1b[2J\\u202ec", stdout.splitlines())
+        self.assertNotIn("\x1b", stdout)
+        self.assertNotIn("\u202e", stdout)
+
+    def test_the_retry_warning_shows_the_first_error_escaped_when_no_test_name_was_read(self) -> None:
+        # The deep review of #4661: with no failed test names, the warning
+        # shows the first run's error, which names outside text, such as a
+        # path, and this branch had no test.
+        from unittest import mock
+
+        runs = [PgsoError("fx-test\x1b[2J ended\nearly \u202epath ##[add-mask]x"), {"passed": 2, "skipped": 0, "failed": 0}]
+
+        def run_once(*_args: object) -> dict[str, int]:
+            outcome = runs.pop(0)
+            if isinstance(outcome, PgsoError):
+                raise outcome
+            return outcome
+
+        stdout = io.StringIO()
+        with mock.patch.object(unit_tests, "_run_once", run_once), contextlib.redirect_stdout(stdout):
+            summary = unit_tests.run_tests(self.root / "fx-test", self.root, self.paths.logs / "unit-tests.json")
+
+        self.assertTrue(summary["retried"])
+        self.assertEqual([], summary["first_attempt"]["failed_tests"])
+        warnings = [line for line in stdout.getvalue().splitlines() if line.startswith("::warning")]
+        self.assertEqual(["::warning title=Unit tests passed only on retry::fx-test\\x1b[2J ended\\x0aearly \\u202epath ##\\x5badd-mask]x"], warnings)
+        for raw in ("\x1b", "\u202e"):
+            self.assertNotIn(raw, stdout.getvalue())
+
+    def test_a_test_run_that_fails_twice_keeps_both_runs_notes(self) -> None:
+        # FXC-3525: the error made from both runs' text dropped their notes.
+        from unittest import mock
+
+        runs = []
+        for message, note in (("first run ended", "first note"), ("retry ended", "retry note")):
+            error = PgsoError(message)
+            error.add_note(note)
+            runs.append(error)
+
+        def run_once(*_args: object) -> dict[str, int]:
+            raise runs.pop(0)
+
+        with mock.patch.object(unit_tests, "_run_once", run_once), self.assertRaises(PgsoError) as raised:
+            unit_tests.run_tests(self.root / "fx-test", self.root, self.paths.logs / "unit-tests.json")
+        self.assertIn("unit tests failed twice: first run ended, failed", str(raised.exception))
+        # The notes go with the error once, not also in its message.
+        self.assertNotIn("first note", str(raised.exception))
+        self.assertEqual(["first note", "retry note"], raised.exception.__notes__)
+
+    def test_a_run_that_passes_on_retry_keeps_the_first_errors_notes(self) -> None:
+        # The deep review of #5012: the summary and the warning kept only
+        # str(error), so the first run's notes were dropped.
+        from unittest import mock
+
+        first = PgsoError("first run ended")
+        first.add_note("the first run's log /tmp/u.json could not be removed")
+        runs = [first, {"passed": 2, "skipped": 0, "failed": 0}]
+
+        def run_once(*_args: object) -> dict[str, int]:
+            outcome = runs.pop(0)
+            if isinstance(outcome, PgsoError):
+                raise outcome
+            return outcome
+
+        stdout = io.StringIO()
+        with mock.patch.object(unit_tests, "_run_once", run_once), contextlib.redirect_stdout(stdout):
+            summary = unit_tests.run_tests(self.root / "fx-test", self.root, self.paths.logs / "unit-tests.json")
+        self.assertEqual("first run ended\nthe first run's log /tmp/u.json could not be removed", summary["first_attempt"]["error"])
+        warnings = [line for line in stdout.getvalue().splitlines() if line.startswith("::warning")]
+        self.assertEqual(["::warning title=Unit tests passed only on retry::first run ended\\x0athe first run's log /tmp/u.json could not be removed"], warnings)
+
+    def test_a_retry_warning_with_test_names_keeps_the_first_errors_notes(self) -> None:
+        # The ship gate of #5022: when the first run named its failed tests,
+        # the warning showed only the names and lost the first error's notes.
+        from unittest import mock
+
+        first = PgsoError("first run ended")
+        first.add_note("the first run's log /tmp/u.json could not be removed")
+        runs = [first, {"passed": 2, "skipped": 0, "failed": 0}]
+
+        def run_once(*_args: object) -> dict[str, int]:
+            outcome = runs.pop(0)
+            if isinstance(outcome, PgsoError):
+                raise outcome
+            return outcome
+
+        stdout = io.StringIO()
+        with (
+            mock.patch.object(unit_tests, "_run_once", run_once),
+            mock.patch.object(unit_tests, "failed_tests", return_value=["b", "c"]),
+            contextlib.redirect_stdout(stdout),
+        ):
+            summary = unit_tests.run_tests(self.root / "fx-test", self.root, self.paths.logs / "unit-tests.json")
+        self.assertEqual(["b", "c"], summary["first_attempt"]["failed_tests"])
+        warnings = [line for line in stdout.getvalue().splitlines() if line.startswith("::warning")]
+        self.assertEqual(["::warning title=Unit tests passed only on retry::b, c\\x0athe first run's log /tmp/u.json could not be removed"], warnings)
+
     def test_the_first_run_log_keeps_every_test_of_a_long_run(self) -> None:
         marker = self.root / "first-run-done"
         binary = self.write_executable(
@@ -274,6 +389,9 @@ class TransformedUnitTestsTests(unittest.TestCase):
             f"""import pathlib, sys
 with pathlib.Path({str(actions)!r}).open("a") as stream:
     stream.write("opt " + " ".join(sys.argv[1:]) + "\\n")
+if "-disable-output" in sys.argv:
+    assert "-passes=verify" in sys.argv
+    sys.exit(0)
 pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"BC\\xc0\\xdeopt")""",
         )
         llvm_split = self.write_executable(
@@ -312,7 +430,10 @@ elif args[0] == "check-outlined":
     print("{{}}")
 else:
     pathlib.Path(args[-1]).write_bytes(b"BC\\xc0\\xdeir")
-    print(json.dumps({{"pass": args[0]}}))""",
+    summary = {{"pass": args[0]}}
+    if args[0] == "zeroext-i16":
+        summary.update(functions=1, calls=2)
+    print(json.dumps(summary))""",
         )
         llc = self.write_executable(
             "llc",
@@ -332,6 +453,15 @@ sys.stderr.write(
 )
 pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"exe")""",
         )
+        ir_merge_similar = self.write_executable(
+            "ir_merge_similar.py",
+            f"""import json, pathlib, sys
+args = sys.argv[3:]
+with pathlib.Path({str(actions)!r}).open("a") as stream:
+    stream.write("merge-similar-cold " + " ".join(args) + "\\n")
+pathlib.Path(args[-1]).write_bytes(b"BC\\xc0\\xdemerged")
+print(json.dumps({{"pass": "merge-similar-cold"}}))""",
+        )
         libllvm = self.root / "libLLVM.so"
         libllvm.write_bytes(b"libllvm")
         toolchain = types.SimpleNamespace(
@@ -341,6 +471,7 @@ pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"exe")""",
             llvm_link=llvm_link,
             llvm_nm=llvm_nm,
             ir_size=ir_size,
+            ir_merge_similar=ir_merge_similar,
             libllvm=libllvm,
             tools=linux.Tools(ld_lld=ld_lld, readelf=self.root / "llvm-readelf"),
             platform=linux.ARM64,
@@ -354,9 +485,17 @@ pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"exe")""",
         self.assertEqual({"pass": "compact-error-names"}, passes["compact-error-names"])
         self.assertEqual({"pass": "tail-merge-strings"}, passes["tail-merge-strings"])
         self.assertEqual({"pass": "cold-memops"}, passes["cold-memops"])
+        self.assertEqual({"pass": "merge-similar-cold"}, passes["merge-similar-cold"])
+        self.assertEqual({"pass": "compress-cold-rodata"}, passes["compress-cold-rodata"])
+        self.assertTrue(passes["zeroext-i16"]["applied"])
         lines = actions.read_text().splitlines()
+        staged = next(line.split()[-1] for line in lines if line.startswith("ir_size zeroext-i16 "))
+        self.assertIn(f"opt -passes=verify -disable-output {staged}", lines)
+        self.assertIn(staged, next(line for line in lines if line.startswith("llc ")))
         self.assertTrue(any(line.startswith("ir_size tail-merge-strings ") for line in lines), lines)
         self.assertTrue(any(line.startswith("ir_size cold-memops ") for line in lines), lines)
+        self.assertTrue(any(line.startswith("merge-similar-cold ") for line in lines), lines)
+        self.assertTrue(any(line.startswith("ir_size compress-cold-rodata ") for line in lines), lines)
         self.assertTrue(
             any(line.startswith("ld.lld ") and "--icf=safe" in line for line in lines),
             lines,

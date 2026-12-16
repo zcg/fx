@@ -68,37 +68,23 @@ fn argumentError(raw_ctx: ?*anyopaque) ?[]const u8 {
 /// row readable when a host ignores the payload; the JSON lets the codemode
 /// card draw every call with its arguments, state, duration, and error.
 /// `push` copies the event, so the short-lived arena can go away here.
-fn publishNestedProgress(
-    state: *const state_mod.CodemodeHostState,
-    name: []const u8,
-    args_summary: []const u8,
-    outcome: state_mod.NestedCallOutcome,
-    duration_ms: u64,
-    error_text: ?[]const u8,
-) void {
-    _ = error_text;
+fn elapsedMs(state: *const state_mod.CodemodeHostState) i64 {
+    const started = state.ambient_started_ms orelse return 0;
+    return @max(io_mod.milliTimestamp() - started, 0);
+}
+
+/// Pushes the current nested-call snapshot as one progress event. `text`
+/// stays on the owning row's status line until the terminal result lands.
+fn pushSnapshot(state: *const state_mod.CodemodeHostState, text: []const u8) void {
     const publisher = state.runtime.nested_tool_lifecycle orelse return;
     const lifecycle_id = state.runtime.output_chunk_lifecycle_id orelse return;
-    var text_buf: [256]u8 = undefined;
-    const verb = switch (outcome) {
-        .running => "Running",
-        .ok => "Ran",
-        .denied => "Denied",
-        .failed => "Failed",
-        .cancelled => "Cancelled",
-    };
-    const text = if (outcome == .running)
-        std.mem.print(&text_buf, "{s} {s} {f}", .{ verb, name, text_utils.terminalSafe(args_summary) }) catch name
-    else
-        std.mem.print(&text_buf, "{s} {s} ({d}ms)", .{ verb, name, duration_ms }) catch name;
-
     var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var out: std.Io.Writer.Allocating = .init(arena);
     out.writer.writeAll("{\"overflow\":") catch return;
     out.writer.writeAll(if (state.nested_call_overflow) "true" else "false") catch return;
-    out.writer.writeAll(",\"calls\":[") catch return;
+    out.writer.print(",\"elapsed_ms\":{d},\"calls\":[", .{elapsedMs(state)}) catch return;
     var snapshots: [state_mod.max_nested_call_records]state_mod.NestedCallSnapshot = undefined;
     const calls = state.nestedCallSnapshots(&snapshots);
     for (calls, 0..) |snapshot, index| {
@@ -129,6 +115,42 @@ fn publishNestedProgress(
         "nested progress not shown err={s}",
         .{@errorName(err)},
     );
+}
+
+fn publishNestedProgress(
+    state: *const state_mod.CodemodeHostState,
+    name: []const u8,
+    args_summary: []const u8,
+    outcome: state_mod.NestedCallOutcome,
+    duration_ms: u64,
+    error_text: ?[]const u8,
+) void {
+    _ = error_text;
+    var text_buf: [256]u8 = undefined;
+    const verb = switch (outcome) {
+        .running => "Running",
+        .ok => "Ran",
+        .denied => "Denied",
+        .failed => "Failed",
+        .cancelled => "Cancelled",
+    };
+    const text = if (outcome == .running)
+        std.mem.print(&text_buf, "{s} {s} {f}", .{ verb, name, text_utils.terminalSafe(args_summary) }) catch name
+    else
+        std.mem.print(&text_buf, "{s} {s} ({d}ms)", .{ verb, name, duration_ms }) catch name;
+    pushSnapshot(state, text);
+}
+
+/// Publishes the empty snapshot as soon as the script starts, so the card
+/// exists and carries a start time before any nested call reports.
+pub fn publishStartedProgress(state: *const state_mod.CodemodeHostState) void {
+    pushSnapshot(state, "Running script");
+}
+
+/// Publishes the final snapshot (with the script's elapsed time) before the
+/// tool returns its result, so the settled card can show Took.
+pub fn publishFinishedProgress(state: *const state_mod.CodemodeHostState) void {
+    pushSnapshot(state, "Codemode script finished");
 }
 
 /// Clears the progress channels a nested call cannot name. The outer
@@ -299,7 +321,7 @@ fn call(
         .current_turn_messages = ctx.current_turn_messages,
         .session_grants = ctx.session_grants,
         .advertised_dynamic_tool_names = ctx.advertised_dynamic_tool_names,
-        .max_tool_result_bytes = ctx.max_tool_result_bytes,
+        .agent_settings = ctx.agent_settings,
         .classification_complete = true,
     }) catch |err| {
         const failure_outcome = mapNestedOutcome(null, err);

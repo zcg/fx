@@ -135,7 +135,7 @@ test "a login file another fx replaces after this one opened it is opened again"
     if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = "old", .flags = .{ .permissions = .fromMode(0o600) } });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = "old", .flags = .{ .permissions = io_mod.permissionsForMode(0o600) } });
     // Another fx saves a new login over it, by rename, once.
     const Save = struct {
         var done = false;
@@ -143,7 +143,7 @@ test "a login file another fx replaces after this one opened it is opened again"
         fn run(dir: std.Io.Dir, name: []const u8) void {
             if (done) return;
             done = true;
-            dir.writeFile(std.testing.io, .{ .sub_path = "auth.json.new", .data = "new", .flags = .{ .permissions = .fromMode(0o600) } }) catch |err| {
+            dir.writeFile(std.testing.io, .{ .sub_path = "auth.json.new", .data = "new", .flags = .{ .permissions = io_mod.permissionsForMode(0o600) } }) catch |err| {
                 failed = err;
                 return;
             };
@@ -166,7 +166,7 @@ test "a login file another fx deletes after this one opened it is none" {
     if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = "old", .flags = .{ .permissions = .fromMode(0o600) } });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = "old", .flags = .{ .permissions = io_mod.permissionsForMode(0o600) } });
     // Another fx signs out.
     const Logout = struct {
         var failed: ?anyerror = null;
@@ -185,14 +185,14 @@ test "a login file another fx replaces after every open is given up after the la
     if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = "old", .flags = .{ .permissions = .fromMode(0o600) } });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = "old", .flags = .{ .permissions = io_mod.permissionsForMode(0o600) } });
     // Another fx saves a new login over it after each open.
     const Saves = struct {
         var count: usize = 0;
         var failed: ?anyerror = null;
         fn run(dir: std.Io.Dir, name: []const u8) void {
             count += 1;
-            dir.writeFile(std.testing.io, .{ .sub_path = "auth.json.new", .data = "new", .flags = .{ .permissions = .fromMode(0o600) } }) catch |err| {
+            dir.writeFile(std.testing.io, .{ .sub_path = "auth.json.new", .data = "new", .flags = .{ .permissions = io_mod.permissionsForMode(0o600) } }) catch |err| {
                 failed = err;
                 return;
             };
@@ -232,7 +232,7 @@ test "a private sign-in file is present, and a fifo in its place is unavailable 
     try tmp.dir.createDirPath(std.testing.io, ".fx");
     {
         var file = try tmp.dir.createFile(std.testing.io, ".fx/auth.json", .{
-            .permissions = std.Io.File.Permissions.fromMode(0o600),
+            .permissions = io_mod.permissionsForMode(0o600),
         });
         defer file.close(std.testing.io);
         try file.writeStreamingAll(std.testing.io, "{}");

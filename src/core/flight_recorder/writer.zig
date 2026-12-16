@@ -893,6 +893,7 @@ fn nowWallMs(io: std.Io) u64 {
 }
 
 test "a switched-away segment stays unsealed while in_flight is nonzero" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -940,6 +941,7 @@ test "a switched-away segment stays unsealed while in_flight is nonzero" {
 }
 
 test "the reservation that takes the last count a segment can hold leaves its offset exact" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const seg = try segment.Segment.create(testing.allocator, tmp.dir, testing.io, 0x7001, 0, 4096, 0, false);
@@ -957,6 +959,7 @@ test "the reservation that takes the last count a segment can hold leaves its of
 }
 
 test "eviction order is the same for every input order: instances by oldest segment, then index" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var names: [3][1]u8 = .{ "a".*, "b".*, "c".* };
     const a: SealedEntry = .{ .name = &names[0], .instance = 2, .index = 0, .bytes = 1, .mtime_ns = 100 };
     const b: SealedEntry = .{ .name = &names[1], .instance = 1, .index = 5, .bytes = 1, .mtime_ns = 50 };

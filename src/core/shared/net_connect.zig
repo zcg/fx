@@ -599,6 +599,7 @@ const Acceptor = struct {
 };
 
 test "connect reaches a local listener and returns a blocking socket" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     // This file exists for a POSIX connect that std calls twice after EINTR,
     // which Windows has no equivalent of: it never installs its connect
     // there, so there is nothing for the test to exercise.
@@ -623,6 +624,7 @@ fn tunnelAddress(port: u16) !net.IpAddress {
 }
 
 test "a connect to the tunnel host with no tunnel kept is refused and never connects" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !supported) return error.SkipZigTest;
     // The process Io: on macOS `wrap` sits on the Darwin process adapter.
     const io = io_mod.getIo();
@@ -632,6 +634,7 @@ test "a connect to the tunnel host with no tunnel kept is refused and never conn
 }
 
 test "a kept tunnel socket goes to exactly one connect" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !supported) return error.SkipZigTest;
     // The process Io: on macOS `wrap` sits on the Darwin process adapter.
     const io = io_mod.getIo();
@@ -664,20 +667,28 @@ fn keepAndTakeTunnels(io: std.Io, handle: net.Socket.Handle, failures: *std.atom
 }
 
 test "tunnels kept and taken from several threads at once each reach their own taker" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     // The handles are never closed, so they need not be real sockets.
     if (comptime !supported) return error.SkipZigTest;
     const io = testing.io;
     var failures: std.atomic.Value(u32) = .init(0);
     var threads: [4]std.Thread = undefined;
-    for (&threads, 0..) |*thread, i| {
-        thread.* = try std.Thread.spawn(.{}, keepAndTakeTunnels, .{ io, @as(net.Socket.Handle, @intCast(10_000 + i)), &failures });
+    {
+        // Joins every started thread, a failed spawn included, before the
+        // count they add to goes away.
+        var started: usize = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        for (&threads, 0..) |*thread, i| {
+            thread.* = try std.Thread.spawn(.{}, keepAndTakeTunnels, .{ io, @as(net.Socket.Handle, @intCast(10_000 + i)), &failures });
+            started += 1;
+        }
     }
-    for (threads) |thread| thread.join();
     try testing.expectEqual(@as(u32, 0), failures.load(.monotonic));
     for (tunnel_slots) |slot| try testing.expect(slot == null);
 }
 
 test "a tunnel socket no connect took is closed by dropTunnel" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     if (comptime !supported) return error.SkipZigTest;
     // The process Io: on macOS `wrap` sits on the Darwin process adapter.
     const io = io_mod.getIo();
@@ -698,6 +709,7 @@ test "a tunnel socket no connect took is closed by dropTunnel" {
 }
 
 test "connect reports a port nobody listens on as refused" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     // This file exists for a POSIX connect that std calls twice after EINTR,
     // which Windows has no equivalent of: it never installs its connect
     // there, so there is nothing for the test to exercise.
@@ -712,18 +724,21 @@ test "connect reports a port nobody listens on as refused" {
 }
 
 test "a connect errno that std has no name for is kept for os_errors" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     unexpected_errno = 0;
     try testing.expectEqual(error.Unexpected, connectError(.HOSTDOWN));
     try testing.expectEqual(@as(u16, @backingInt(posix.E.HOSTDOWN)), unexpected_errno);
 }
 
 test "a connect socket error outside the errno range is Unexpected" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     try testing.expectError(error.Unexpected, socketErrorFromCode(70000));
     try testing.expectError(error.Unexpected, socketErrorFromCode(-1));
     try testing.expectError(error.ConnectionRefused, socketErrorFromCode(@as(c_int, @backingInt(posix.E.CONNREFUSED))));
 }
 
 test "a connect that SIGIO interrupts while it waits still connects" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     // This file exists for a POSIX connect that std calls twice after EINTR,
     // which Windows has no equivalent of: it never installs its connect
     // there, so there is nothing for the test to exercise.
@@ -772,6 +787,7 @@ test "a connect that SIGIO interrupts while it waits still connects" {
 }
 
 test "connects on worker threads all succeed while another thread sends SIGIO" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     // This file exists for a POSIX connect that std calls twice after EINTR,
     // which Windows has no equivalent of: it never installs its connect
     // there, so there is nothing for the test to exercise.
@@ -837,6 +853,7 @@ test "connects on worker threads all succeed while another thread sends SIGIO" {
 }
 
 test "waiting for a connect ends promptly when its task is canceled" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     // This file exists for a POSIX connect that std calls twice after EINTR,
     // which Windows has no equivalent of: it never installs its connect
     // there, so there is nothing for the test to exercise.
@@ -910,6 +927,7 @@ fn expectFailureClosesSocket(comptime start: anytype, expected: anyerror, addres
 }
 
 test "a refused connect closes its socket" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     // macOS reports the refusal through SO_ERROR after EINPROGRESS; Linux may
     // report it from connect itself. Both end in the cleanup of `connectWith`.
     const io = testing.io;
@@ -920,6 +938,7 @@ test "a refused connect closes its socket" {
 }
 
 test "a connect that fails at once closes its socket" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const address = loopback(9);
     try expectFailureClosesSocket(failAtOnceStart, error.NetworkUnreachable, &address);
 }
@@ -929,6 +948,7 @@ fn holdConnect(io: std.Io, address: net.IpAddress) net.IpAddress.ConnectError!ne
 }
 
 test "a cancel while a connect waits closes its socket and ends within 100 ms" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     // A cancel that landed before `holdStart` ran would otherwise check the descriptor of an earlier test.
     started_fd.store(-1, .release);
@@ -969,6 +989,7 @@ fn traceWhileCancelRequested(io: std.Io) error{Canceled}!void {
 }
 
 test "a trace line does not swallow the cancel that a connect is waiting for" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -988,6 +1009,7 @@ test "a trace line does not swallow the cancel that a connect is waiting for" {
 }
 
 test "a connect writes one start and one done line to the net trace, and no address" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -1074,10 +1096,12 @@ fn expectStartedOnce(comptime start: anytype) !void {
 }
 
 test "an interrupted connect is not started again, and writes one start line" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     try expectStartedOnce(interruptedStart);
 }
 
 test "a connect that is in progress is not started again, and writes one start line" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     try expectStartedOnce(inProgressStart);
 }
 
@@ -1093,6 +1117,7 @@ fn awaitMeasured(io: std.Io, fd: posix.fd_t) net.IpAddress.ConnectError!void {
 }
 
 test "waiting for a connect uses no CPU while it waits" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     // A slice of 20 ms wakes the waiting thread 50 times a second; a loop that
     // spun would use the whole interval.
     const io = testing.io;

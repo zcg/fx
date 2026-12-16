@@ -42,6 +42,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from scripts import child_process
+from scripts.clean_git import clean_git_environment, git_command
 from scripts.zig_imports import WHITESPACE, display, string_value
 
 ROOT_DIR = "src"
@@ -232,15 +233,24 @@ def unused_in(path: str, source: str) -> list[UnusedImport]:
 def tracked_zig_files(root: Path) -> list[str]:
     try:
         listed = child_process.run(
-            ["git", "ls-files", "-z", "--", f"{ROOT_DIR}/*.zig"],
+            git_command(root, "ls-files", "-z", "--", f"{ROOT_DIR}/*.zig"),
             timeout_s=GIT_SECONDS,
             cwd=root,
+            env=clean_git_environment(),
             check=True,
         ).stdout.decode("utf-8", errors="surrogateescape")
     except subprocess.TimeoutExpired:
         raise SystemExit(f"git ls-files did not finish in {GIT_SECONDS} s") from None
     except OSError as error:
-        raise SystemExit(f"cannot run git ls-files: {error.strerror or error}") from None
+        raise SystemExit(f"cannot run git ls-files: {display(str(error.strerror or error))}") from None
+    except subprocess.CalledProcessError as error:
+        # Such as a check run outside a repository: the reason, not a
+        # traceback, as the boundary checks give it.
+        # Git's message is outside text, such as a path from its config:
+        # `display` keeps its control bytes and its bytes that are not UTF-8
+        # from reaching the terminal.
+        reason = display((error.stderr or b"").decode("utf-8", "surrogateescape").strip())
+        raise SystemExit(f"git ls-files failed with status {error.returncode:d}" + (f": {reason}" if reason else "")) from None
     # A path that is not UTF-8 keeps its bytes, so the file is still read, and
     # `display` prints those bytes as \\xNN.
     return sorted(path for path in listed.split("\0") if path)

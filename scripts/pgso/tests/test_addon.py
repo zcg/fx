@@ -18,10 +18,29 @@ import unittest
 import warnings
 from unittest import mock
 
+from scripts import child_process
 from scripts.pgso import addon, qualify
+from scripts.pgso import repository_copy as repository_copy_module
 from scripts.pgso.model import PgsoError
 from scripts.pgso.repository_copy import repository_copy
 from scripts.pgso.toolchain import require_llvm_version
+from scripts.tests.git_env import PlainGitModule
+from scripts.tests.process_state import running
+
+# RepositoryCopyTests and the commit helpers run git in repositories of their
+# own; a GIT_DIR, GIT_INDEX_FILE or other repository variable from the
+# developer's shell or a git hook would point git elsewhere (the deep review
+# of #4576).
+_PLAIN_GIT = PlainGitModule()
+
+
+def setUpModule() -> None:
+    _PLAIN_GIT.start()
+
+
+def tearDownModule() -> None:
+    _PLAIN_GIT.stop()
+
 
 SCRIPTS = pathlib.Path(__file__).resolve().parents[2]
 
@@ -91,6 +110,29 @@ class CompileAndLinkTests(unittest.TestCase):
         for output in ("info(verbose): install -C a b\n", BUILD_OUTPUT + f"info(verbose): {COMPILE}\n"):
             with self.subTest(output=output[:30]), self.assertRaises(PgsoError):
                 addon.addon_compile_argv(output)
+
+    def test_finds_the_addon_compile_on_a_colored_line(self) -> None:
+        # Under CLICOLOR_FORCE=1, Zig 0.17.1 colors `info` and `(verbose): `
+        # even into a pipe.
+        colored = BUILD_OUTPUT.replace("info(verbose): ", "\x1b[32m\x1b[1minfo\x1b[0m\x1b[2m\x1b[1m(verbose): \x1b[0m")
+        self.assertEqual(addon.addon_compile_argv(BUILD_OUTPUT), addon.addon_compile_argv(colored))
+
+    def test_the_control_build_runs_without_color(self) -> None:
+        # NO_COLOR wins over CLICOLOR_FORCE, so the compile that
+        # `addon_compile_argv` reads comes without color.
+        class Stop(Exception):
+            pass
+
+        seen: dict[str, str] = {}
+
+        def run_checked(*_args: object, env: dict[str, str], **_kwargs: object) -> None:
+            seen.update(env)
+            raise Stop
+
+        paths = addon.AddonPaths(pathlib.Path("/tmp/pgso-addon-test"))
+        with mock.patch.dict(os.environ, {"CLICOLOR_FORCE": "1"}), mock.patch.object(addon, "run_checked", run_checked), self.assertRaises(Stop):
+            addon.build_control(mock.Mock(), paths, (), "stable")
+        self.assertEqual(("1", "1"), (seen.get("NO_COLOR"), seen.get("CLICOLOR_FORCE")))
 
     def test_an_addon_compile_that_is_not_release_safe_fails(self) -> None:
         with self.assertRaises(PgsoError):
@@ -210,6 +252,70 @@ class TrainingTests(unittest.TestCase):
         self.assertEqual("/o/raw/steering/%p.profraw", environment["LLVM_PROFILE_FILE"])
         self.assertEqual("/o/home", environment["HOME"])
         self.assertEqual("1", environment["LIBFX_TEST_HOOKS"])
+
+    def run_training(self, root: pathlib.Path) -> list[tuple[str, ...]]:
+        """addon.train with each scenario's run faked to write one raw
+        profile into its folder. Returns the profiles each merge got."""
+        import contextlib
+
+        paths = addon.AddonPaths(root)
+        merges: list[tuple[str, ...]] = []
+
+        def run_scenario(argv, **kwargs):
+            folder = pathlib.Path(kwargs["env"]["LLVM_PROFILE_FILE"]).parent
+            (folder / "1.profraw").write_bytes(b"profile")
+            return mock.Mock(elapsed_seconds=0.1)
+
+        def run_llvm(_tools, argv, _paths, name, **_kwargs):
+            if name == "merge-profiles":
+                merges.append(tuple(argv[5:]))
+            return mock.Mock(stdout="Total functions: 3\nMaximum function count: 9\n")
+
+        tools = addon.Tools("zig", pathlib.Path("/llvm/bin"), pathlib.Path("/llvm/lib/libLLVM.so"))
+        with contextlib.ExitStack() as patches:
+            patches.enter_context(mock.patch.object(addon, "repository_copy", lambda *_args, **_kwargs: contextlib.nullcontext(root)))
+            patches.enter_context(mock.patch.object(addon, "run_checked", run_scenario))
+            patches.enter_context(mock.patch.object(addon, "_run", run_llvm))
+            patches.enter_context(mock.patch.object(addon, "read_sha256", return_value="s" * 64))
+            addon.train(tools, paths)
+        return merges
+
+    def test_a_training_profile_folder_that_cannot_be_listed_is_named(self) -> None:
+        # The deep review of #4965: Path.glob said a scenario wrote no
+        # profile when its folder could not be listed, and rglob left out
+        # each folder under the raw profiles that it could not list.
+        from scripts.pgso.tests.test_unreadable_paths import mode_holds, unlistable_folder
+
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-addon-train-") as temporary:
+            root = pathlib.Path(temporary).resolve()
+            raw = root / "raw-profiles"
+            first = raw / addon.TRAINING[0].name
+            nested = raw / "children" / ".hidden"
+            nested.mkdir(parents=True)
+            (nested / "child.profraw").write_bytes(b"profile")
+            (raw / "children" / "linked").symlink_to(root, target_is_directory=True)
+            with self.subTest(case="a scenario folder"):
+                with unlistable_folder(first), self.assertRaises(PgsoError) as raised:
+                    self.run_training(root)
+                self.assertEqual(f"could not read raw profile folder: {first}: Permission denied", str(raised.exception))
+            message = f"could not read raw profile folder: {raw}: {nested}: Permission denied"
+            with self.subTest(case="a folder under the raw profiles"):
+                with unlistable_folder(nested), self.assertRaises(PgsoError) as raised:
+                    self.run_training(root)
+                self.assertEqual(message, str(raised.exception))
+            nested.chmod(0)
+            try:
+                if mode_holds(lambda: os.listdir(nested)):
+                    with self.subTest(case="a real mode 000 folder under the raw profiles"):
+                        with self.assertRaises(PgsoError) as raised:
+                            self.run_training(root)
+                        self.assertEqual(message, str(raised.exception))
+            finally:
+                nested.chmod(0o755)
+            with self.subTest(case="the profiles rglob found"):
+                (merged,) = self.run_training(root)
+                self.assertEqual(tuple(sorted(raw.rglob("*.profraw"))), merged)
+                self.assertEqual(len(addon.TRAINING) + 1, len(merged))
 
     def test_reads_the_profile_summary(self) -> None:
         show = "Instrumentation level: IR  entry_first = 0\nTotal functions: 4776\nMaximum function count: 109485379\nMaximum internal block count: 123740570\n"
@@ -413,6 +519,89 @@ def commit(root: pathlib.Path) -> None:
 class RepositoryCopyTests(unittest.TestCase):
     """A candidate runs from a snapshot of the repository's HEAD; the
     repository's own installed addon is never touched (scripts/pgso/README.md)."""
+
+    def test_a_changed_tracked_name_is_shown_escaped(self) -> None:
+        # The deep review of #4620: a tracked file name is outside text, and
+        # it reached the error raw, a control sequence or a line break too.
+        status = b" M evil\x1b[2J.txt\0R  new\xff.txt\0old\nname.txt\0"
+        done = subprocess.CompletedProcess(["git"], 0, status, b"")
+        with mock.patch.object(repository_copy_module.child_process, "run", return_value=done):
+            with self.assertRaises(PgsoError) as raised:
+                repository_copy_module.require_committed(pathlib.Path("/repo"))
+        self.assertEqual(
+            "tracked files have changes that are not committed: evil\\x1b[2J.txt, new\\xff.txt, old\\x0aname.txt; "
+            "commit or stash them; the pipeline runs on HEAD",
+            str(raised.exception),
+        )
+
+    def test_the_snapshot_folder_and_a_removal_error_are_shown_escaped(self) -> None:
+        # The deep review of #4639: the folder comes from TMPDIR and the error
+        # from the system, and both reached the progress line raw.
+        folder = self.root / "fx-pgso-x\x1b[2J\u202e"
+        folder.mkdir()
+        shown: list[str] = []
+        with (
+            mock.patch.object(repository_copy_module, "require_committed"),
+            mock.patch.object(repository_copy_module, "_head", return_value="abc123"),
+            mock.patch.object(repository_copy_module, "_extract"),
+            mock.patch.object(repository_copy_module.tempfile, "mkdtemp", return_value=str(folder)),
+            mock.patch.object(repository_copy_module.shutil, "rmtree", side_effect=OSError("busy \x1b]0;t\x07")),
+            mock.patch.object(repository_copy_module, "emit_progress", side_effect=shown.append),
+        ):
+            with repository_copy(self.root, "control", {}):
+                pass
+        escaped = str(folder).replace("\x1b", "\\x1b").replace("\u202e", "\\u202e")
+        self.assertEqual(
+            [
+                f"control: running from a snapshot of abc123 at {escaped}",
+                f"could not remove the repository snapshot {escaped}: busy \\x1b]0;t\\x07",
+            ],
+            shown,
+        )
+
+    def test_a_git_archive_failure_shows_git_s_message_escaped(self) -> None:
+        # The gate of #4618: the message went to the terminal raw.
+        folder = self.root / "snapshot"
+        folder.mkdir()
+        tools = self.root / "tools"
+        tools.mkdir()
+        git = tools / "git"
+        git.write_text(f"#!{sys.executable}\nimport sys\nsys.stderr.buffer.write(b'fatal: \\x1b[2J bad \\xff\\n')\nsys.exit(128)\n")
+        git.chmod(0o755)
+        with mock.patch.dict(os.environ, {"PATH": str(tools)}), self.assertRaises(PgsoError) as raised:
+            repository_copy_module._extract(self.root, "abc123", folder)
+        message = str(raised.exception)
+        self.assertEqual("git archive abc123 failed: fatal: \\x1b[2J bad \\xff", message)
+        message.encode("utf-8")
+
+    def test_a_git_failure_gives_its_reason_escaped_and_no_colon_without_one(self) -> None:
+        # The deep review of #4596: an empty stderr left ": " at the end, as
+        # the other scripts did before #4596.
+        root = pathlib.Path("/repo")
+        for name, call, what in (
+            ("rev-parse", repository_copy_module._head, "git rev-parse HEAD failed in /repo"),
+            ("status", repository_copy_module.require_committed, "git status failed in /repo"),
+        ):
+            for stderr, message in (
+                (b"", what),
+                (b"fatal: x\n", what + ": fatal: x"),
+                # The gate of #4618: git's message is outside text, such as a
+                # path from its config, so it is escaped before it is shown.
+                (b"fatal: \x1b]52;c;aGk=\x07 \xff\n", what + ": fatal: \\x1b]52;c;aGk=\\x07 \\xff"),
+                # The gate of #4620: line breaks and tabs stay, so git's
+                # advice of several lines can still be read and copied; a
+                # carriage return is escaped.
+                (
+                    b"fatal: detected dubious ownership\nTo add an exception, call:\n\n\tgit config --global --add safe.directory /r\rX\n",
+                    what + ": fatal: detected dubious ownership\nTo add an exception, call:\n\n\tgit config --global --add safe.directory /r\\x0dX",
+                ),
+            ):
+                with self.subTest(name, stderr=stderr):
+                    done = subprocess.CompletedProcess(["git"], 128, b"", stderr)
+                    with mock.patch.object(repository_copy_module.child_process, "run", return_value=done):
+                        with self.assertRaises(PgsoError) as raised:
+                            call(root)
+                    self.assertEqual(message, str(raised.exception))
 
     def setUp(self) -> None:
         folder = tempfile.TemporaryDirectory()
@@ -673,15 +862,6 @@ else:
 """
 
 
-def running(pid: int) -> bool:
-    """Whether the process `pid` still runs."""
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    return True
-
-
 class AddonRunTests(unittest.TestCase):
     """The #4229 deep review's cases, each a run of `python3 -m
     scripts.pgso.addon measure` in a repository of its own, so the test never
@@ -723,9 +903,21 @@ class AddonRunTests(unittest.TestCase):
 
     def run_measure(self, control: pathlib.Path, candidate: pathlib.Path) -> tuple[int, str]:
         """The exit code and what the run printed; its progress goes to stdout."""
+        code, stdout, stderr = self.run_streams(control, candidate)
+        return code, stdout + stderr
+
+    def run_streams(self, control: pathlib.Path, candidate: pathlib.Path) -> tuple[int, str, str]:
+        """The exit code, then what the run wrote to stdout and to stderr."""
         process = self.start(control, candidate)
         stdout, stderr = process.communicate(timeout=120)
-        return process.returncode, (stdout + stderr).decode()
+        return process.returncode, stdout.decode(), stderr.decode()
+
+    def assert_error_on_stderr(self, stdout: str, stderr: str, text: str) -> None:
+        """The run's error, which names `text`, is a diagnostic, so it is on
+        stderr and not on stdout (RULES.md R5.2)."""
+        self.assertIn("[pgso] error: ", stderr, stdout + stderr)
+        self.assertIn(text, stderr)
+        self.assertNotIn("[pgso] error: ", stdout)
 
     def assert_measured(self, code: int, output: str) -> None:
         """The run measured both addons; the gate's verdict on the fake
@@ -768,10 +960,10 @@ class AddonRunTests(unittest.TestCase):
         self.assert_left_alone(b"INSTALLED")
 
     def test_a_missing_candidate_fails_cleanly_and_leaves_the_installed_addon(self) -> None:
-        code, stderr = self.run_measure(self.control, self.root / "missing.node")
-        self.assertEqual(1, code, stderr)
-        self.assertIn("missing or empty", stderr)
-        self.assertNotIn("Traceback", stderr)
+        code, stdout, stderr = self.run_streams(self.control, self.root / "missing.node")
+        self.assertEqual(1, code, stdout + stderr)
+        self.assert_error_on_stderr(stdout, stderr, "missing or empty")
+        self.assertNotIn("Traceback", stdout + stderr)
         self.assert_left_alone(b"INSTALLED")
 
     def test_a_stale_backup_from_another_run_is_never_put_in_place(self) -> None:
@@ -793,6 +985,7 @@ class AddonRunTests(unittest.TestCase):
             with open(self.started) as started:
                 self.assertEqual("started", started.read())
             benchmark = int(self.pid.read_text())
+            stopped = time.monotonic()
             process.send_signal(signal.SIGTERM)
             stdout, stderr = process.communicate(timeout=60)
         finally:
@@ -807,9 +1000,12 @@ class AddonRunTests(unittest.TestCase):
                 os.kill(benchmark, signal.SIGKILL)
         # The benchmark the run started is gone with it.
         self.assertFalse(outlived, f"the benchmark {benchmark} outlived the run")
+        # A benchmark that ignored SIGTERM ran on until the SIGKILL after the
+        # grace, and the run still ended as cancelled (FXC-4334).
+        self.assertLess(time.monotonic() - stopped, child_process.STOP_GRACE_SECONDS, "the stop waited for its grace")
         output = (stdout + stderr).decode()
         self.assertEqual(1, process.returncode, output)
-        self.assertIn("cancelled by SIGTERM", output)
+        self.assert_error_on_stderr(stdout.decode(), stderr.decode(), "cancelled by SIGTERM")
         self.assert_left_alone(b"INSTALLED")
 
     def test_sigterm_while_the_snapshot_is_written_stops_git_archive_too(self) -> None:
@@ -848,6 +1044,7 @@ class AddonRunTests(unittest.TestCase):
             os.close(reader)
             self.assertEqual(b"started", said)
             archive = int(archive_pid.read_text())
+            stopped = time.monotonic()
             process.send_signal(signal.SIGTERM)
             stdout, stderr = process.communicate(timeout=60)
         finally:
@@ -858,9 +1055,10 @@ class AddonRunTests(unittest.TestCase):
             if outlived:
                 os.kill(archive, signal.SIGKILL)
         self.assertFalse(outlived, f"git archive {archive} outlived the run")
+        self.assertLess(time.monotonic() - stopped, child_process.STOP_GRACE_SECONDS, "the stop waited for its grace")
         output = (stdout + stderr).decode()
         self.assertEqual(1, process.returncode, output)
-        self.assertIn("cancelled by SIGTERM", output)
+        self.assert_error_on_stderr(stdout.decode(), stderr.decode(), "cancelled by SIGTERM")
         self.assert_left_alone(b"INSTALLED")
 
 

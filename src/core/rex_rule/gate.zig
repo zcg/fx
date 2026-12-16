@@ -243,7 +243,7 @@ const Layout = struct {
     fn writeFileMode(self: *Layout, sub_path: []const u8, mode: std.posix.mode_t) !void {
         const io = io_mod.getIo();
         try self.tmp.dir.writeFile(io, .{ .sub_path = sub_path, .data = "#!/bin/sh\n" });
-        try self.tmp.dir.setFilePermissions(io, sub_path, std.Io.File.Permissions.fromMode(mode), .{});
+        try self.tmp.dir.setFilePermissions(io, sub_path, io_mod.permissionsForMode(mode), .{});
     }
 
     fn goodEnv(self: *Layout) !Env {

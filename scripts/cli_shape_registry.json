@@ -1,9 +1,9 @@
 {
-  "_about": "Registry for scripts/check_cli_shape.py. env lists every FX_* environment variable fx reads, with its job and stability (Env vars in .fx/skills/fx-cli-shape/references/rules.md). external_env lists the non-fx variables fx reads by name. not_env lists FX_* string literals that are not environment variables. exceptions maps known shape violations to the reason and the finding that removes them; delete an entry when its finding lands. hand_parsed_flags and hand_parsed_files list the flag comparisons that stay hand-written, by flag and by file, with the reason.",
+  "_about": "Registry for scripts/check_cli_shape.py. env lists every FX_* environment variable fx reads, with its job and stability (Env vars in .fx/skills/fx-cli-shape/references/rules.md), and for a setting override, its reader: the one file that reads it by name. external_env lists the non-fx variables fx reads by name. not_env lists FX_* string literals that are not environment variables. exceptions maps known shape violations to the reason and the finding that removes them; delete an entry when its finding lands. hand_parsed_flags and hand_parsed_files list the flag comparisons that stay hand-written, by flag and by file, with the reason.",
   "env": {
     "FX_AGENT": {
       "job": "integration",
-      "stability": "stable"
+      "stability": "experimental"
     },
     "FX_AUTH_MODE": {
       "job": "internal",
@@ -11,11 +11,13 @@
     },
     "FX_AUTO_COMPACT_PERCENT": {
       "job": "setting-override",
-      "stability": "stable"
+      "stability": "stable",
+      "reader": "src/core/config/config_runtime.zig"
     },
     "FX_AUTO_UPGRADE": {
       "job": "setting-override",
-      "stability": "stable"
+      "stability": "stable",
+      "reader": "src/core/config/env_settings.zig"
     },
     "FX_BENCH": {
       "job": "diagnostics",
@@ -27,7 +29,8 @@
     },
     "FX_CONFIGURED_PROVIDERS": {
       "job": "setting-override",
-      "stability": "internal"
+      "stability": "internal",
+      "reader": "src/wasm_core_main.zig"
     },
     "FX_DEBUG_RECORD": {
       "job": "diagnostics",
@@ -47,17 +50,23 @@
     },
     "FX_EFFORT": {
       "job": "setting-override",
-      "stability": "internal"
+      "stability": "internal",
+      "reader": "src/wasm_core_main.zig"
     },
     "FX_FAST": {
       "job": "setting-override",
-      "stability": "internal"
+      "stability": "internal",
+      "reader": "src/wasm_core_main.zig"
     },
     "FX_GATEWAY_BASE_URL": {
       "job": "internal",
       "stability": "internal"
     },
     "FX_GATEWAY_CHAT_URL": {
+      "job": "internal",
+      "stability": "internal"
+    },
+    "FX_GOOGLE_PLAN": {
       "job": "internal",
       "stability": "internal"
     },
@@ -71,7 +80,8 @@
     },
     "FX_MAX_AGENT_STEPS": {
       "job": "setting-override",
-      "stability": "stable"
+      "stability": "stable",
+      "reader": "src/core/config/config_runtime.zig"
     },
     "FX_MCP_CALL_SOCKET": {
       "job": "internal",
@@ -83,7 +93,8 @@
     },
     "FX_MODEL": {
       "job": "setting-override",
-      "stability": "stable"
+      "stability": "stable",
+      "reader": "src/core/config/config_runtime.zig"
     },
     "FX_NO_OPEN_BROWSER": {
       "job": "integration",
@@ -95,19 +106,23 @@
     },
     "FX_PERMISSION_MODE": {
       "job": "setting-override",
-      "stability": "stable"
+      "stability": "stable",
+      "reader": "src/core/config/config_runtime.zig"
     },
     "FX_PROVIDER": {
       "job": "setting-override",
-      "stability": "stable"
+      "stability": "stable",
+      "reader": "src/core/config/config_runtime.zig"
     },
     "FX_PROVIDER_ORDER": {
       "job": "setting-override",
-      "stability": "stable"
+      "stability": "stable",
+      "reader": "src/core/config/config_runtime.zig"
     },
     "FX_PROVIDER_STRICT": {
       "job": "setting-override",
-      "stability": "stable"
+      "stability": "stable",
+      "reader": "src/core/config/config_runtime.zig"
     },
     "FX_RECORD": {
       "job": "diagnostics",
@@ -123,6 +138,25 @@
     },
     "FX_REVIEW_MODEL": {
       "job": "setting-override",
+      "stability": "stable",
+      "reader": "src/core/config/config_runtime.zig"
+    },
+    "FX_SESSION_ID": {
+      "job": "integration",
+      "stability": "experimental"
+    },
+    "FX_SKILL_SYMLINK_AUTHORITIES": {
+      "job": "setting-override",
+      "stability": "internal",
+      "reader": "src/core/skills/skill_runtime.zig"
+    },
+    "FX_SOUND": {
+      "job": "setting-override",
+      "stability": "stable",
+      "reader": "src/core/config/env_settings.zig"
+    },
+    "FX_SUBAGENT_MAX_AGENT_STEPS": {
+      "job": "setting-override",
       "stability": "stable"
     },
     "FX_SUBAGENT_MAX_CHILDREN": {
@@ -130,18 +164,6 @@
       "stability": "stable"
     },
     "FX_SUBAGENT_MAX_DEPTH": {
-      "job": "setting-override",
-      "stability": "stable"
-    },
-    "FX_SUBAGENT_MAX_AGENT_STEPS": {
-      "job": "setting-override",
-      "stability": "stable"
-    },
-    "FX_SKILL_SYMLINK_AUTHORITIES": {
-      "job": "setting-override",
-      "stability": "internal"
-    },
-    "FX_SOUND": {
       "job": "setting-override",
       "stability": "stable"
     },
@@ -237,6 +259,14 @@
       "job": "test",
       "stability": "internal"
     },
+    "FX_TEST_DOCTOR_SESSIONS_HELD": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_DOCTOR_SESSIONS_RELEASE": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_FAIL_ON_DURABLE_MUTATION": {
       "job": "test",
       "stability": "internal"
@@ -325,6 +355,10 @@
       "job": "test",
       "stability": "internal"
     },
+    "FX_TEST_MCP_OWNER_BUILD": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_OAUTH_ISSUER_URL": {
       "job": "test",
       "stability": "internal"
@@ -386,6 +420,14 @@
       "stability": "internal"
     },
     "FX_TEST_MONITOR_GAP_MS": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_MONITOR_EVERY_MS": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_MONITOR_RUN_TIMEOUT_MS": {
       "job": "test",
       "stability": "internal"
     },
@@ -547,7 +589,8 @@
     },
     "FX_THEME": {
       "job": "setting-override",
-      "stability": "stable"
+      "stability": "stable",
+      "reader": "src/core/themes/themes.zig"
     },
     "FX_TRACE": {
       "job": "diagnostics",
@@ -571,7 +614,8 @@
     },
     "FX_ULTRAFAST": {
       "job": "setting-override",
-      "stability": "stable"
+      "stability": "stable",
+      "reader": "src/core/config/config_runtime.zig"
     },
     "FX_WEB_SEARCH_BACKEND": {
       "job": "internal",
@@ -585,7 +629,9 @@
   "not_env": {
     "FX_AI_GATEWAY_API_KEY": "Keychain service name for the AI Gateway API key, not an env var",
     "FX_BIN": "Set for each program and hook to the fx that runs it; fx never reads it",
+    "FX_CONFIGURED_PROVIDER_KEY_V1": "Keychain service name for configured provider keys, not an env var",
     "FX_GEMINI_API_KEY": "Keychain service name for the Gemini API key, not an env var",
+    "FX_GOOGLE_PENDING_REVOCATIONS_V1": "Keychain service name for Google logins' kept sign-outs, not an env var",
     "FX_GOOGLE_SESSION_V1": "Keychain service name for Google AI Ultra plan sessions, not an env var",
     "FX_HOOK_EVENT": "Set for each hook process; fx never reads it",
     "FX_MCP_OAUTH_CREDENTIALS_V3": "Keychain service name for MCP OAuth credentials, not an env var",
@@ -594,8 +640,9 @@
     "FX_OAUTH_SESSION_V1": "Keychain service name for the fx OAuth session, not an env var",
     "FX_PARENT_SESSION_ID": "Set for each program and hook of an fx that another fx's command started, to that fx's chat; fx never reads it",
     "FX_PARITY_LOG": "Set for the fake shell in a unit test; fx never reads it",
+    "FX_PROJECT_DIR": "Set for each hook process; fx never reads it",
     "FX_TEST_AI_GATEWAY_API_KEY": "Keychain service name used by keychain tests, not an env var",
-    "FX_CONFIGURED_PROVIDER_KEY_V1": "Keychain service name for configured provider keys, not an env var"
+    "FX_TEST_MCP_OAUTH_CREDENTIALS_V1": "Keychain service name used by MCP keychain tests, not an env var"
   },
   "external_env": [
     "AI_AGENT",
@@ -633,7 +680,6 @@
     "TMP",
     "TMPDIR",
     "TMUX",
-    "TMUX_PANE",
     "TYPESAFE_API_KEY",
     "TYPESAFE_BASE_URL",
     "USERPROFILE",
@@ -661,6 +707,8 @@
     "--resume-last": "Removed resume spelling, matched only to name its replacement.",
     "--resume-": "Removed --resume-<id> spellings, matched only to name the replacement.",
     "--upgrade-relaunch": "The internal word fx upgrade passes when it restarts fx into the new version.",
+    "--control-key-fd": "Detected before any parser runs, as the first step of main, so fx turns non-dumpable before it reads the key; the launch parser reads its value.",
+    "--control-key-fd=": "Inline form of --control-key-fd, detected the same way.",
     "--id": "Removed fx session resume --id spelling, matched only to name its replacement.",
     "--golden": "Maps a missing-value failure onto fx replay's own error.",
     "-p": "Other agents' one-shot flag. fx doesn't accept it; it is matched only to point to fx ask.",

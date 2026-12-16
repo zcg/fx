@@ -22,8 +22,10 @@ const oauth_transport = @import("../auth/oauth_transport.zig");
 const pending_revocation = @import("../auth/pending_revocation.zig");
 const slack = @import("slack.zig");
 const login_words = @import("login_words.zig");
+const status_words = @import("status_words.zig");
+const menu = @import("menu.zig");
 const runtime_mod = @import("runtime.zig");
-const mcp = @import("../../mcp/mcp.zig");
+const owner_client = @import("owner_client.zig");
 const mcp_call_client = @import("mcp_call_client.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const login_flow = @import("../auth/login_flow.zig");
@@ -337,7 +339,7 @@ const JsonOut = struct {
 };
 
 const overview = [_][2][]const u8{
-    .{ "list", "configured servers; never connects" },
+    .{ "list", "configured servers; starts none" },
     .{ "show NAME", "connect to NAME: status, version, tools" },
     .{ "add NAME URL", "add an HTTP server" },
     .{ "add NAME -- CMD [ARGS...]", "add a stdio server" },
@@ -440,7 +442,9 @@ pub const Context = struct {
     /// Whether fx's own agent runs the verb (`AI_AGENT=fx`, read by the caller). It may not approve a project server:
     /// trust comes only from the person.
     agent_is_fx: bool,
-    /// Ends a `show` still connecting, such as when fx quits.
+    /// Ends a verb's wait on its server, such as when fx quits or the CLI's
+    /// terminal hangs up: a `show` or an `add` still connecting, and a
+    /// `logout` that waits for its revocation, which then stays kept.
     cancel: ?*const std.atomic.Value(bool) = null,
     /// How a `login` or an `add` sends the sign-outs that earlier logouts
     /// kept (`kept_sign_outs.zig`) before it signs in, as `fx login` does,
@@ -450,28 +454,143 @@ pub const Context = struct {
     kept_sign_outs: ?KeptSignOutRetry = null,
 };
 
+/// Asks whether the CLI's terminal hung up. The check may look at the
+/// terminal itself and record what it saw, so its context is mutable.
+const HangUpProbe = struct {
+    context: *anyopaque,
+    check: *const fn (context: *anyopaque) bool,
+};
+
 const KeptSignOutRetry = struct {
     transport: oauth_transport.Provider,
     /// Runs before the first revocation goes out.
     notice: ?auth_oauth.BeforeRevocation = null,
+    /// The CLI's terminal hang-up, which also cancels `transport`'s requests.
+    /// Once it reports one, the verb ends quietly after the retry.
+    hung_up: ?HangUpProbe = null,
 
     /// Sends those of the logins saved under `home`; one that fails stays
     /// kept for the next retry, and nothing is said, since the logout that
     /// kept it already did. Sign-outs fx dropped before it could revoke them
-    /// get one line on `err`.
-    fn run(retry: ?KeptSignOutRetry, alloc: Allocator, home: []const u8, err: *Writer) void {
+    /// get one line on `err`. A hang-up says nothing and ends the verb
+    /// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    fn run(retry: ?KeptSignOutRetry, alloc: Allocator, home: []const u8, err: *Writer) error{TerminalHungUp}!void {
         const r = retry orelse return;
         const outcome = kept_sign_outs.retry(alloc, home, r.transport, r.notice);
         if (outcome.revoked != 0 or outcome.failed or outcome.dropped != 0) {
             debug_trace.logf("mcp", "MCP kept sign-outs retried revoked={d} failed={} dropped={d}", .{ outcome.revoked, outcome.failed, outcome.dropped });
         }
-        if (outcome.dropped == 0) return;
-        const notice: pending_revocation.DroppedNotice = .{ .count = outcome.dropped, .provider = "MCP" };
-        err.print("fx: {f}\n", .{notice}) catch |write_err| {
-            debug_trace.logf("mcp", "dropped MCP kept sign-outs not reported count={d} err={s}", .{ outcome.dropped, @errorName(write_err) });
+        tellDropped(r.hung_up, outcome.dropped, err) catch {
+            // Nobody heard of the dropped count, so it stays in the store for
+            // the next retry to tell. With none, the store is not looked for.
+            // Only a hang-up ends the verb; a line that failed on a live
+            // terminal leaves it to go on.
+            kept_sign_outs.endDropped(alloc, home, outcome, .not_told);
+            if (hungUp(r.hung_up)) return error.TerminalHungUp;
+            return;
         };
+        kept_sign_outs.endDropped(alloc, home, outcome, .told);
+    }
+
+    fn hungUp(hung_up: ?HangUpProbe) bool {
+        const probe = hung_up orelse return false;
+        return probe.check(probe.context);
+    }
+
+    /// Tells `err` how many MCP sign-outs fx dropped before it could revoke
+    /// them, and flushes it here, so a line that never reached the terminal
+    /// is known before the count leaves the store. Fails when the terminal hung
+    /// up, or when the line could not be written or flushed. The CLI's `err`
+    /// empties its buffer before it writes, so a failed line is never written
+    /// later, and the stream takes the verb's next line as before. It also
+    /// drops a line without an error once the probe would see the hang-up,
+    /// and the probe never forgets one, so the line reached the terminal only
+    /// when the probe still sees none after the flush. A hang-up just after a
+    /// line that did reach it counts as not told too: the next retry tells it
+    /// again, which is better than never.
+    fn tellDropped(hung_up: ?HangUpProbe, dropped: u32, err: *Writer) error{NotTold}!void {
+        if (hungUp(hung_up)) return error.NotTold;
+        if (dropped == 0) return;
+        const notice: pending_revocation.DroppedNotice = .{ .count = dropped, .provider = "MCP" };
+        err.print("fx: {f}\n", .{notice}) catch |write_err| return notTold(dropped, write_err);
+        err.flush() catch |write_err| return notTold(dropped, write_err);
+        if (hungUp(hung_up)) return notTold(dropped, error.TerminalHungUp);
+    }
+
+    fn notTold(dropped: u32, write_err: anyerror) error{NotTold} {
+        debug_trace.logf("mcp", "dropped MCP kept sign-outs not reported, kept for the next retry count={d} err={s}", .{ dropped, @errorName(write_err) });
+        return error.NotTold;
     }
 };
+
+const TestHangUp = struct {
+    gone: bool,
+
+    fn probe(self: *TestHangUp) HangUpProbe {
+        return .{ .context = self, .check = check };
+    }
+
+    fn check(context: *anyopaque) bool {
+        const self: *TestHangUp = @ptrCast(@alignCast(context));
+        return self.gone;
+    }
+};
+
+/// A stream that takes a line into its buffer and fails when it is flushed,
+/// as the CLI's stderr does on a terminal that closed.
+fn failAtFlush(_: *Writer, _: []const []const u8, _: usize) Writer.Error!usize {
+    return error.WriteFailed;
+}
+
+test "the dropped MCP sign-outs are told and flushed on a working terminal, and kept back when they cannot be" {
+    const line = "fx: 3 earlier MCP sign-outs were dropped before fx could revoke them; they may stay active until they expire.\n";
+    var live: TestHangUp = .{ .gone = false };
+    var buffer: [256]u8 = undefined;
+    var told: Writer = .fixed(&buffer);
+    try KeptSignOutRetry.tellDropped(live.probe(), 3, &told);
+    try testing.expectEqualStrings(line, told.buffered());
+    // Nothing dropped: nothing to tell, and no probe set: no hang-up to see.
+    try KeptSignOutRetry.tellDropped(null, 0, &told);
+    try testing.expectEqualStrings(line, told.buffered());
+
+    // The line fits the buffer, but its flush fails.
+    var held: [256]u8 = undefined;
+    var closed: Writer = .{ .vtable = &.{ .drain = failAtFlush }, .buffer = &held };
+    try testing.expectError(error.NotTold, KeptSignOutRetry.tellDropped(live.probe(), 3, &closed));
+
+    // The terminal hung up: nothing is written, even with nothing dropped.
+    var gone: TestHangUp = .{ .gone = true };
+    var unused_buffer: [256]u8 = undefined;
+    var unused: Writer = .fixed(&unused_buffer);
+    try testing.expectError(error.NotTold, KeptSignOutRetry.tellDropped(gone.probe(), 3, &unused));
+    try testing.expectError(error.NotTold, KeptSignOutRetry.tellDropped(gone.probe(), 0, &unused));
+    try testing.expectEqual(@as(usize, 0), unused.buffered().len);
+}
+
+/// A stream whose terminal hangs up as the line is flushed, after the probe
+/// looked, and that then drops the line without an error, as the CLI's stderr
+/// does once its stdout watch sees the hang-up (`DepsWriter.quiet_after_watch`).
+const HangUpAtFlush = struct {
+    terminal: *TestHangUp,
+    interface: Writer,
+
+    fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        const self: *HangUpAtFlush = @alignCast(@fieldParentPtr("interface", w));
+        self.terminal.gone = true;
+        w.end = 0;
+        var dropped: usize = 0;
+        for (data[0 .. data.len - 1]) |d| dropped += d.len;
+        return dropped + data[data.len - 1].len * splat;
+    }
+};
+
+test "a dropped MCP sign-outs line that a hang-up drops at its flush is not told, so its count stays" {
+    var terminal: TestHangUp = .{ .gone = false };
+    var buffer: [256]u8 = undefined;
+    var stream: HangUpAtFlush = .{ .terminal = &terminal, .interface = .{ .vtable = &.{ .drain = HangUpAtFlush.drain }, .buffer = &buffer } };
+    try testing.expectError(error.NotTold, KeptSignOutRetry.tellDropped(terminal.probe(), 3, &stream.interface));
+    try testing.expect(terminal.gone);
+}
 
 /// Runs `fx mcp ARGS` or `/mcp ARGS` and returns the exit code: 0 for
 /// success, 1 for a failure, 2 for a usage mistake. `call` has more; see
@@ -582,6 +701,7 @@ fn runParsed(c: Context, arena: Allocator, args: []const []const u8) !u8 {
 const not_plain_words = "isn't a plain file; replace it with one";
 const link_loop_words = "is a link that loops or passes through too many links; replace it with a plain file";
 const too_large_words = std.fmt.comptimePrint("is over {d} MB, the most fx reads; make it smaller", .{config_file.max_read_bytes / (1024 * 1024)});
+const too_large_after_words = std.fmt.comptimePrint("written back, it would be over {d} MB, the most fx reads; make it smaller by hand first", .{config_file.max_read_bytes / (1024 * 1024)});
 const too_deep_words = std.fmt.comptimePrint("is nested more than {d} levels deep; flatten it by hand first", .{json_depth.max_depth});
 
 /// Why a write to `path` failed; a link says what it points to.
@@ -616,6 +736,7 @@ fn refusalWords(arena: Allocator, refusal: config_file.Refusal) ![]const u8 {
             const words = try project_config.misspelledWords(arena, misspelled);
             return fmt_rt.allocPrint(arena, "{s}, and run the command again", .{words});
         },
+        .too_large => return too_large_after_words,
     }
 }
 
@@ -624,6 +745,7 @@ fn refusalToken(refusal: config_file.Refusal) []const u8 {
     return switch (refusal) {
         .entry => |problem| @tagName(problem),
         .misspelled => "misspelled_key",
+        .too_large => "too_large",
     };
 }
 
@@ -707,8 +829,9 @@ fn list(c: Context, arena: Allocator, json: bool) !u8 {
     defer if (host) |h| c.hosts.release(c.hosts.context, h);
     // A login another fx saved since counts before statuses are read.
     if (host) |h| h.runtime.pickUpLogins() catch |err| debug_trace.logf("mcp", "MCP saved logins not checked err={s}", .{@errorName(err)});
-    const statuses = if (host) |h| try h.runtime.statuses(arena) else &.{};
-    if (host) |h| try writeNotes(c, h);
+    const statuses: []Status = if (host) |h| try h.runtime.statuses(arena) else try arena.alloc(Status, 0);
+    if (host) |h| if (h.runtime.shareHome()) |share_home| peekOwner(arena, share_home, statuses, c.surface);
+    if (host) |h| try writeNotes(c, arena, h);
     const p = try paths(c, arena);
     if (json) {
         try writeListJson(c.out, arena, statuses, p);
@@ -722,83 +845,95 @@ fn list(c: Context, arena: Allocator, json: bool) !u8 {
     return 0;
 }
 
-/// The status in words, as `list` and `show` say it. An idle server that holds a saved login says "saved login":
-/// nothing has asked its server to take that login, so it is not "signed in".
-pub fn statusText(arena: Allocator, s: Status) Allocator.Error![]const u8 {
-    return switch (s.state) {
-        .disabled => "disabled",
-        .waiting_for_approval => "waiting for approval",
-        .rejected => "rejected",
-        .unsupported => "not supported",
-        .missing_env => try fmt_rt.allocPrint(arena, "needs ${s}", .{s.missing orelse "a variable"}),
-        .invalid_env => try fmt_rt.allocPrint(arena, "can't use ${s}", .{s.missing orelse "a variable"}),
-        else => if (s.needs_login) "needs login" else switch (s.state) {
-            .ready => if (s.tools_error == null)
-                try fmt_rt.allocPrint(arena, "ready, {d} tool{s}", .{ s.tools, if (s.tools == 1) "" else "s" })
-            else if (s.tools == 0)
-                try fmt_rt.allocPrint(arena, "ready, {s}", .{faultText(s, .tool_list, .whole)})
-            else
-                try fmt_rt.allocPrint(arena, "ready, {d} tool{s}, {s}", .{ s.tools, if (s.tools == 1) "" else "s", faultText(s, .newer_list, .whole) }),
-            .connecting => "connecting",
-            .retrying => "retrying",
-            .failed => "failed",
-            .idle => if (s.signed_in) "saved login" else "not started",
-            else => unreachable,
-        },
+/// How long `list` asks the shared owner what it runs before it shows what
+/// the session knows.
+const owner_peek_ms: u32 = 500;
+
+/// Puts what the shared owner of this build runs over each shared row that
+/// takes it (`takesPeek`), so `list` says what the owner knows. It starts and
+/// registers nothing (`owner_client.peek`); with no owner, or no answer in
+/// time, the rows stay.
+fn peekOwner(arena: Allocator, share_home: []const u8, statuses: []Status, surface: Surface) void {
+    var keys: std.ArrayList(@FieldType(owner_client.Peeked, "key")) = .empty;
+    for (statuses) |s| if (s.share_key) |key| if (takesPeek(surface, s)) keys.append(arena, key) catch return;
+    if (keys.items.len == 0) return;
+    const answers = owner_client.peek(io_mod.getIo(), arena, share_home, keys.items, owner_peek_ms) catch |err| {
+        debug_trace.logf("mcp", "MCP owner not asked what it runs reason={s}", .{@errorName(err)});
+        return;
     };
+    putPeeked(statuses, answers, surface);
 }
 
-/// The status as the `/mcp` menu and its completions say it: how a server runs. A saved login is no part of that,
-/// so an idle server says "not started" whether or not it holds one. `statusText` is what `list` and `show` say.
-pub fn runStatusText(arena: Allocator, s: Status) Allocator.Error![]const u8 {
-    var running = s;
-    running.signed_in = false;
-    return statusText(arena, running);
+/// Whether a shared row shows the owner's answer. `fx mcp list` runs in a
+/// process that knows only what the owner says, so each row does. A
+/// session's `/mcp list` keeps a row it knows: its tool count is the list fx
+/// checked itself, which can leave out tools the owner's engine kept, as
+/// `/mcp` shows it. Only a row the session knows nothing of yet takes the
+/// owner's.
+fn takesPeek(surface: Surface, s: Status) bool {
+    return surface == .cli or (s.state == .idle and !s.tools_known);
 }
 
-/// What a refused tool list is called, by the kind of answer, behind `subject`: "refused", or, for a status that says
-/// the server can't answer now (`mcp.tools.temporary_statuses`), "unavailable (HTTP n)", or in fewer words
-/// "unavailable (n)" and "unavailable". The words of every place that says a list's refusal come from here, spelled
-/// out at compile time.
-fn faultText(s: Status, comptime subject: enum { none, tool_list, newer_list }, comptime form: enum { whole, number, bare }) []const u8 {
-    const lead = switch (subject) {
-        .none => "",
-        .tool_list => "tool list ",
-        .newer_list => "newer list ",
+/// Each row the owner holds that takes its answer (`takesPeek`) takes the
+/// owner's phase and tool count.
+fn putPeeked(statuses: []Status, answers: []const owner_client.Peeked, surface: Surface) void {
+    for (answers) |answer| {
+        if (!answer.held) continue;
+        for (statuses) |*s| {
+            if (!takesPeek(surface, s.*)) continue;
+            const key = s.share_key orelse continue;
+            if (!std.mem.eql(u8, &key, &answer.key)) continue;
+            s.state = runtime_mod.State.ofPhase(answer.phase);
+            s.tools = answer.tools;
+            s.tools_known = answer.tools_known;
+        }
+    }
+}
+
+test "list shows the owner's phase and tools for each row it holds, and leaves the others" {
+    const held: @FieldType(owner_client.Peeked, "key") = @splat('a');
+    const free: @FieldType(owner_client.Peeked, "key") = @splat('b');
+    var statuses = [_]Status{
+        .{ .name = "ready-there", .source = .profile, .transport = .stdio, .state = .idle, .share_key = held },
+        .{ .name = "not-held", .source = .profile, .transport = .stdio, .state = .idle, .share_key = free },
+        .{ .name = "local", .source = .profile, .transport = .stdio, .state = .ready, .tools = 4, .tools_known = true },
     };
-    if (s.tools_unavailable == 0) return lead ++ "refused";
-    inline for (mcp.tools.temporary_statuses) |status| {
-        if (s.tools_unavailable == status) return lead ++ switch (form) {
-            .whole => std.fmt.comptimePrint("unavailable (HTTP {d})", .{status}),
-            .number => std.fmt.comptimePrint("unavailable ({d})", .{status}),
-            .bare => "unavailable",
-        };
-    }
-    return lead ++ "unavailable";
+    putPeeked(&statuses, &.{
+        .{ .id = 1, .key = held, .held = true, .phase = .ready, .tools = 3, .tools_known = true },
+        .{ .id = 1, .key = free, .held = false },
+    }, .cli);
+    try std.testing.expectEqual(runtime_mod.State.ready, statuses[0].state);
+    try std.testing.expectEqual(@as(usize, 3), statuses[0].tools);
+    try std.testing.expect(statuses[0].tools_known);
+    try std.testing.expectEqual(runtime_mod.State.idle, statuses[1].state);
+    try std.testing.expect(!statuses[1].tools_known);
+    try std.testing.expectEqual(runtime_mod.State.ready, statuses[2].state);
+    try std.testing.expectEqual(@as(usize, 4), statuses[2].tools);
 }
 
-/// The status of a refused-list row for a place `width` columns wide: all of it, else the longest of the same facts
-/// in fewer words that fits (`tool list refused`, `list refused`, `refused`; `unavailable (HTTP 503)`, `unavailable`),
-/// so a cut never takes the word that says it. The shortest is returned when none fits.
-pub fn statusThatFits(arena: Allocator, s: Status, width: usize) Allocator.Error![]const u8 {
-    const whole = try runStatusText(arena, s);
-    if (s.tools_error == null or whole.len <= width) return whole;
-    var forms: [4][]const u8 = undefined;
-    var n: usize = 0;
-    forms[n] = if (s.tools == 0) faultText(s, .tool_list, .whole) else faultText(s, .newer_list, .whole);
-    n += 1;
-    if (s.tools_unavailable == 0) {
-        forms[n] = "list refused";
-        forms[n + 1] = "refused";
-        n += 2;
-    } else {
-        forms[n] = faultText(s, .none, .whole);
-        forms[n + 1] = faultText(s, .none, .number);
-        forms[n + 2] = faultText(s, .none, .bare);
-        n += 3;
-    }
-    for (forms[0..n]) |form| if (form.len <= width) return form;
-    return forms[n - 1];
+test "a session's /mcp list keeps the tool count it checked itself, and takes the owner's only for a row it knows nothing of" {
+    const checked: @FieldType(owner_client.Peeked, "key") = @splat('a');
+    const unknown: @FieldType(owner_client.Peeked, "key") = @splat('b');
+    const answers = [_]owner_client.Peeked{
+        .{ .id = 1, .key = checked, .held = true, .phase = .ready, .tools = 3, .tools_known = true },
+        .{ .id = 1, .key = unknown, .held = true, .phase = .ready, .tools = 5, .tools_known = true },
+    };
+    // fx's own check left one of the owner's 3 tools out of this session's list.
+    const rows = [_]Status{
+        .{ .name = "checked", .source = .profile, .transport = .stdio, .state = .ready, .tools = 2, .tools_known = true, .share_key = checked },
+        .{ .name = "unknown", .source = .profile, .transport = .stdio, .state = .idle, .share_key = unknown },
+    };
+    var in_session = rows;
+    putPeeked(&in_session, &answers, .shell);
+    try std.testing.expectEqual(@as(usize, 2), in_session[0].tools);
+    try std.testing.expectEqual(runtime_mod.State.ready, in_session[1].state);
+    try std.testing.expectEqual(@as(usize, 5), in_session[1].tools);
+    try std.testing.expect(in_session[1].tools_known);
+
+    var in_terminal = rows;
+    putPeeked(&in_terminal, &answers, .cli);
+    try std.testing.expectEqual(@as(usize, 3), in_terminal[0].tools);
+    try std.testing.expectEqual(@as(usize, 5), in_terminal[1].tools);
 }
 
 /// Why fx left tools out of a server's list, in words: the one reason they share, or that there is more than one.
@@ -824,32 +959,12 @@ fn writeListRefusal(w: *Writer, s: Status) !void {
     try fmt_rt.print(w, "  tool list  newer list {s}: {s}. fx still uses the older list of {d} tool{s}.\n", .{ kind, why, s.tools, if (s.tools == 1) "" else "s" });
 }
 
-/// The `status` word of `list --json` and `show --json`, which `fx doctor` reads from each check child (`src/core/cli/doctor_probes.zig`).
-pub fn statusToken(s: Status) []const u8 {
-    return switch (s.state) {
-        .disabled => "disabled",
-        .waiting_for_approval => "waiting_for_approval",
-        .rejected => "rejected",
-        .unsupported => "not_supported",
-        .missing_env => "missing_env",
-        .invalid_env => "invalid_env",
-        else => if (s.needs_login) "needs_login" else switch (s.state) {
-            .ready => "ready",
-            .connecting => "connecting",
-            .retrying => "retrying",
-            .failed => "failed",
-            .idle => if (s.signed_in) "saved_login" else "not_started",
-            else => unreachable,
-        },
-    };
-}
-
 fn writeList(w: *Writer, arena: Allocator, statuses: []const Status) !void {
     const headers = [_][]const u8{ "NAME", "SOURCE", "TRANSPORT", "STATUS" };
     const rows = try arena.alloc([4][]const u8, statuses.len);
     var widths: [3]usize = .{ headers[0].len, headers[1].len, headers[2].len };
     for (statuses, rows) |s, *row| {
-        row.* = .{ try safe(arena, s.name), try sourceLabel(arena, s), @tagName(s.transport), try statusText(arena, s) };
+        row.* = .{ try safe(arena, s.name), try sourceLabel(arena, s), @tagName(s.transport), try status_words.row(arena, s) };
         for (0..3) |k| widths[k] = @max(widths[k], text_utils.terminalSafeVisibleWidth(row[k]));
     }
     try writeRow(w, headers, widths);
@@ -877,7 +992,7 @@ fn writeListJson(w: *Writer, arena: Allocator, statuses: []const Status, p: Path
         try jw.beginObject();
         try writeStatusFields(&jw, arena, s, p);
         try jw.objectField("tools");
-        try jw.write(if (s.state == .ready) @as(?usize, s.tools) else null);
+        try jw.write(status_words.toolCount(s));
         try jw.endObject();
     }
     try w.writeAll("]}\n");
@@ -897,7 +1012,9 @@ noinline fn writeStatusFields(j: *std.json.Stringify, arena: Allocator, s: Statu
     try j.objectField("transport");
     try j.write(@tagName(s.transport));
     try j.objectField("status");
-    try j.write(statusToken(s));
+    try j.write(status_words.token(s));
+    try j.objectField("login");
+    try j.write(status_words.login(s));
     try j.objectField("error");
     try j.write(s.last_error);
     try j.objectField("tools_error");
@@ -918,11 +1035,8 @@ noinline fn writeStatusFields(j: *std.json.Stringify, arena: Allocator, s: Statu
 }
 
 /// What loading the config skipped, so a server never vanishes without a reason.
-fn writeNotes(c: Context, host: *Host) !void {
-    // A reload on the UI thread may replace them meanwhile.
-    host.notes_mutex.lockUncancelable(host.runtime.io);
-    defer host.notes_mutex.unlock(host.runtime.io);
-    for (host.notes) |note| try fmt_rt.print(c.err, "note: {s}\n", .{note});
+fn writeNotes(c: Context, arena: Allocator, host: *Host) !void {
+    for (try host.notesCopy(arena)) |note| try fmt_rt.print(c.err, "note: {s}\n", .{note});
 }
 
 fn safe(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
@@ -934,9 +1048,10 @@ fn safeLong(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
     return (try text_utils.encodeTerminalSafeInline(arena, raw, login_words.max_failure_bytes)).bytes;
 }
 
-/// A sign-in address is only useful whole, so it isn't shortened.
+/// A sign-in address is only useful whole, so it is cut only past the limit
+/// that every drawn sign-in address has.
 fn safeUrl(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
-    return (try text_utils.encodeTerminalSafeInline(arena, raw, 16 * 1024)).bytes;
+    return (try text_utils.encodeTerminalSafeInline(arena, raw, menu.max_sign_in_text_bytes)).bytes;
 }
 
 fn findStatus(statuses: []const Status, name: []const u8) ?Status {
@@ -947,7 +1062,7 @@ fn findStatus(statuses: []const Status, name: []const u8) ?Status {
 fn show(c: Context, arena: Allocator, name: []const u8, json: bool) !u8 {
     const host = (try c.hosts.get(c.hosts.context, null)) orelse return missingShown(c, arena, name, json);
     defer c.hosts.release(c.hosts.context, host);
-    try writeNotes(c, host);
+    try writeNotes(c, arena, host);
     const server = findServer(host, name) orelse return missingShown(c, arena, name, json);
     const tools: []runtime_mod.Tool = switch (host.runtime.tools(arena, name, c.cancel) catch |err| switch (err) {
         error.Held => runtime_mod.ToolsResult{ .tools = &.{} },
@@ -986,7 +1101,7 @@ fn show(c: Context, arena: Allocator, name: []const u8, json: bool) !u8 {
     } else {
         const w = c.out;
         try fmt_rt.print(w, "{s}\n", .{try safe(arena, name)});
-        try fmt_rt.print(w, "  status     {s}\n", .{try statusText(arena, status)});
+        try fmt_rt.print(w, "  status     {s}\n", .{try status_words.row(arena, status)});
         try writeListRefusal(w, status);
         if (try droppedText(arena, status)) |left_out| try fmt_rt.print(w, "  left out   {s}\n", .{left_out});
         if (status.version) |v| try fmt_rt.print(w, "  version    {s}\n", .{try safe(arena, v)});
@@ -1128,9 +1243,9 @@ fn signInAfterAdd(c: Context, arena: Allocator, name: []const u8) !void {
         try fmt_rt.print(c.out, "{s} needs a login. Sign in with: {s} login {s}\n", .{ name, c.surface.prog(), name });
         return;
     }
-    // A hung-up terminal ends the add before the sign-in message, with no browser (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    // A hung-up terminal ends the add before the sign-in message, with no browser (`tests/tla/drivers/cli_hangup/cli_hangup.test.ts` "fx mcp add of a server that needs a login, with stdin on a hung-up pty, ends quietly, keeps the server, and opens no browser").
     if (c.surface == .cli) try login_flow.failIfTerminalHungUp(io_mod.stdinHandle(), io_mod.stdoutHandle());
-    KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
+    try KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
     try fmt_rt.print(c.out, "{s} needs a login.\n", .{name});
     try c.out.flush();
     const code = (try beginLogin(c, arena, host, server, name, true)) orelse try waitForLogin(c, arena, host, &waiter, true);
@@ -1303,7 +1418,7 @@ fn logout(c: Context, arena: Allocator, name: []const u8) !u8 {
     // in the shell, gives it back, so another fx's retry sends it while the
     // shell stays open.
     const failed_lease: kept_sign_outs.FailedLease = if (c.kept_sign_outs == null) .release else .hold;
-    const done: runtime_mod.Logout = host.runtime.logout(name, failed_lease) catch |err| switch (err) {
+    const done: runtime_mod.Logout = host.runtime.logout(name, failed_lease, c.cancel) catch |err| switch (err) {
         // A held server isn't in the engine; its saved login still goes, and
         // when it can't, nothing changed.
         error.UnknownServer => held: {
@@ -1343,7 +1458,7 @@ fn logout(c: Context, arena: Allocator, name: []const u8) !u8 {
     // The sign-out just kept is leased to this fx, so this retry leaves it
     // and sends only older ones.
     try c.out.flush();
-    KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
+    try KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
     return 0;
 }
 
@@ -1385,7 +1500,7 @@ const Waiter = struct {
                 w.reason = w.gpa.dupe(u8, f.reason) catch null;
                 w.done = false;
             },
-            .needs_login => {},
+            .needs_login, .login_dropped, .tool_left_out => {},
             .not_saved => |n| if (std.mem.eql(u8, n.server, w.name) and w.not_saved == null) {
                 w.not_saved = w.gpa.dupe(u8, n.reason) catch null;
             },
@@ -1417,9 +1532,13 @@ fn login(c: Context, arena: Allocator, name: []const u8, browser: bool) !u8 {
         try fmt_rt.print(c.err, "{s} runs a command, so it has no login.\n", .{try safe(arena, name)});
         return 1;
     }
-    // A hung-up terminal ends the login before `beginLogin` binds its port or writes an address, with or without a browser (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    // A hung-up terminal ends the login before `beginLogin` binds its port or writes an address, with or
+    // without a browser (`tests/tla/drivers/cli_hangup/cli_hangup.test.ts` "fx mcp login --no-browser with
+    // stdin on a hung-up pty prints no address and ends quietly", and "fx mcp login --no-browser with stdin
+    // on a hung-up pty and its callback port in use ends quietly with 129", where a bind would have
+    // reported `CallbackPortInUse`).
     if (c.surface == .cli) try login_flow.failIfTerminalHungUp(io_mod.stdinHandle(), io_mod.stdoutHandle());
-    KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
+    try KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
     if (try beginLogin(c, arena, host, server, name, open)) |code| return code;
     // The shell's host reports the address and the outcome in the transcript.
     if (c.surface == .shell) return 0;
@@ -1429,10 +1548,10 @@ fn login(c: Context, arena: Allocator, name: []const u8, browser: bool) !u8 {
 /// Starts signing in to `server`. Null once it has started; else the exit
 /// code, having said why it couldn't.
 fn beginLogin(c: Context, arena: Allocator, host: *Host, server: @import("config.zig").Server, name: []const u8, open: bool) !?u8 {
-    host.runtime.login(name, open) catch |err| switch (err) {
+    host.runtime.login(name, open, null) catch |err| switch (err) {
         error.Held => {
             const status = findStatus(try host.runtime.statuses(arena), name) orelse return try missing(c, arena, name);
-            try fmt_rt.print(c.err, "{s} is {s}", .{ try safe(arena, name), try statusText(arena, status) });
+            try fmt_rt.print(c.err, "{s} is {s}", .{ try safe(arena, name), try status_words.row(arena, status) });
             if (status.state == .waiting_for_approval) try fmt_rt.print(c.err, ": {s} approve {s}", .{ c.surface.prog(), try safe(arena, name) });
             try c.err.writeAll(".\n");
             return 1;
@@ -1488,7 +1607,7 @@ fn waitForLogin(c: Context, arena: Allocator, host: *Host, waiter: *Waiter, open
                     try fmt_rt.print(c.out, "Signed in to {s}, but fx couldn't check the login with it.\n", .{try safe(arena, name)});
                 } else try fmt_rt.print(c.out, "Signed in to {s}.\n", .{try safe(arena, name)});
                 try c.out.flush();
-                KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
+                try KeptSignOutRetry.run(c.kept_sign_outs, c.gpa, c.home, c.err);
                 return 0;
             }
             try fmt_rt.print(c.err, "Couldn't sign in to {s}: {s}.\n", .{ try safe(arena, name), try safeLong(arena, waiter.reason orelse "the server refused") });
@@ -1804,41 +1923,6 @@ test "parse turns mistakes into usage, and old verbs into pointers" {
     try testing.expectEqualStrings("'nope' isn't a /mcp command.", (try parse(a, .shell, &.{"nope"})).usage.message);
 }
 
-test "status words: an idle server says a saved login only when it holds one, held states first" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    const base: Status = .{ .name = "x", .source = .profile, .transport = .http, .state = .idle };
-    var s = base;
-    try testing.expectEqualStrings("not started", try statusText(a, s));
-    s.signed_in = true;
-    try testing.expectEqualStrings("saved login", try statusText(a, s));
-    s = base;
-    s.state = .ready;
-    s.tools = 1;
-    try testing.expectEqualStrings("ready, 1 tool", try statusText(a, s));
-    // fx refused the server's newest tool list: a ready server says so, with or without an older list still served.
-    s.tools_error = "a field is written twice";
-    try testing.expectEqualStrings("ready, 1 tool, newer list refused", try statusText(a, s));
-    s.tools = 2;
-    try testing.expectEqualStrings("ready, 2 tools, newer list refused", try statusText(a, s));
-    s.tools = 0;
-    try testing.expectEqualStrings("ready, tool list refused", try statusText(a, s));
-    try testing.expectEqualStrings("ready", statusToken(s));
-    s.tools_error = null;
-    s.tools = 1;
-    s.needs_login = true;
-    try testing.expectEqualStrings("needs login", try statusText(a, s));
-    try testing.expectEqualStrings("needs_login", statusToken(s));
-    s = base;
-    s.state = .missing_env;
-    s.missing = "TOKEN";
-    s.needs_login = true;
-    try testing.expectEqualStrings("needs $TOKEN", try statusText(a, s));
-    s.state = .waiting_for_approval;
-    try testing.expectEqualStrings("waiting for approval", try statusText(a, s));
-}
-
 test "fx mcp add help names the profile folder that FX_HOME can move" {
     const alloc = std.testing.allocator;
     var out: Writer.Allocating = .init(alloc);
@@ -1926,7 +2010,7 @@ test "list lines up its columns and keeps hostile names inert" {
     try writeList(&out.writer, a, &statuses);
     try testing.expectEqualStrings(
         \\NAME      SOURCE          TRANSPORT  STATUS
-        \\context7  ~/.fx/mcp.json  http       ready, 2 tools
+        \\context7  ~/.fx/mcp.json  http       ready · 2 tools
         \\x\x1b[2J  .mcp.json       stdio      waiting for approval
         \\
     , out.written());
@@ -1934,7 +2018,7 @@ test "list lines up its columns and keeps hostile names inert" {
     var json: Writer.Allocating = .init(a);
     try writeListJson(&json.writer, a, statuses[0..1], .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json" });
     try testing.expectEqualStrings(
-        \\{"kind":"mcp_list","servers":[{"name":"context7","source":"profile","file":"/h/.fx/mcp.json","transport":"http","status":"ready","error":null,"tools":2}]}
+        \\{"kind":"mcp_list","servers":[{"name":"context7","source":"profile","file":"/h/.fx/mcp.json","transport":"http","status":"ready","login":null,"error":null,"tools_error":null,"tools_left_out":null,"tools":2}]}
         \\
     , json.written());
 }
@@ -1953,9 +2037,9 @@ test "a refused tool list shows in the status, the JSON and a line of show, and 
     try writeList(&out.writer, a, &statuses);
     try testing.expectEqualStrings(
         \\NAME   SOURCE          TRANSPORT  STATUS
-        \\none   ~/.fx/mcp.json  stdio      ready, tool list refused
-        \\older  ~/.fx/mcp.json  stdio      ready, 3 tools, newer list refused
-        \\fine   ~/.fx/mcp.json  stdio      ready, 3 tools
+        \\none   ~/.fx/mcp.json  stdio      ready · tool list refused
+        \\older  ~/.fx/mcp.json  stdio      ready · 3 tools · newer list refused
+        \\fine   ~/.fx/mcp.json  stdio      ready · 3 tools
         \\
     , out.written());
 
@@ -1963,7 +2047,7 @@ test "a refused tool list shows in the status, the JSON and a line of show, and 
     var json: Writer.Allocating = .init(a);
     try writeListJson(&json.writer, a, statuses[0..2], .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json" });
     try testing.expectEqualStrings(
-        \\{"servers":[{"name":"none","source":"profile","file":"/h/.fx/mcp.json","transport":"stdio","status":"ready","error":null,"tools_error":"\"tools\" is not a list","tools_left_out":null,"tools":0},{"name":"older","source":"profile","file":"/h/.fx/mcp.json","transport":"stdio","status":"ready","error":null,"tools_error":"\"tools\" is not a list","tools_left_out":null,"tools":3}]}
+        \\{"servers":[{"name":"none","source":"profile","file":"/h/.fx/mcp.json","transport":"stdio","status":"ready","login":null,"error":null,"tools_error":"\"tools\" is not a list","tools_left_out":null,"tools":0},{"name":"older","source":"profile","file":"/h/.fx/mcp.json","transport":"stdio","status":"ready","login":null,"error":null,"tools_error":"\"tools\" is not a list","tools_left_out":null,"tools":3}]}
         \\
     , json.written());
 
@@ -1976,7 +2060,7 @@ test "a refused tool list shows in the status, the JSON and a line of show, and 
     , lines.written());
 }
 
-test "a tool list answered with a temporary status is unavailable, in the status, the show line and every narrower form" {
+test "a tool list answered with a temporary status is unavailable in the show line" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -1987,13 +2071,6 @@ test "a tool list answered with a temporary status is unavailable, in the status
     var refused = none;
     refused.tools_error = "the server answered the list with HTTP 403";
     refused.tools_unavailable = 0;
-    var older_refused = refused;
-    older_refused.tools = 3;
-
-    try testing.expectEqualStrings("ready, tool list unavailable (HTTP 503)", try statusText(a, none));
-    try testing.expectEqualStrings("ready, 3 tools, newer list unavailable (HTTP 503)", try statusText(a, older));
-    try testing.expectEqualStrings("ready, tool list refused", try statusText(a, refused));
-    try testing.expectEqualStrings("ready", statusToken(none));
 
     var lines: Writer.Allocating = .init(a);
     for ([_]Status{ none, older, refused }) |s| try writeListRefusal(&lines.writer, s);
@@ -2003,23 +2080,6 @@ test "a tool list answered with a temporary status is unavailable, in the status
         \\  tool list  refused: the server answered the list with HTTP 403
         \\
     , lines.written());
-
-    // The status in a place `width` columns wide: all of it, else the longest fewer words that fit.
-    const cases = [_]struct { s: Status, width: usize, want: []const u8 }{
-        .{ .s = none, .width = 80, .want = "ready, tool list unavailable (HTTP 503)" },
-        .{ .s = none, .width = 38, .want = "tool list unavailable (HTTP 503)" },
-        .{ .s = none, .width = 31, .want = "unavailable (HTTP 503)" },
-        .{ .s = none, .width = 21, .want = "unavailable (503)" },
-        .{ .s = none, .width = 16, .want = "unavailable" },
-        .{ .s = none, .width = 5, .want = "unavailable" },
-        .{ .s = older, .width = 40, .want = "newer list unavailable (HTTP 503)" },
-        .{ .s = refused, .width = 24, .want = "ready, tool list refused" },
-        .{ .s = refused, .width = 23, .want = "tool list refused" },
-        .{ .s = refused, .width = 16, .want = "list refused" },
-        .{ .s = refused, .width = 11, .want = "refused" },
-        .{ .s = older_refused, .width = 20, .want = "newer list refused" },
-    };
-    for (cases) |case| try testing.expectEqualStrings(case.want, try statusThatFits(a, case.s, case.width));
 }
 
 test "a name that only a misspelled key holds gets a line with the key and the fix, and no other name does" {
@@ -2095,65 +2155,6 @@ test "an MCP file fx can't read gets fx's words, and only mcp.json's own errors 
     try testing.expectEqualStrings("an MCP config file is over 1 MB, the most fx reads; make it smaller", describe(error.StreamTooLong));
     try testing.expectEqualStrings("it is a link that loops or passes through too many links; replace it with a plain file", try whyNot(a, error.SymLinkLoop, "/example/.mcp.json"));
     try testing.expectEqualStrings("it is over 1 MB, the most fx reads; make it smaller", try whyNot(a, error.StreamTooLong, "/example/.mcp.json"));
-}
-
-test "a saved login is said by an idle server only, in words and in JSON, and a connected one says it is ready" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    const base: Status = .{ .name = "x", .source = .profile, .transport = .http, .state = .idle };
-    try testing.expectEqualStrings("not started", try statusText(a, base));
-    try testing.expectEqualStrings("not_started", statusToken(base));
-    var saved = base;
-    saved.signed_in = true;
-    try testing.expectEqualStrings("saved login", try statusText(a, saved));
-    try testing.expectEqualStrings("saved_login", statusToken(saved));
-    // A server fx connected and that accepted the login is ready; it is not "saved login".
-    var connected = saved;
-    connected.state = .ready;
-    connected.tools = 2;
-    try testing.expectEqualStrings("ready, 2 tools", try statusText(a, connected));
-    try testing.expectEqualStrings("ready", statusToken(connected));
-    // Every other state keeps its own words with a login kept.
-    const others = [_]struct { state: runtime_mod.State, text: []const u8, token: []const u8 }{
-        .{ .state = .connecting, .text = "connecting", .token = "connecting" },
-        .{ .state = .retrying, .text = "retrying", .token = "retrying" },
-        .{ .state = .failed, .text = "failed", .token = "failed" },
-    };
-    for (others) |o| {
-        var s = saved;
-        s.state = o.state;
-        try testing.expectEqualStrings(o.text, try statusText(a, s));
-        try testing.expectEqualStrings(o.token, statusToken(s));
-    }
-    // A login the server refused is not a saved one, whatever the flag says.
-    var refused = saved;
-    refused.needs_login = true;
-    try testing.expectEqualStrings("needs login", try statusText(a, refused));
-    try testing.expectEqualStrings("needs_login", statusToken(refused));
-}
-
-test "the menu's words for a status are the list's, except that an idle server never says it holds a login" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    var s: Status = .{ .name = "x", .source = .profile, .transport = .http, .state = .idle, .signed_in = true };
-    try testing.expectEqualStrings("saved login", try statusText(a, s));
-    try testing.expectEqualStrings("not started", try runStatusText(a, s));
-    const states = [_]runtime_mod.State{ .idle, .connecting, .ready, .retrying, .failed, .disabled, .waiting_for_approval, .rejected, .unsupported };
-    for (states) |state| {
-        for ([_]bool{ false, true }) |held| {
-            s.state = state;
-            s.signed_in = held;
-            s.tools = 2;
-            const menu_words = try runStatusText(a, s);
-            if (state == .idle) {
-                try testing.expectEqualStrings("not started", menu_words);
-            } else {
-                try testing.expectEqualStrings(try statusText(a, s), menu_words);
-            }
-        }
-    }
 }
 
 test "tools fx left out are said once, in the same words, by show's line and the JSON, and kept tools say nothing" {
@@ -2244,16 +2245,16 @@ test "golden byte-exact mcp_host verbs usage, JSON, and status formatting" {
     const statuses = [_]Status{
         .{ .name = "srv", .source = .profile, .transport = .http, .state = .ready, .tools = 2, .last_error = "warn" },
         .{ .name = "m1", .source = .mod, .mod_name = "alpha", .transport = .stdio, .state = .idle, .dropped = dropped },
+        .{ .name = "web", .source = .profile, .transport = .http, .state = .idle, .signed_in = true, .tools = 4, .tools_known = true },
     };
     var lj: Writer.Allocating = .init(a);
     try writeListJson(&lj.writer, a, &statuses, .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json", .mods_dir = "/h/.fx/mods" });
     try testing.expectEqualStrings(
-        "{\"servers\":[{\"name\":\"srv\",\"source\":\"profile\",\"file\":\"/h/.fx/mcp.json\",\"transport\":\"http\",\"status\":\"ready\",\"error\":\"warn\",\"tools_error\":null,\"tools_left_out\":null,\"tools\":2},{\"name\":\"m1\",\"source\":\"mod\",\"mod\":\"alpha\",\"file\":\"/h/.fx/mods/alpha/mod.json\",\"transport\":\"stdio\",\"status\":\"not_started\",\"error\":null,\"tools_error\":null,\"tools_left_out\":{\"count\":1,\"reason\":\"a name or schema is missing\"},\"tools\":null}]}\n",
+        "{\"servers\":[{\"name\":\"srv\",\"source\":\"profile\",\"file\":\"/h/.fx/mcp.json\",\"transport\":\"http\",\"status\":\"ready\",\"login\":null,\"error\":\"warn\",\"tools_error\":null,\"tools_left_out\":null,\"tools\":2},{\"name\":\"m1\",\"source\":\"mod\",\"mod\":\"alpha\",\"file\":\"/h/.fx/mods/alpha/mod.json\",\"transport\":\"stdio\",\"status\":\"idle\",\"login\":null,\"error\":null,\"tools_error\":null,\"tools_left_out\":{\"count\":1,\"reason\":\"a name or schema is missing\"},\"tools\":null},{\"name\":\"web\",\"source\":\"profile\",\"file\":\"/h/.fx/mcp.json\",\"transport\":\"http\",\"status\":\"idle\",\"login\":\"saved\",\"error\":null,\"tools_error\":null,\"tools_left_out\":null,\"tools\":4}]}\n",
         lj.written(),
     );
 
-    // 3. statusText, droppedText, writeListRefusal
-    try testing.expectEqualStrings("ready, 2 tools", try statusText(a, statuses[0]));
+    // 3. droppedText, writeListRefusal
     try testing.expectEqualStrings("1 tool: a name or schema is missing", (try droppedText(a, statuses[1])).?);
     var lr: Writer.Allocating = .init(a);
     try writeListRefusal(&lr.writer, .{ .name = "x", .source = .profile, .transport = .http, .state = .ready, .tools = 1, .tools_error = "bad schema" });
@@ -2274,9 +2275,37 @@ test "golden byte-exact mcp_host verbs usage, JSON, and status formatting" {
     }
     var h: u64 = 0xcbf29ce484222325;
     for (u_out.written()) |b| h = (h ^ b) *% 0x100000001b3;
-    try testing.expectEqual(@as(u64, 17025308527658835691), h);
+    try testing.expectEqual(@as(u64, 15268701721315517181), h);
 
     var bad_utf8: Writer.Allocating = .init(a);
     try writeJsonUsage(&bad_utf8.writer, "usage", "fx mcp", "bad\xff");
     try testing.expectEqualStrings("{\"kind\":\"usage\",\"error\":[98,97,100,255],\"code\":\"InvalidLocalSurfaceArgs\"}\n", bad_utf8.written());
+}
+
+test "safeUrl draws a sign-in address whole up to the sign-in limit, then cuts it with ..." {
+    // From #4646's deep review: `fx mcp login` prints the address through
+    // `safeUrl`, which must keep the limit every drawn sign-in address has.
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const max = menu.max_sign_in_text_bytes;
+    try std.testing.expectEqualStrings("", try safeUrl(a, ""));
+
+    const whole = try a.alloc(u8, max);
+    @memset(whole, 'a');
+    try std.testing.expectEqualStrings(whole, try safeUrl(a, whole));
+
+    const longer = try a.alloc(u8, max + 1);
+    @memset(longer, 'a');
+    const cut = try safeUrl(a, longer);
+    try std.testing.expectEqual(max, cut.len);
+    try std.testing.expectEqualStrings(longer[0 .. max - 3], cut[0 .. max - 3]);
+    try std.testing.expect(std.mem.endsWith(u8, cut, "..."));
+
+    // A bidi override and a control byte show as escapes, and the terminal
+    // acts on neither.
+    const hostile = try safeUrl(a, "https://example.com/\u{202e}x\x1b[2J");
+    try std.testing.expect(std.mem.find(u8, hostile, "\u{202e}") == null);
+    try std.testing.expect(std.mem.findScalar(u8, hostile, 0x1b) == null);
+    try std.testing.expect(std.mem.find(u8, hostile, "\\u{202e}") != null);
 }

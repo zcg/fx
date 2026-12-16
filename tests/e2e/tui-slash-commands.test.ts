@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -10,7 +9,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN } from "../evals/eval-helpers";
+import { FX_BIN, HAS_API_KEY } from "../evals/eval-helpers";
 import { closeStatusPanel, lastTranscriptRow, panelSession, readPermissionsPanel, readStatusPanel, showsStatusPanel, waitForStatusPanel } from "./info-panel";
 import {
   FAKE_GATEWAY_MODEL,
@@ -22,6 +21,7 @@ import {
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
+import { execFxSync } from "./fx-spawn";
 
 const TMUX_SKIP = !tmuxAvailable();
 const TIMEOUT = 30_000;
@@ -268,7 +268,7 @@ describe.skipIf(TMUX_SKIP)("tui: no-key slash commands", () => {
       expect(await session!.waitForSessionEnd(5_000)).toBe(true);
       session = null;
 
-      const replay = JSON.parse(execFileSync(FX_BIN, ["replay", tapePath, "--json"], {
+      const replay = JSON.parse(execFxSync(["replay", tapePath, "--json"], {
         encoding: "utf8",
       }));
       expect(replay.frame_count).toBeGreaterThan(0);
@@ -287,7 +287,7 @@ describe.skipIf(TMUX_SKIP)("tui: no-key slash commands", () => {
       const { stderrPath } = await launchShortTerminal("answer");
 
       await session!.sendText("slow question");
-      await session!.waitForText("Thinking", 10_000);
+      await session!.waitForText("Working", 10_000);
       await session!.sendText("/status");
       await waitForStatusPanel(session!, 5_000, (shown) => shown.labels[0] === "Session");
       held.release("FIRST_ANSWER_LINE\n\nSECOND_ANSWER_LINE\n\nTHIRD_ANSWER_LINE");

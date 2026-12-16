@@ -790,6 +790,7 @@ fn prepareNoopFixture(
 }
 
 test "2090_U2: prepared no-op target replaced with FIFO returns stale without hanging" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const builtin = @import("builtin");
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
     const io_mod = @import("../shared/io.zig");
@@ -894,13 +895,13 @@ test "2090_U3: unchanged 0444 file no-op write after reveal-once succeeds with N
     try tmp.dir.writeFile(io_mod.getIo(), .{
         .sub_path = "external/readonly.txt",
         .data = "same\n",
-        .flags = .{ .permissions = .fromMode(0o444) },
+        .flags = .{ .permissions = io_mod.permissionsForMode(0o444) },
     });
     defer {
         if (tmp.dir.openFile(io_mod.getIo(), "external/readonly.txt", .{})) |file| {
             defer file.close(io_mod.getIo());
             // A failed chmod leaves a read-only file that the temp cleanup still deletes, since its folder is writable.
-            file.setPermissions(io_mod.getIo(), .fromMode(0o644)) catch {};
+            file.setPermissions(io_mod.getIo(), io_mod.permissionsForMode(0o644)) catch {};
         } else |_| {}
     }
     const ro_path = try std.Io.Dir.path.join(alloc, &.{ external, "readonly.txt" });

@@ -1103,7 +1103,7 @@ fn removeStaleUsageTemps(io: std.Io, captures: []const u8, now_ms: i64) void {
             capture_store.keepCancel(io, err);
             continue;
         };
-        if (stat.mtime.toMilliseconds() > now_ms - std.time.ms_per_min) continue;
+        if (io_mod.fileAgeMs(now_ms, stat.mtime) < std.time.ms_per_min) continue;
         dir.deleteFile(io, entry.name) catch |err| {
             capture_store.keepCancel(io, err);
             continue;
@@ -1179,6 +1179,20 @@ test "capture retention evicts orphans first, then the longest unused, ties by k
     sort_utils.sort(Candidate, &items, {}, Candidate.before);
     const expected = [_][]const u8{ "d", "c", "a", "b" };
     for (expected, items) |key, item| try std.testing.expectEqualStrings(key, item.key);
+}
+
+test "capture retention takes a usage temp's far time without a panic: far past is removed, far future is kept (R3.1)" {
+    const testing_tmpfs = @import("../shared/testing_tmpfs.zig");
+    const io = std.testing.io;
+    var captures = try testing_tmpfs.TmpfsDir.make(std.testing.allocator, io, "fx-usage-temp-mtime");
+    defer captures.deinit(std.testing.allocator, io);
+    try captures.dir.writeFile(io, .{ .sub_path = "usage.tmp-past", .data = "{" });
+    try captures.dir.writeFile(io, .{ .sub_path = "usage.tmp-future", .data = "{" });
+    try captures.setTimes(io, "usage.tmp-past", testing_tmpfs.far_past_ns);
+    try captures.setTimes(io, "usage.tmp-future", testing_tmpfs.far_future_ns);
+    removeStaleUsageTemps(io, captures.path, std.Io.Timestamp.now(io, .real).toMilliseconds());
+    try std.testing.expectError(error.FileNotFound, captures.dir.access(io, "usage.tmp-past", .{}));
+    try captures.dir.access(io, "usage.tmp-future", .{});
 }
 
 test "capture retention takes no negative or far future time from usage" {
@@ -1461,19 +1475,23 @@ test "capture retention reads back every ref line and usage it accepts on fuzzed
     });
 }
 
-test "every saved input of the capture_retention_parse fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").capture_retention_parse);
+test "every saved input of the capture_retention_parse fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").capture_retention_parse, capture_retention_parse_buffer_bytes);
 }
 
 /// The clock `fuzzParse` reads usage against.
 const fuzz_now_ms: i64 = 1_800_000_000_000;
+
+/// The most bytes of an input that `fuzzParse` reads. A saved input past it
+/// reads as empty.
+const capture_retention_parse_buffer_bytes = 1024;
 
 fn fuzzParse(_: void, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var buffer: [1024]u8 = undefined;
+    var buffer: [capture_retention_parse_buffer_bytes]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
     // An accepted ref line written back the way git lists it reads the same.
     if (capture_store.parseRefLine(bytes)) |parsed| {

@@ -22,8 +22,24 @@ const profile_paths = @import("../shared/profile_paths.zig");
 pub const Experiment = enum {
     /// Installed mods, `fx mod`, and `/mods`.
     mods,
-    /// The Google provider: Google sign-in and Gemini API keys.
-    google,
+    /// Images a tool returned, drawn in the transcript by a terminal that
+    /// takes Kitty graphics (`src/ui/terminal/inline_images.zig`).
+    inline_tool_images,
+    /// What a program that fx's agent starts learns about where it runs:
+    /// `FX_SESSION_ID`, `FX_AGENT`, `FX_PARENT_SESSION_ID`, and `FX_BIN`
+    /// (`src/core/child_env/child_env.zig` `Tell`), and `fx session current`.
+    child_cooperation,
+    /// The commands that fx's agent runs lose the variables whose names look
+    /// like a secret's, but the ones `env_allow` names
+    /// (`src/core/config/env_secrets.zig`).
+    remove_env_secrets,
+    /// Each provider's share of a session's usage, saved beside the session's
+    /// token totals (`src/core/session_usage/session_usage.zig`, D121).
+    provider_usage,
+    /// Live steering v2: a Fast Talker answers a steer while the main agent
+    /// keeps working, with the model and effort `fast_talker` sets
+    /// (`src/core/config/fast_talker.zig`). Off, fx keeps v1.
+    live_steering,
 };
 
 const experiment_count = @typeInfo(Experiment).@"enum".field_names.len;
@@ -36,9 +52,8 @@ var test_answers: [experiment_count]bool = @splat(true);
 /// Whether `experiment` is on for this process.
 pub fn on(experiment: Experiment) bool {
     if (builtin.is_test) return test_answers[@backingInt(experiment)];
-    // libfx has no profile; its host turns Google on by passing the provider
-    // and the key itself.
-    if (comptime build_options.libfx) return experiment == .google;
+    // libfx has no profile, so nothing turns an experiment on there.
+    if (comptime build_options.libfx) return false;
     const slot = &answers[@backingInt(experiment)];
     switch (slot.load(.acquire)) {
         .on => return true,
@@ -108,8 +123,6 @@ fn expectFile(text: []const u8, experiment: Experiment, expected: bool) !void {
 
 test "an experiment is on only when the profile's top level sets it to true" {
     try expectFile("{\"experimental\":{\"mods\":true}}", .mods, true);
-    try expectFile("{\"experimental\":{\"mods\":true}}", .google, false);
-    try expectFile("{\"experimental\":{\"mods\":true,\"google\":true}}", .google, true);
     try expectFile("{\"experimental\":{\"mods\":false}}", .mods, false);
     try expectFile("{\"experimental\":{\"mods\":\"true\"}}", .mods, false);
     try expectFile("{\"experimental\":true}", .mods, false);
@@ -118,8 +131,7 @@ test "an experiment is on only when the profile's top level sets it to true" {
 }
 
 test "a workspace override in the profile can't turn an experiment on" {
-    try expectFile("{\"workspaces\":{\"/w\":{\"experimental\":{\"mods\":true,\"google\":true}}}}", .mods, false);
-    try expectFile("{\"workspaces\":{\"/w\":{\"experimental\":{\"mods\":true,\"google\":true}}}}", .google, false);
+    try expectFile("{\"workspaces\":{\"/w\":{\"experimental\":{\"mods\":true}}}}", .mods, false);
 }
 
 test "a missing profile settings file leaves every experiment off" {
@@ -131,5 +143,4 @@ test "a missing profile settings file leaves every experiment off" {
     const path = try std.Io.Dir.path.join(alloc, &.{ dir, "settings.json" });
     defer alloc.free(path);
     try std.testing.expect(!enabledInFile(alloc, path, .mods));
-    try std.testing.expect(!enabledInFile(alloc, path, .google));
 }

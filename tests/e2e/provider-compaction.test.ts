@@ -1,15 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import type { Body, Message, ProviderGatewayOptions } from "./provider-compaction-gateway";
 import { compactionRecordPath, logLines, logLinesWithCopies, rebuildLog, rewriteLogLines, saveAsOlderFx, savedText, sessionDir } from "./saved-sessions";
 
 process.env.FX_E2E_DISABLE_DOTENV = "1";
 const { FAMILIES, isCompactionRequest, isFxSummaryRequest, lastUserText, leadingSystem, startProviderGateway, withoutCacheMarkers, blockKeyOf } = await import("./provider-compaction-gateway");
 const { TmuxSession, shellQuote, tmuxAvailable } = await import("./tmux-helpers");
+const { bunSpawnFx, bunSpawnFxSync } = await import("./fx-spawn");
+const { FX_BIN } = await import("../evals/eval-helpers");
 type Gateway = ReturnType<typeof startProviderGateway>;
-const binary = resolve(import.meta.dir, "../../zig-out/bin/fx");
 
 // Claude 4.6 and later, and OpenAI GPT-6 and later, bind each reply's
 // reasoning to everything sent before it. fx compacts their conversations with
@@ -56,7 +57,7 @@ function fixture(model: string) {
 
 async function ask(env: Record<string, string>, cwd: string, root: string, label: string, args: string[], prompt: string, onChild?: (child: ReturnType<typeof Bun.spawn>) => void) {
   const stdout = join(root, `${label}.stdout`), stderr = join(root, `${label}.stderr`);
-  const child = Bun.spawn([binary, "ask", "--json", "--full-access", ...args, prompt], { cwd, env, stdin: "ignore", stdout: Bun.file(stdout), stderr: Bun.file(stderr) });
+  const child = bunSpawnFx(["ask", "--json", "--full-access", ...args, prompt], { cwd, env, stdin: "ignore", stdout: Bun.file(stdout), stderr: Bun.file(stderr) });
   onChild?.(child);
   const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
   try {
@@ -196,7 +197,7 @@ async function withTerminal(model: string, options: Partial<ProviderGatewayOptio
     FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
     FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
   };
-  const command = `/usr/bin/env -i ${Object.entries(env).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(binary)} --full-access`;
+  const command = `/usr/bin/env -i ${Object.entries(env).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(FX_BIN)} --full-access`;
   const terminal = await TmuxSession.create({ cmd: command, cwd, env: { HOME: home, FX_SOUND: "0" }, isolated: true, stderrPath: join(root, "tui.stderr"), width: 100, height: 32, startupWaitMs: 0 });
   let passed = false;
   try {
@@ -308,15 +309,6 @@ function startDirectRoute(route: "google" | "grok") {
 }
 
 /** A Grok subscription login that stays fresh for the whole test. */
-/** The Google provider ships dark; this turns it on in `home`'s profile (`src/core/config/experiments.zig`). */
-function turnOnGoogle(home: string) {
-  const path = join(home, ".fx", "settings.json");
-  const settings = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
-  settings.experimental = { ...(settings.experimental ?? {}), google: true };
-  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-  writeFileSync(path, JSON.stringify(settings) + "\n", { mode: 0o600 });
-}
-
 function writeGrokLogin(home: string) {
   writeFileSync(join(home, ".fx/grok-auth.json"), JSON.stringify({ version: 1, access_token: "grok-direct-route", refresh_token: "grok-refresh", expires_at_ms: Date.now() + 3_600_000, account_id: "acct_direct_route" }) + "\n", { mode: 0o600 });
 }
@@ -366,7 +358,7 @@ describe("provider compaction", () => {
       await withSession(family.model, { step: refusing }, async (session, { observed, counts, edits }) => {
         const { root, home, cwd, env, sessionId, before } = session;
         saveAsOlderFx(home, sessionId);
-        const acp = Bun.spawn([binary, "acp", "--full-access"], { cwd, env: { ...env, FX_AUTO_COMPACT_PERCENT: "10" }, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+        const acp = bunSpawnFx(["acp", "--full-access"], { cwd, env: { ...env, FX_AUTO_COMPACT_PERCENT: "10" }, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
         const reader = acp.stdout.getReader();
         const decoder = new TextDecoder();
         let buffered = "";
@@ -940,7 +932,7 @@ describe("provider compaction", () => {
 
       const fork = async (label: string) => {
         const stdout = join(root, `${label}.stdout`), stderr = join(root, `${label}.stderr`);
-        const child = Bun.spawn([binary, "session", "fork", sessionId, "--json"], { cwd, env, stdin: "ignore", stdout: Bun.file(stdout), stderr: Bun.file(stderr) });
+        const child = bunSpawnFx(["session", "fork", sessionId, "--json"], { cwd, env, stdin: "ignore", stdout: Bun.file(stdout), stderr: Bun.file(stderr) });
         const code = await child.exited;
         expect(readFileSync(stderr, "utf8")).toBe("");
         expect(code).toBe(0);
@@ -996,7 +988,7 @@ describe("provider compaction", () => {
       FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
       FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
     };
-    const command = `/usr/bin/env -i ${Object.entries(env).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(binary)} --full-access`;
+    const command = `/usr/bin/env -i ${Object.entries(env).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(FX_BIN)} --full-access`;
     const terminal = await TmuxSession.create({ cmd: command, cwd, env: { HOME: home, FX_SOUND: "0" }, isolated: true, stderrPath: join(root, "tui.stderr"), width: 100, height: 32, startupWaitMs: 0 });
     let passed = false;
     try {
@@ -1075,7 +1067,6 @@ describe("provider compaction", () => {
         await withSession(claude, { models }, async (session, { observed, counts, edits }) => {
           const { root, home, cwd, env, sessionId } = session;
           if (route === "grok") writeGrokLogin(home);
-          if (route === "google") turnOnGoogle(home);
           const seventh = await ask({ ...env, ...direct.env, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t7", ["--resume", sessionId, "--provider", route, "--model", direct.model], "TURN 7 Continue.");
           expect(seventh.code, seventh.stderr).toBe(0);
           expect(direct.sentSummary()).toBe(true);
@@ -1167,7 +1158,7 @@ describe("provider compaction", () => {
       const hooksPath = join(cwd, ".fx", "hooks.json");
       mkdirSync(join(cwd, ".fx"), { recursive: true });
       writeFileSync(hooksPath, JSON.stringify({ hooks: { PreCompact: [{ hooks: [{ type: "command", command: "echo 'repair deny' >&2; exit 2" }] }] } }));
-      const trust = Bun.spawnSync([binary, "hook", "trust"], { cwd, env, stdout: "pipe", stderr: "pipe" });
+      const trust = bunSpawnFxSync(["hook", "trust"], { cwd, env, stdout: "pipe", stderr: "pipe" });
       expect(trust.exitCode).toBe(0);
 
       // Each turn stops before any request: no summary, and no turn sent
@@ -1232,7 +1223,7 @@ describe("provider compaction", () => {
     writeFileSync(settingsPath, JSON.stringify({ ...settings, experimental: { ...(settings.experimental ?? {}), hooks: true } }));
     mkdirSync(join(cwd, ".fx"), { recursive: true });
     writeFileSync(join(cwd, ".fx", "hooks.json"), JSON.stringify({ hooks: { PreCompact: [{ hooks: [{ type: "command", command: "echo 'repair deny' >&2; exit 2" }] }] } }));
-    expect(Bun.spawnSync([binary, "hook", "trust"], { cwd, env, stdout: "pipe", stderr: "pipe" }).exitCode).toBe(0);
+    expect(bunSpawnFxSync(["hook", "trust"], { cwd, env, stdout: "pipe", stderr: "pipe" }).exitCode).toBe(0);
     return boundSonnet;
   }
 
@@ -1248,7 +1239,7 @@ describe("provider compaction", () => {
       const from = observed.length;
       // Plain `fx ask`, as a person runs it: the notices go to stderr.
       const stderrPath = join(root, "t9.stderr");
-      const child = Bun.spawn([binary, "ask", "--full-access", "--resume", sessionId, "--model", model, "TURN 9 Continue."], { cwd, env: { ...env, FX_MODEL: model }, stdin: "ignore", stdout: "ignore", stderr: Bun.file(stderrPath) });
+      const child = bunSpawnFx(["ask", "--full-access", "--resume", sessionId, "--model", model, "TURN 9 Continue."], { cwd, env: { ...env, FX_MODEL: model }, stdin: "ignore", stdout: "ignore", stderr: Bun.file(stderrPath) });
       expect(await child.exited).not.toBe(0);
       const stderr = readFileSync(stderrPath);
       expect(stderr.includes(0x1b)).toBe(false);
@@ -1263,7 +1254,7 @@ describe("provider compaction", () => {
     await withSession("anthropic/claude-sonnet-4.5", { models }, async (session, { observed, edits }) => {
       const { cwd, env, sessionId } = session;
       const model = await blockedRepairWithEscapedModel(session, injected);
-      const acp = Bun.spawn([binary, "acp", "--full-access", "--model", model], { cwd, env: { ...env, FX_MODEL: model }, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+      const acp = bunSpawnFx(["acp", "--full-access", "--model", model], { cwd, env: { ...env, FX_MODEL: model }, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
       const messages: any[] = [];
       const reader = acp.stdout.getReader();
       const decoder = new TextDecoder();
@@ -1320,7 +1311,7 @@ describe("provider compaction", () => {
       const { root, home, cwd, env, sessionId } = session;
       const model = await blockedRepairWithEscapedModel(session, injected);
       const tuiEnv = { ...env, FX_MODEL: model, FX_TEST_SKIP_ONBOARDING: "1" };
-      const command = `/usr/bin/env -i ${Object.entries(tuiEnv).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(binary)} --full-access --resume ${shellQuote(sessionId)} --model ${shellQuote(model)}`;
+      const command = `/usr/bin/env -i ${Object.entries(tuiEnv).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(FX_BIN)} --full-access --resume ${shellQuote(sessionId)} --model ${shellQuote(model)}`;
       const terminal = await TmuxSession.create({ cmd: command, cwd, env: { HOME: home, FX_SOUND: "0" }, isolated: true, stderrPath: join(root, "tui.stderr"), width: 160, height: 40, startupWaitMs: 0 });
       try {
         await terminal.waitForStableComposer(20_000);
@@ -1811,6 +1802,59 @@ describe("provider compaction", () => {
     });
   }, 240_000);
 
+  test.skipIf(!tmuxAvailable())("on GPT-6, a compaction the provider refuses says so on screen before fx writes its own summary", async () => {
+    const gpt = FAMILIES.openai.model;
+    await withTerminal(gpt, { compaction: () => ({ kind: "status", status: 500 }) }, async (terminal, { counts, edits }) => {
+      await runTurns(terminal, 1, 6);
+      await terminal.sendText("/compact");
+      await terminal.waitForText("Context will be compacted before your next message.", 15_000);
+      await terminal.waitForStableComposer(10_000);
+      await runTurns(terminal, 7, 7);
+      expect(counts.provider).toBeGreaterThanOrEqual(1);
+      expect(counts.fx).toBeGreaterThanOrEqual(1);
+      expect(flat(await terminal.captureFullScrollback())).toContain("The provider wrote no compaction block, so fx is writing its own summary of every turn. This can take a few minutes.");
+      expect(edits).toEqual([]);
+    });
+  }, 240_000);
+
+  test.skipIf(!tmuxAvailable())("on GPT-6, a compaction the provider refuses as too long says the conversation is too long", async () => {
+    const gpt = FAMILIES.openai.model;
+    await withTerminal(gpt, { compaction: () => ({ kind: "overflow" }) }, async (terminal, { counts, edits }) => {
+      await runTurns(terminal, 1, 6);
+      await terminal.sendText("/compact");
+      await terminal.waitForText("Context will be compacted before your next message.", 15_000);
+      await terminal.waitForStableComposer(10_000);
+      await runTurns(terminal, 7, 7);
+      expect(counts.provider).toBeGreaterThanOrEqual(1);
+      expect(counts.fx).toBeGreaterThanOrEqual(1);
+      expect(flat(await terminal.captureFullScrollback())).toContain("The conversation is too long for the provider to compact, so fx is writing its own summary of every turn. This can take a few minutes.");
+      expect(edits).toEqual([]);
+    });
+  }, 240_000);
+
+  test.skipIf(!tmuxAvailable())("on GPT-6, overflow recovery says the conversation is too long before fx writes its own summary", async () => {
+    const gpt = FAMILIES.openai.model;
+    let refused = false;
+    // The first request of turn 7 is refused as too long; fx compacts with
+    // its own summary, since no request it could hand the provider fits.
+    const step = (request: { body: Body }) => {
+      if (!refused && lastUserText(request.body).includes("TURN 7")) {
+        refused = true;
+        return { kind: "overflow" as const };
+      }
+      return terminalStep(request);
+    };
+    await withTerminal(gpt, { step }, async (terminal, { counts, edits }) => {
+      await runTurns(terminal, 1, 6);
+      await runTurns(terminal, 7, 7);
+      expect(refused).toBe(true);
+      expect(counts.provider).toBe(0);
+      expect(counts.fx).toBeGreaterThanOrEqual(1);
+      expect(flat(await terminal.captureFullScrollback())).toContain("The conversation is too long for the provider to compact, so fx is writing its own summary of every turn. This can take a few minutes.");
+      expect(edits).toEqual([]);
+    });
+  }, 240_000);
+
   test.skipIf(!tmuxAvailable())("a /compact after a switch from a waiting Claude compaction to GPT-6 notes GPT-6's saved thinking, and the next message compacts on GPT-6", async () => {
     const models = Object.values(FAMILIES).map((family) => ({ id: family.model, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
     const claude = FAMILIES.anthropic.model, gpt = FAMILIES.openai.model;
@@ -1910,6 +1954,67 @@ describe("provider compaction", () => {
       expect(edits).toEqual([]);
     });
   }, 240_000);
+
+  // A folder's rules reach the model on the tool result that reached the
+  // folder, so the request sends that result with the rules joined to it.
+  // The provider compacts what the request sent, rules included.
+  for (const model of ["openai/gpt-6.3-astra", FAMILIES.anthropic.model]) {
+    test(`${model} compacts through its provider after an older turn read a folder with its own AGENTS.md`, async () => {
+      const root = mkdtempSync(join(tmpdir(), `fx-provider-compaction-rules-${model.replace(/\W+/g, "-")}-`));
+      const home = join(root, "home"), cwd = join(home, "workspace");
+      mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+      mkdirSync(join(cwd, "sub"), { recursive: true, mode: 0o700 });
+      writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model, auto_upgrade: false }), { mode: 0o600 });
+      writeFileSync(join(cwd, "sub/AGENTS.md"), "# Sub rules\n\nKeep files short.\n");
+      writeFileSync(join(cwd, "sub/notes.txt"), "notes\n");
+      const { gateway, edits, observed, counts } = startProviderGateway({
+        models: [{ id: model, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }],
+        defaultModel: model,
+        step: (request) => {
+          const turn = Number(lastUserText(request.body).match(/TURN (\d+)/)?.[1] ?? 0);
+          if (turn === 1 && request.body.prompt.at(-1)?.role !== "tool") return { kind: "read", path: "sub/notes.txt" };
+          return { kind: "final", text: turn <= 2 ? `Turn ${turn} done. ${OLDER_TEXT}` : `Turn ${turn} done.` };
+        },
+        compaction: () => ({ kind: "block" }),
+      });
+      const env: Record<string, string> = {
+        PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
+        AI_GATEWAY_API_KEY: "synthetic-provider-compaction", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1",
+        ...sanitizerOptions(),
+        FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: model, FX_TRACE_LOG: join(root, "trace.log"),
+        FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      };
+      let passed = false;
+      try {
+        const first = await ask(env, cwd, root, "t1", [], "TURN 1 Read the notes.");
+        expect(first.code).toBe(0);
+        const sessionId: string = first.json.session_id;
+        const rulesSent = observed.find((request) => request.kind === "agent" && JSON.stringify(request.body.prompt).includes("Keep files short."));
+        expect(rulesSent).toBeDefined();
+        for (let turn = 2; turn <= 3; turn += 1) {
+          const next = await ask({ ...env, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, `t${turn}`, ["--resume", sessionId], `TURN ${turn} Continue.`);
+          expect(next.code).toBe(0);
+        }
+        expect(readFileSync(join(root, "trace.log"), "utf8")).not.toContain("provider_block_failed");
+        expect(counts.fx).toBe(0);
+        const compaction = observed.find((request) => request.kind === "compaction");
+        expect(compaction).toBeDefined();
+        expect(JSON.stringify(compaction!.body.prompt)).toContain("Keep files short.");
+        const after = observed.slice(compaction!.index + 1).find((request) => request.kind === "agent")!;
+        expect(blockKeyOf(conversationOf(after.body)[0]!)).toBe(compaction!.block!);
+        expect(edits).toEqual([]);
+        passed = true;
+      } finally {
+        gateway.stop();
+        if (passed) rmSync(root, { recursive: true, force: true });
+        else {
+          writeFileSync(join(root, "requests.json"), JSON.stringify(observed.map((request) => request.body), null, 1));
+          console.error(`provider compaction evidence retained: ${root} edits=${JSON.stringify(edits)} counts=${JSON.stringify(counts)}`);
+        }
+      }
+    }, 240_000);
+  }
 
   for (const family of Object.values(FAMILIES)) {
     test(`a ${family.name} session of 30 large turns compacts at every turn and never edits what it sent`, async () => {

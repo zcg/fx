@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const signal_disposition = @import("signal_disposition.zig");
 
 /// Whether this file's real implementation exists. It reads the kernel's
 /// record of a pipe's peers, which only macOS exposes.
@@ -103,10 +104,15 @@ fn process_spawn_inheriting_fd(
     try check_spawn_call(std.c.posix_spawnattr_init(&attributes));
     defer _ = std.c.posix_spawnattr_destroy(&attributes);
 
+    // The child gets the close signals at their default, also those fx
+    // ignores (`signal_disposition.child_default_signals`).
     var flags: std.c.POSIX_SPAWN = .{
         .CLOEXEC_DEFAULT = true,
         .START_SUSPENDED = options.start_suspended,
+        .SETSIGDEF = true,
     };
+    const child_defaults = signal_disposition.childDefaultSignalSet();
+    try check_spawn_call(posix_spawnattr_setsigdefault(&attributes, &child_defaults));
     if (options.pgid) |process_group| {
         flags.SETPGROUP = true;
         try set_process_group(&attributes, process_group);
@@ -275,6 +281,11 @@ pub fn inherited_fd_target(source: std.posix.fd_t) std.posix.fd_t {
     else
         preferred_inherited_fd_target;
 }
+
+extern "c" fn posix_spawnattr_setsigdefault(
+    attributes: *std.c.posix_spawnattr_t,
+    signals: *const std.posix.sigset_t,
+) c_int;
 
 extern "c" fn posix_spawnattr_setpgroup(
     attributes: *std.c.posix_spawnattr_t,

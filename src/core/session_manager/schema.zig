@@ -10,9 +10,25 @@ const std = @import("std");
 const testing_allocator = @import("testing_allocator.zig");
 const testing_corpus = @import("testing_corpus.zig");
 
-/// The format version this manager writes and fully understands. A line
-/// with a newer `v` makes the session read-only.
-pub const version: u32 = 1;
+/// The newest format version this manager reads. A line with a newer `v`
+/// makes the session read-only.
+///
+/// 1: the first format, the one every line is written with.
+/// 2: development builds wrote it for a while, from the first compaction
+///    that kept a turn in progress whose text only the compactor's part
+///    records hold (`OpenTurn.last_part`). Its lines mean what lines of 1
+///    mean. fx reads them and never writes them, because a released fx that
+///    knows only 1 refuses a session whose last lines have 2 (R3.5).
+pub const version: u32 = 2;
+
+/// The version of every line this manager writes, so every released fx
+/// reads every session (R3.5). An older fx that compacts a turn whose text
+/// only part records hold saves a record that says it is partial
+/// (`checkpoint.open_turn_marker`); the log keeps the whole turn. A session
+/// whose last lines have 2 opens in an older fx again once two lines of 1
+/// follow them, since an open checks only the last two lines (`log.zig`
+/// `inspectTail`).
+pub const first_version: u32 = 1;
 
 /// Every kind the manager knows. The manager owns this set; fx content
 /// lives inside `data` and `value` fields and is never interpreted here.
@@ -59,18 +75,27 @@ const max_kind_name_bytes = 32;
 pub fn appendHeader(
     gpa: std.mem.Allocator,
     out: *std.ArrayList(u8),
+    v: u32,
     seq: u64,
     ts_ms: u64,
     kind: Kind,
 ) error{OutOfMemory}!void {
+    std.debug.assert(v >= first_version and v <= version);
     try out.print(gpa, "{{\"v\":{d},\"seq\":{d},\"ts\":{d},\"kind\":\"{s}\"", .{
-        version, seq, ts_ms, @tagName(kind),
+        v, seq, ts_ms, @tagName(kind),
     });
 }
 
+/// The largest seq a line may hold, and the largest turn number. One below
+/// the top of `u64`, so the next value always exists. Readers refuse a larger
+/// one, and writers never write one, so what fx writes it can read (R3.1).
+pub const max_seq: u64 = std.math.maxInt(u64) - 1;
+pub const max_turn: u64 = std.math.maxInt(u64) - 1;
+
 /// Parses the header at the start of `line`. Strict: the exact field order,
-/// decimal numbers without leading zeros, `v` and `seq` at least 1, and a
-/// kind name of 1 to 32 lowercase letters or underscores.
+/// decimal numbers without leading zeros, `v` and `seq` at least 1, `seq`
+/// at most `max_seq`, and a kind name of 1 to 32 lowercase letters or
+/// underscores.
 pub fn parseHeader(line: []const u8) HeaderError!Header {
     var p: Cursor = .{ .bytes = line };
     try p.literal("{\"v\":");
@@ -84,7 +109,7 @@ pub fn parseHeader(line: []const u8) HeaderError!Header {
     while (p.at < line.len and isKindChar(line[p.at])) p.at += 1;
     const name = line[name_start..p.at];
     try p.literal("\"");
-    if (v == 0 or seq == 0) return error.BadHeader;
+    if (v == 0 or seq == 0 or seq > max_seq) return error.BadHeader;
     if (name.len == 0 or name.len > max_kind_name_bytes) return error.BadHeader;
     return .{
         .v = v,
@@ -322,7 +347,11 @@ fn bodyOf(kind: Kind, f: Fields) BodyError!Body {
             .parent = try f.opt([]const u8, "parent"),
             .forked_from = try f.opt(ForkOrigin, "forked_from"),
         } },
-        .turn_started => .{ .turn_started = .{ .turn = try f.req(u64, "turn") } },
+        .turn_started => blk: {
+            const turn = try f.req(u64, "turn");
+            if (turn > max_turn) return error.BadBody;
+            break :blk .{ .turn_started = .{ .turn = turn } };
+        },
         .turn_committed => .{ .turn_committed = .{ .turn = try f.req(u64, "turn") } },
         .turn_cancelling => .{ .turn_cancelling = .{ .turn = try f.req(u64, "turn") } },
         .item => .{ .item = .{
@@ -1172,7 +1201,7 @@ const testing = std.testing;
 test "header round trip" {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(testing.allocator);
-    try appendHeader(testing.allocator, &out, 7, 1727400000000, .turn_committed);
+    try appendHeader(testing.allocator, &out, first_version, 7, 1727400000000, .turn_committed);
     try testing.expectEqualStrings(
         "{\"v\":1,\"seq\":7,\"ts\":1727400000000,\"kind\":\"turn_committed\"",
         out.items,
@@ -2123,4 +2152,15 @@ test "input_accepted, input_delivered, and input_withdrawn headers parse as know
         try testing.expect(h.kind != null);
         try testing.expectEqualStrings(name, @tagName(h.kind.?));
     }
+}
+
+test "a line whose seq or turn has no next value is refused (R3.1)" {
+    try testing.expectError(error.BadHeader, parseHeader("{\"v\":1,\"seq\":18446744073709551615,\"ts\":0,\"kind\":\"closed\"}"));
+    _ = try parseHeader("{\"v\":1,\"seq\":18446744073709551614,\"ts\":0,\"kind\":\"closed\"}");
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectError(error.BadBody, parseBody(arena, .turn_started, ",\"turn\":18446744073709551615"));
+    const body = try parseBody(arena, .turn_started, ",\"turn\":18446744073709551614");
+    try testing.expectEqual(@as(u64, std.math.maxInt(u64) - 1), body.turn_started.turn);
 }

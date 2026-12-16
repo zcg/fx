@@ -507,6 +507,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) !void {
 }
 
 test "a burst whose payload cannot hold its header is refused, not run" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     // The session closes its own handle, so it gets a second one and `tmp` closes the first.

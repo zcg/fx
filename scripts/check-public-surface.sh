@@ -7,7 +7,9 @@ set -euo pipefail
 export LC_ALL=C
 
 # report prints a finding to stderr with its control bytes and the bytes that
-# are not UTF-8 written as \xNN, by the rule of display in zig_imports.py,
+# are not UTF-8 written as \xNN, and the characters that change the layout
+# around them, such as a bidi override, as \uNNNN, by the rule of display in
+# zig_imports.py,
 # which sits next to this script, so a path or a line from the repository
 # cannot drive the terminal. The script keeps its own path whole before it
 # changes folder, a relative one read from the folder it started in, and
@@ -26,7 +28,11 @@ sys.stderr.buffer.write("\n".join(display(line) for line in text.split("\n")).en
 ' "$script_path"
 }
 
-repo_root="$(git rev-parse --show-toplevel)"
+# git runs on this repository alone, whatever the shell set (clean-git.sh,
+# beside this script).
+# shellcheck source=scripts/clean-git.sh
+source "${script_path%/*}/clean-git.sh"
+repo_root="$(clean_git . rev-parse --show-toplevel)"
 CDPATH='' cd -- "$repo_root"
 
 # -a reads binary files, such as saved fuzz inputs, as text, so the
@@ -36,7 +42,7 @@ CDPATH='' cd -- "$repo_root"
 # optional because the match before takes it: in /Users/example/Users/alice/
 # the second path is matched as Users/alice/, which no allowed path is.
 personal_paths="$({
-  git grep -a -n -o -E '/?Users/[^/[:space:]]+/' -- . ':(exclude)scripts/check-public-surface.sh' || true
+  clean_git . grep -a -n -o -E '/?Users/[^/[:space:]]+/' -- . ':(exclude)scripts/check-public-surface.sh' || true
 } | grep -a -Ev ':/Users/(example|tester|private|me|<you>)/$' || true)"
 if [[ -n "$personal_paths" ]]; then
   printf 'Tracked personal paths found:\n%s\n' "$personal_paths" | report
@@ -44,20 +50,20 @@ if [[ -n "$personal_paths" ]]; then
 fi
 
 real_team_ids="$({
-  git grep -a -n -o -E 'team_[A-Za-z0-9]{24}' -- . ':(exclude)scripts/check-public-surface.sh' || true
+  clean_git . grep -a -n -o -E 'team_[A-Za-z0-9]{24}' -- . ':(exclude)scripts/check-public-surface.sh' || true
 } | grep -a -Ev ':team_0{24}$' || true)"
 if [[ -n "$real_team_ids" ]]; then
   printf 'Tracked real-looking team identifiers found:\n%s\n' "$real_team_ids" | report
   exit 1
 fi
 
-internal_slugs="$(git grep -n -E 'vercel-internal-[a-z0-9-]+' -- . ':(exclude)scripts/check-public-surface.sh' || true)"
+internal_slugs="$(clean_git . grep -n -E 'vercel-internal-[a-z0-9-]+' -- . ':(exclude)scripts/check-public-surface.sh' || true)"
 if [[ -n "$internal_slugs" ]]; then
   printf 'Tracked internal team slugs found:\n%s\n' "$internal_slugs" | report
   exit 1
 fi
 
-personal_project_slugs="$(git grep -n -E '[a-z]+-[0-9]+s-projects' -- . ':(exclude)scripts/check-public-surface.sh' || true)"
+personal_project_slugs="$(clean_git . grep -n -E '[a-z]+-[0-9]+s-projects' -- . ':(exclude)scripts/check-public-surface.sh' || true)"
 if [[ -n "$personal_project_slugs" ]]; then
   printf 'Tracked personal project slugs found:\n%s\n' "$personal_project_slugs" | report
   exit 1

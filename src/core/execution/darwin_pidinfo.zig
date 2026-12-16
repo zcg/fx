@@ -146,6 +146,7 @@ const FakeRaw = struct {
 };
 
 test "FXC-2261: read clears stale errno before proc_pidinfo and handles out-of-range errno" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var info: BsdInfo = undefined;
     const bytes = std.mem.asBytes(&info);
 
@@ -185,6 +186,7 @@ test "FXC-2261: read clears stale errno before proc_pidinfo and handles out-of-r
 }
 
 test "FXC-2261: readFd clears stale errno before proc_pidfdinfo and handles out-of-range errno" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var info: BsdInfo = undefined;
     const bytes = std.mem.asBytes(&info);
 

@@ -1,6 +1,7 @@
 // Renders submitted user turns and owns their row collection and wrapping.
 const std = @import("std");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
+const link_rows = @import("../../core/shared/link_rows.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const types = @import("../../core/shared/types.zig");
@@ -162,6 +163,26 @@ fn cardFillStyle(
     return writer.buffered();
 }
 
+/// The escape the fill behind a sent message's text uses now, or "" when
+/// cards draw no fill. Returns a slice of `buf`.
+pub fn activeFillStyle(buf: *[fill_style_capacity]u8) []const u8 {
+    const fill = currentStyles().fill();
+    @memcpy(buf[0..fill.len], fill);
+    return buf[0..fill.len];
+}
+
+/// The escape the fill would use under `theme` on a terminal whose
+/// background is `terminal_bg`, as `applyTheme` would set it, or "" when
+/// cards would draw no fill. Changes nothing. Returns a slice of `buf` or of
+/// a constant.
+pub fn fillStyleFor(theme: shared_theme.Theme, terminal_bg: ?Rgb, truecolor: bool, buf: *[fill_style_capacity]u8) []const u8 {
+    if (!fillEnabled() or !vt_emulator.colors_enabled or theme.palette_only) return "";
+    return cardFillStyle(theme.light, terminal_bg, truecolor, buf);
+}
+
+/// The most bytes a fill escape takes, for the buffers the two above write.
+pub const fill_style_bytes = fill_style_capacity;
+
 fn tintChannel(value: u8, target: u8, percent: u16) u8 {
     const kept: u16 = 100 - percent;
     return @intCast((@as(u16, value) * kept + @as(u16, target) * percent) / 100);
@@ -194,10 +215,20 @@ fn emitRow(writer: *std.Io.Writer, content: []const u8, cols: u16, styles: *cons
             try writer.writeAll(content);
             if (width < fill_end) try writer.print(erase_cells_format, .{fill_end - width});
         } else {
-            const on_fill = display_width.prefixByWidthIgnoringAnsi(content, fill_end);
-            try writer.writeAll(on_fill);
+            // The sequences right before the first character past the fill
+            // are for it, so they come after the switch to the terminal's
+            // colors, as at a row's cut (`hardCutEnd`). The fill among them,
+            // which ends a skill token, stays before the switch: after it,
+            // it would bring the fill back on the character.
+            const prefix_len = display_width.prefixByWidthIgnoringAnsi(content, fill_end).len;
+            var cut = hardCutEnd(content, prefix_len);
+            const fill = styles.fill();
+            if (fill.len > 0) {
+                if (std.mem.findLast(u8, content[cut..prefix_len], fill)) |at| cut += at + fill.len;
+            }
+            try writer.writeAll(content[0..cut]);
             try writer.writeAll(if (styles.fill_sets_foreground) default_colors_style else default_background_style);
-            try writer.writeAll(content[on_fill.len..]);
+            try writer.writeAll(content[cut..]);
         }
     }
     try writer.writeAll(reset_style);
@@ -208,13 +239,20 @@ fn isBreakSpace(byte: u8) bool {
     return byte == ' ' or byte == '\t';
 }
 
+/// The last space or tab in `slice` that is not part of a sequence, such as
+/// a space in an OSC 8 URL or the last byte of `ESC` and a tab.
 fn lastSpaceIn(slice: []const u8) ?usize {
-    var i: usize = slice.len;
-    while (i > 0) {
-        i -= 1;
-        if (isBreakSpace(slice[i])) return i;
+    var last: ?usize = null;
+    var i: usize = 0;
+    while (i < slice.len) {
+        if (slice[i] == 0x1b) {
+            i = display_width.ansiSequenceEnd(slice, i);
+            continue;
+        }
+        if (isBreakSpace(slice[i])) last = i;
+        i += @max(display_width.displayUnitAt(slice, i).byte_len, 1);
     }
-    return null;
+    return last;
 }
 
 /// Whether `slice` draws anything but spaces and tabs.
@@ -249,23 +287,56 @@ fn wrapCut(text: []const u8, row_budget: usize) WrapCut {
     if (space) |sp| {
         // The row ends at its last word: the spaces before the break stay
         // off it too.
-        const kept = std.mem.trimEnd(u8, text[0..sp], " \t");
+        const kept = display_width.withoutSpacesAtEnd(text[0..sp]);
         if (hasVisibleText(text[0..sp])) return .{ .keep_bytes = kept.len, .skip_bytes = sp + 1 };
     }
 
-    // Force one display unit when no break point fits so the loop advances.
-    if (prefix.len == 0) {
-        var end: usize = 0;
-        while (end < text.len and text[end] == 0x1b) {
-            end = display_width.ansiSequenceEnd(text, end);
-        }
-        const unit = display_width.displayUnitAt(text, end);
-        if (unit.byte_len == 0) return .{ .keep_bytes = 0, .skip_bytes = text.len };
-        return .{ .keep_bytes = end + unit.byte_len, .skip_bytes = end + unit.byte_len };
+    // Force one display unit, with the sequences before it, when no break
+    // point fits so the loop advances. A row that starts with the sequences
+    // before a character wider than it holds only them in its prefix.
+    var first: usize = 0;
+    while (first < text.len and text[first] == 0x1b) {
+        first = display_width.ansiSequenceEnd(text, first);
     }
-    // An indentation wider than the row is a wrap point itself.
-    if (!hasVisibleText(prefix)) return .{ .keep_bytes = 0, .skip_bytes = prefix.len };
-    return .{ .keep_bytes = prefix.len, .skip_bytes = prefix.len };
+    if (first >= prefix.len) {
+        const unit = display_width.displayUnitAt(text, first);
+        if (unit.byte_len == 0) return .{ .keep_bytes = 0, .skip_bytes = text.len };
+        return .{ .keep_bytes = first + unit.byte_len, .skip_bytes = first + unit.byte_len };
+    }
+    // An indentation wider than the row is a wrap point itself. The
+    // sequences after it are for the character that does not fit, so they
+    // start the next row with it.
+    if (!hasVisibleText(prefix)) return .{ .keep_bytes = 0, .skip_bytes = hardCutEnd(text, prefix.len) };
+    const end = hardCutEnd(text, prefix.len);
+    return .{ .keep_bytes = end, .skip_bytes = end };
+}
+
+/// Where a row cut inside a word ends, for a cut at `prefix_len`, the end of
+/// `prefixByWidthIgnoringAnsi`: the sequences right before the character
+/// that does not fit go to the next row with it, so a skill token's color or
+/// a badge's link that opens for it starts that row and does not end this
+/// one. The link closes among them end the text before the cut, so they stay
+/// on this row. A zero-width mark after the sequences marks the character
+/// before them, so it keeps them on this row too.
+fn hardCutEnd(text: []const u8, prefix_len: usize) usize {
+    var index: usize = 0;
+    var sequences_start: ?usize = null;
+    while (index < prefix_len) {
+        if (text[index] == 0x1b) {
+            if (sequences_start == null) sequences_start = index;
+            index = display_width.ansiSequenceEnd(text, index);
+            continue;
+        }
+        sequences_start = null;
+        index += display_width.displayUnitAt(text, index).byte_len;
+    }
+    var end = sequences_start orelse return prefix_len;
+    while (end < prefix_len) {
+        const sequence_end = display_width.ansiSequenceEnd(text, end);
+        if (sequence_end <= end or sequence_end > prefix_len or !link_rows.isLinkClose(text[end..sequence_end])) break;
+        end = sequence_end;
+    }
+    return end;
 }
 
 pub fn buildUserPromptCard(
@@ -661,25 +732,22 @@ const TabExpandedRow = struct {
     }
 };
 
-fn hyperlinkStateAfter(fragment: []const u8, initial: ?[]const u8) ?[]const u8 {
-    var active = initial;
-    var offset: usize = 0;
-    while (std.mem.findPos(u8, fragment, offset, osc8_prefix)) |start| {
-        const target_start = start + osc8_prefix.len;
-        const target_end = std.mem.findPos(
-            u8,
-            fragment,
-            target_start,
-            osc8_terminator,
-        ) orelse break;
-        const sequence_end = target_end + osc8_terminator.len;
-        active = if (target_end == target_start)
-            null
-        else
-            fragment[start..sequence_end];
-        offset = sequence_end;
+/// Sets `active` to the link open after `fragment` (`link_rows.updateLink`).
+/// A link the fragment opens is kept as a copy in `copy`: the fragment can
+/// be the tab expansion's text, which the next row's expansion writes over.
+fn followLink(alloc: std.mem.Allocator, fragment: []const u8, active: *?[]const u8, copy: *std.ArrayList(u8)) !void {
+    var after = active.*;
+    link_rows.updateLink(fragment, &after);
+    const opener = after orelse {
+        active.* = null;
+        return;
+    };
+    // An opener the fragment did not change is the copy already.
+    if (opener.ptr != copy.items.ptr) {
+        copy.clearRetainingCapacity();
+        try copy.appendSlice(alloc, opener);
     }
-    return active;
+    active.* = copy.items;
 }
 
 // Wraps `text` onto rows and repeats the rail so adjacent rows stay connected.
@@ -696,6 +764,11 @@ fn collectLogicalLinesWithFirstPrefix(
 ) !void {
     var tabs: TabExpandedRow = .{};
     defer tabs.deinit(alloc);
+    // The link a row leaves open, which the next row opens again. It is a
+    // copy: a row's fragment can be the tab expansion's text, which the next
+    // row's expansion writes over.
+    var opener_copy: std.ArrayList(u8) = .empty;
+    defer opener_copy.deinit(alloc);
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |line| {
         try build_checkpoint.tick(checkpoint);
@@ -714,16 +787,48 @@ fn collectLogicalLinesWithFirstPrefix(
             const used = if (line_has_tab) tabs.lineBytesFor(c.skip_bytes) else c.skip_bytes;
             try build_checkpoint.consume(checkpoint, @max(c.keep_bytes, used));
             if (c.keep_bytes == 0) {
+                // An indentation wider than the row draws no row, but a link
+                // it opens or closes still counts.
+                try followLink(alloc, row_text[0..c.skip_bytes], &active_hyperlink, &opener_copy);
                 remaining = remaining[used..];
                 continue;
             }
             const fragment = row_text[0..c.keep_bytes];
+            // The sequences left after a line's last character, such as a
+            // skill token's reset after a character forced onto its own
+            // row, draw nothing, so they make no row of their own; a link
+            // they close or open still counts.
+            if (line_rows > 0 and display_width.visibleWidthIgnoringAnsi(fragment) == 0) {
+                try followLink(alloc, fragment, &active_hyperlink, &opener_copy);
+                remaining = remaining[used..];
+                continue;
+            }
+            // A first row of only zero-width characters, such as a combining
+            // mark before a break, goes with the break when more of the line
+            // follows it. A line of only such characters keeps its row
+            // (`display_width.zeroWidthRowsLenAtLineStart`).
+            if (line_rows == 0 and display_width.onlyZeroWidthCharacters(fragment) and
+                display_width.trimBreakWhitespace(remaining[used..]).len > 0)
+            {
+                remaining = remaining[used..];
+                continue;
+            }
             row_buf.clearRetainingCapacity();
             try writeRowPrefix(&row_buf.writer, styles);
-            if (active_hyperlink) |opener| try row_buf.writer.writeAll(opener);
-            try row_buf.writer.writeAll(fragment);
-            active_hyperlink = hyperlinkStateAfter(fragment, active_hyperlink);
-            if (active_hyperlink != null) try row_buf.writer.writeAll(osc8_close);
+            // The row takes the link back only when its first cell is in
+            // it, and leaves out each close that then closes nothing and
+            // each opener after its last cell.
+            var held: ?[]const u8 = null;
+            if (active_hyperlink) |opener| {
+                const first = link_rows.rowFirstCell(fragment, 0, fragment.len);
+                if (link_rows.rowTakesLinkBack(opener, fragment[0..first], first < fragment.len)) {
+                    try row_buf.writer.writeAll(opener);
+                    held = opener;
+                }
+            }
+            try link_rows.writeRowText(&row_buf.writer, fragment, &held);
+            try followLink(alloc, fragment, &active_hyperlink, &opener_copy);
+            if (held != null) try row_buf.writer.writeAll(osc8_close);
             try appendVisibleRow(alloc, rows, row_buf.written(), max_rows);
             line_rows += 1;
             remaining = remaining[used..];
@@ -734,6 +839,75 @@ fn collectLogicalLinesWithFirstPrefix(
             row_buf.clearRetainingCapacity();
             try writeRowPrefix(&row_buf.writer, styles);
             try appendVisibleRow(alloc, rows, row_buf.written(), max_rows);
+        }
+    }
+}
+
+// From #5639's deep review (FXC-4027): a line that starts with a combining
+// mark before a break drew the mark alone on a blank first row.
+test "a card line that starts with a zero-width character before a break draws no blank row" {
+    const alloc = std.testing.allocator;
+    defer resetCardStyles();
+    const Case = struct { text: []const u8, shown: []const u8 };
+    const cases = [_]Case{
+        .{ .text = "\u{301} cd", .shown = "\u{2503} cd" },
+        .{ .text = "\u{301}  \u{302} \u{200b} cd", .shown = "\u{2503} cd" },
+        .{ .text = "ab\n\u{301} cd", .shown = "\u{2503} ab\n\u{2503} cd" },
+    };
+    for (cases) |case| for ([_]bool{ false, true }) |filled| {
+        // The text has 2 columns: at 4 columns, or at 5 with the fill.
+        if (filled) useFill(false, dark_terminal, false) else resetCardStyles();
+        const cols: u16 = if (filled) 5 else 4;
+        const card = try buildUserPromptCard(alloc, case.text, &.{}, cols);
+        defer alloc.free(card);
+        const shown = try cardRowsText(alloc, card, cols, 8);
+        defer alloc.free(shown);
+        errdefer std.debug.print("text {f}, filled={}: {f}\n", .{ std.zig.fmtString(case.text), filled, std.zig.fmtString(shown) });
+        try std.testing.expectEqualStrings(case.shown, shown);
+        try std.testing.expectEqual(std.mem.count(u8, case.shown, "\n") + 1, countRows(card));
+    };
+    // A line of only zero-width characters keeps its row, as an empty line
+    // does.
+    resetCardStyles();
+    for ([_][]const u8{ "ab\n\u{301}\ncd", "ab\n\u{301}   \ncd", "ab\n\u{301} \u{302}   \ncd" }) |text| {
+        const card = try buildUserPromptCard(alloc, text, &.{}, 4);
+        defer alloc.free(card);
+        errdefer std.debug.print("text {f}: {f}\n", .{ std.zig.fmtString(text), std.zig.fmtString(card) });
+        try std.testing.expectEqual(@as(usize, 3), countRows(card));
+    }
+}
+
+test "a card row takes its link back only when its first cell is in it, at every width" {
+    // From #5305's deep review (FXC-3693): a row after a wrap opened the
+    // link again before its text whatever that text's first cell was in,
+    // so a zero-width character before a close or another link held the
+    // link with no cell in it. A card's links come from its image badges.
+    const alloc = std.testing.allocator;
+    for (link_rows.test_texts ++ link_rows.test_cut_mark_texts) |case| {
+        const text = case.text;
+        // Each line of a card starts with no link, so the texts that go on
+        // past a line break are left out.
+        if (std.mem.findAny(u8, text, "\r\n\t") != null) continue;
+        for (1..33) |cols_usize| {
+            const cols: u16 = @intCast(cols_usize);
+            var styles = currentStyles();
+            if (cardTextWidth(cols, true) == 0) styles.filled = false;
+            const window = cardTextWidth(cols, styles.filled);
+            if (window == 0) continue;
+            var rows: std.ArrayList([]const u8) = .empty;
+            defer {
+                for (rows.items) |row| alloc.free(row);
+                rows.deinit(alloc);
+            }
+            var row_buf: std.Io.Writer.Allocating = .init(alloc);
+            defer row_buf.deinit();
+            try collectLogicalLinesWithFirstPrefix(alloc, &rows, &row_buf, text, cols, window, &styles, null, null);
+            var card: std.Io.Writer.Allocating = .init(alloc);
+            defer card.deinit();
+            for (rows.items) |content| try emitRow(&card.writer, content, cols, &styles);
+            errdefer std.debug.print("{d} columns: text {any}\nrows: {any}\n", .{ cols, text, card.written() });
+            if (case.row_rule) try link_rows.expectRowsLinkTheirOwnText(card.written());
+            try link_rows.expectCellsLinkedAsTheirText(alloc, card.written(), cols, .{ .linked_spaces = case.linked_spaces });
         }
     }
 }
@@ -749,7 +923,7 @@ test "minimum-width prompt wrapping remains interruptible" {
         }
     };
     const alloc = std.testing.allocator;
-    const text = try alloc.alloc(u8, 8 * 1024);
+    const text = try alloc.alloc(u8, 2 * build_checkpoint.work_quota);
     defer alloc.free(text);
     @memset(text, 'x');
     var probe = Probe{};
@@ -797,7 +971,7 @@ test "current presentation removes the card background and accents only the rail
     const card = try buildUserPromptCard(alloc, "hello", &.{}, 80);
     defer alloc.free(card);
 
-    try std.testing.expect(std.mem.startsWith(u8, card, "\x1b[38;5;255m┃\x1b[0m \x1b[1mhello"));
+    try std.testing.expect(std.mem.startsWith(u8, card, shared_theme.fx_dark.user_card_marker_style ++ "┃\x1b[0m \x1b[1mhello"));
     try std.testing.expect(std.mem.endsWith(u8, card, "\x1b[0m\n"));
     try std.testing.expect(std.mem.find(u8, card, "\x1b[48;") == null);
     try std.testing.expect(std.mem.find(u8, card, "\x1b[K") == null);
@@ -812,8 +986,8 @@ test "current presentation uses a connected rail on every prompt row" {
     defer alloc.free(card);
 
     try std.testing.expectEqualStrings(
-        "\x1b[38;5;255m┃\x1b[0m \x1b[1mline one\x1b[0m\n" ++
-            "\x1b[38;5;255m┃\x1b[0m \x1b[1mline two\x1b[0m\n",
+        shared_theme.fx_dark.user_card_marker_style ++ "┃\x1b[0m \x1b[1mline one\x1b[0m\n" ++
+            shared_theme.fx_dark.user_card_marker_style ++ "┃\x1b[0m \x1b[1mline two\x1b[0m\n",
         card,
     );
     try std.testing.expect(std.mem.find(u8, card, "❯") == null);
@@ -826,12 +1000,12 @@ test "current presentation uses a theme-aware prompt rail" {
     setStyle(false, null);
     const dark_card = try buildUserPromptCard(alloc, "hello", &.{}, 80);
     defer alloc.free(dark_card);
-    try std.testing.expect(std.mem.startsWith(u8, dark_card, "\x1b[38;5;255m┃\x1b[0m \x1b[1mhello"));
+    try std.testing.expect(std.mem.startsWith(u8, dark_card, shared_theme.fx_dark.user_card_marker_style ++ "┃\x1b[0m \x1b[1mhello"));
 
     setStyle(true, null);
     const light_card = try buildUserPromptCard(alloc, "hello", &.{}, 80);
     defer alloc.free(light_card);
-    try std.testing.expect(std.mem.startsWith(u8, light_card, "\x1b[38;5;235m┃\x1b[0m \x1b[1mhello"));
+    try std.testing.expect(std.mem.startsWith(u8, light_card, shared_theme.fx_light.user_card_marker_style ++ "┃\x1b[0m \x1b[1mhello"));
 }
 
 test "current presentation restores bold prompt text after skill tokens" {
@@ -854,7 +1028,7 @@ test "current presentation restores bold prompt text after skill tokens" {
     );
     defer alloc.free(card);
 
-    try std.testing.expect(std.mem.find(u8, card, "\x1b[38;5;252mreview\x1b[0m\x1b[1m now") != null);
+    try std.testing.expect(std.mem.find(u8, card, shared_theme.fx_dark.user_card_accent_style ++ "review\x1b[0m\x1b[1m now") != null);
     try std.testing.expect(std.mem.endsWith(u8, card, "\x1b[0m\n"));
 }
 
@@ -880,7 +1054,7 @@ test "a prompt's control bytes show as escapes and never reach the terminal" {
     try std.testing.expect(std.mem.find(u8, card, "\x1b[31m") == null);
     try std.testing.expect(std.mem.find(u8, card, "\xc2\x9b") == null);
     try std.testing.expect(std.mem.find(u8, card, "task \\x1b]2;pwned\\x07 ") != null);
-    try std.testing.expect(std.mem.find(u8, card, "\x1b[38;5;252mreview\x1b[0m\x1b[1m \\x1b[31mred\\u{009b}2J") != null);
+    try std.testing.expect(std.mem.find(u8, card, shared_theme.fx_dark.user_card_accent_style ++ "review\x1b[0m\x1b[1m \\x1b[31mred\\u{009b}2J") != null);
     try std.testing.expect(std.mem.find(u8, card, "line two") != null);
     try std.testing.expectEqual(@as(usize, 2), countRows(card));
 }
@@ -966,7 +1140,7 @@ test "buildUserPromptCardWithSkillTokens hides an ambiguous source" {
         .raw_end = 11,
         .name = "review",
         .path = "/tmp/review",
-        .display_source = .workspace_codex,
+        .display_source = .workspace_agents,
     }};
     const card = try buildUserPromptCardWithSkillTokens(alloc, "use $review now", &.{}, 80, &tokens);
     defer alloc.free(card);
@@ -1101,6 +1275,45 @@ test "buildUserPromptCard wraps when badge + text overflows" {
     try std.testing.expect(std.mem.count(u8, card, user_turn_rail) > 1);
 }
 
+test "a badge's link that crosses rows in a filled line with a tab opens again from its own bytes" {
+    // From #4732's ship gate (FXC-3440): the link a row carried to the next
+    // was a slice of the row's text, which in a filled line with a tab is the
+    // tab expansion's buffer. The next row's expansion wrote over it, so the
+    // card drew stale memory where the link should open again.
+    const alloc = std.testing.allocator;
+    useFill(false, dark_terminal, true);
+    defer resetCardStyles();
+    const images = [_]types.ImageAttachment{.{
+        .id = 1,
+        .path = @constCast("/tmp/x.png"),
+        .media_type = @constCast("image/png"),
+    }};
+    const opener = osc8_prefix ++ "file:///tmp/x.png" ++ osc8_terminator;
+    const texts = [_][]const u8{
+        "\u{6f22}\u{5b57}[Image #1]\u{1f600} \t ",
+        "ab\t[Image #1] cd\tef",
+        "\t\t[Image #1][Image #1]\tx",
+    };
+    for (texts) |text| {
+        var cols: u16 = 4;
+        while (cols <= 40) : (cols += 1) {
+            const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, text, &images, cols, &.{});
+            defer alloc.free(card);
+            // Undefined memory in a test build; no UTF-8 text has four
+            // continuation bytes in a row.
+            try std.testing.expect(std.mem.find(u8, card, "\xaa\xaa\xaa\xaa") == null);
+            var at: usize = 0;
+            while (std.mem.findPos(u8, card, at, osc8_prefix)) |start| {
+                const rest = card[start..];
+                try std.testing.expect(std.mem.startsWith(u8, rest, osc8_close) or std.mem.startsWith(u8, rest, opener));
+                at = start + osc8_prefix.len;
+            }
+            var rows = std.mem.splitScalar(u8, card, '\n');
+            while (rows.next()) |row| try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row) <= cols);
+        }
+    }
+}
+
 test "terminal image badges balance hyperlinks across narrow card rows" {
     setStyle(false, null);
     const alloc = std.testing.allocator;
@@ -1123,10 +1336,8 @@ test "terminal image badges balance hyperlinks across narrow card rows" {
     var rows = std.mem.splitScalar(u8, card, '\n');
     while (rows.next()) |row| {
         if (row.len == 0) continue;
-        try std.testing.expectEqual(
-            std.mem.count(u8, row, osc8_prefix) - std.mem.count(u8, row, osc8_close),
-            std.mem.count(u8, row, osc8_close),
-        );
+        const links = linkCountsForTest(row);
+        try std.testing.expectEqual(links.openers, links.closes);
 
         var grid = try vt_emulator.Grid.init(alloc, 80, 1);
         defer grid.deinit();
@@ -1229,7 +1440,7 @@ fn gridWithCard(alloc: std.mem.Allocator, card: []const u8, cols: u16, rows: u16
 
 /// The rail keeps the terminal background and `rail_fg`; every cell from the
 /// column after the rail to the column before the right edge has `fill`, and
-/// the last column keeps the terminal background, as the rail's does.
+/// the last column stays an empty plain cell.
 fn expectFilledCardRow(
     grid: *const vt_emulator.Grid,
     row: u16,
@@ -1244,7 +1455,8 @@ fn expectFilledCardRow(
     while (col < grid.cols) : (col += 1) {
         try std.testing.expect(grid.cellAt(row, col).?.style.bg.eql(fill));
     }
-    try std.testing.expect(grid.cellAt(row, grid.cols).?.style.bg.eql(.default));
+    const gap = grid.cellAt(row, grid.cols).?;
+    try std.testing.expect(gap.codepoint == ' ' and gap.style.eql(.{}));
 }
 
 fn expectUnfilledRow(grid: *const vt_emulator.Grid, row: u16) !void {
@@ -1280,7 +1492,7 @@ test "the message background starts off and a card draws its rail only" {
     const cols: u16 = 20;
     const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "hello", &.{}, cols, &.{});
     defer alloc.free(card);
-    try std.testing.expectEqualStrings("\x1b[38;5;255m┃\x1b[0m \x1b[1mhello\x1b[0m\n", card);
+    try std.testing.expectEqualStrings(shared_theme.fx_dark.user_card_marker_style ++ "┃\x1b[0m \x1b[1mhello\x1b[0m\n", card);
     var grid = try gridWithCard(alloc, card, cols, 2);
     defer grid.deinit();
     try expectUnfilledRow(&grid, 1);
@@ -1294,7 +1506,7 @@ test "with the message background on, the fill starts in the column after the ra
     const cols: u16 = 20;
     const card = try buildUserPromptCard(alloc, "hello", &.{}, cols);
     defer alloc.free(card);
-    try std.testing.expectEqualStrings("\x1b[38;5;255m┃\x1b[0m\x1b[48;5;236m \x1b[1mhello\x1b[12X\x1b[0m\n", card);
+    try std.testing.expectEqualStrings(shared_theme.fx_dark.user_card_marker_style ++ "┃\x1b[0m\x1b[48;5;236m \x1b[1mhello\x1b[12X\x1b[0m\n", card);
     var grid = try gridWithCard(alloc, card, cols, 2);
     defer grid.deinit();
     try expectFilledCardRow(&grid, 1, .{ .indexed = 255 }, dark_fill_256);
@@ -1547,6 +1759,291 @@ test "a wrapped prompt row never ends in the spaces of its wrap point" {
     try std.testing.expectEqual(WrapCut{ .keep_bytes = 4, .skip_bytes = 6 }, wrapCut("aaaa\t bbbb", 5));
 }
 
+test "a row cut inside a word leaves the sequences before the cut to the next row" {
+    // From #4663's deep review: a hard wrap kept the sequences right before
+    // the character that does not fit, so a skill token's color ended the row
+    // above its name, and a badge's link opened and closed with no text.
+    const accent = "\x1b[38;5;252m";
+    try std.testing.expectEqual(WrapCut{ .keep_bytes = 4, .skip_bytes = 4 }, wrapCut("aaaa" ++ accent ++ "skill", 4));
+    const opener = osc8_prefix ++ "file:///tmp/x.png" ++ osc8_terminator;
+    try std.testing.expectEqual(WrapCut{ .keep_bytes = 4, .skip_bytes = 4 }, wrapCut("aaaa" ++ opener ++ "[Image", 4));
+    // A link that closes before the cut closes on the row, and the next row
+    // opens no link only to close it.
+    const linked = opener ++ "abcd" ++ osc8_close;
+    try std.testing.expectEqual(WrapCut{ .keep_bytes = linked.len, .skip_bytes = linked.len }, wrapCut(linked ++ accent ++ "efgh", 4));
+    // From #5491's deep review (FXC-3834): so does a close that ends in BEL
+    // or has parameters, which the cut left to the next row.
+    inline for (.{ "\x1b]8;;\x07", "\x1b]8;id=k1;" ++ osc8_terminator }) |close| {
+        const closed = opener ++ "abcd" ++ close;
+        try std.testing.expectEqual(WrapCut{ .keep_bytes = closed.len, .skip_bytes = closed.len }, wrapCut(closed ++ accent ++ "efgh", 4));
+    }
+    // A zero-width mark after the sequences marks the character before them,
+    // so they stay on the row.
+    const marked = "abcd\x1b[1m\u{0301}";
+    try std.testing.expectEqual(WrapCut{ .keep_bytes = marked.len, .skip_bytes = marked.len }, wrapCut(marked ++ "ef", 4));
+    // A row that starts with the sequences before a character wider than it
+    // takes the character with them; before, the sequences were dropped.
+    const wide = accent ++ "\u{6f22}";
+    try std.testing.expectEqual(WrapCut{ .keep_bytes = wide.len, .skip_bytes = wide.len }, wrapCut(wide ++ "x", 1));
+}
+
+test "a skill token at a cut inside a word keeps its color on the row with its name" {
+    // From #4732's review: the drawn cells show the color, with the fill off
+    // and on.
+    const alloc = std.testing.allocator;
+    defer resetCardStyles();
+    for ([_]bool{ false, true }) |filled| for ([_]u16{ 9, 10, 14 }) |cols| {
+        errdefer std.debug.print("{d} columns, filled {}\n", .{ cols, filled });
+        if (filled) useFill(false, dark_terminal, false) else resetCardStyles();
+        // The text before the token fills its row, and no space comes before
+        // the token, so the row is cut right before it.
+        const window = cardTextWidth(cols, currentStyles().filled and cardTextWidth(cols, true) > 0);
+        const text = try std.mem.concat(alloc, u8, &.{ "aaaaaaaaaaaaaaaa"[0..window], "$review" });
+        defer alloc.free(text);
+        const tokens = [_]visual_layout.SkillTokenSpan{.{ .raw_start = window, .raw_end = window + "$review".len, .name = "review", .path = "/tmp/review" }};
+        // The same card on a wide screen shows how the token draws.
+        const wide = try buildUserPromptCardWithSkillTokens(alloc, text, &.{}, 60, &tokens);
+        defer alloc.free(wide);
+        const want = (try tokenCellForTest(alloc, wide, 60, 'r')).?;
+        const card = try buildUserPromptCardWithSkillTokens(alloc, text, &.{}, cols, &tokens);
+        defer alloc.free(card);
+        const got = (try tokenCellForTest(alloc, card, cols, 'r')).?;
+        try std.testing.expect(got.style.fg.eql(want.style.fg));
+        // The row the cut ends draws none of its text in the token's color.
+        var grid = try gridWithCard(alloc, card, cols, 12);
+        defer grid.deinit();
+        var plain: usize = 0;
+        for (1..13) |row| for (3..@as(usize, cols) + 1) |col| {
+            const cell = grid.cellAt(@intCast(row), @intCast(col)).?;
+            if (cell.codepoint != 'a') continue;
+            plain += 1;
+            try std.testing.expect(!cell.style.fg.eql(want.style.fg));
+        };
+        try std.testing.expectEqual(window, plain);
+    };
+}
+
+test "an image badge at a cut inside a word opens its link on the row with its text" {
+    // From #4732's review: the badge's link opener goes to the next row with
+    // the badge, so the row the cut ends opens no link with no text.
+    const alloc = std.testing.allocator;
+    defer resetCardStyles();
+    const images = [_]types.ImageAttachment{.{ .id = 1, .path = @constCast("/tmp/x.png"), .media_type = @constCast("image/png") }};
+    for ([_]bool{ false, true }) |filled| for ([_]u16{ 12, 14, 20 }) |cols| {
+        errdefer std.debug.print("{d} columns, filled {}\n", .{ cols, filled });
+        if (filled) useFill(false, dark_terminal, false) else resetCardStyles();
+        // The text before the badge fills its row, and no space comes before
+        // the badge, so the row is cut right before it.
+        const window = cardTextWidth(cols, currentStyles().filled and cardTextWidth(cols, true) > 0);
+        const text = try std.mem.concat(alloc, u8, &.{ "aaaaaaaaaaaaaaaaaaaa"[0..window], "[Image #1]" });
+        defer alloc.free(text);
+        const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, text, &images, cols, &.{});
+        defer alloc.free(card);
+        // The badge's text, as the rows link it.
+        var linked: std.ArrayList(u8) = .empty;
+        defer linked.deinit(alloc);
+        var rows = std.mem.splitScalar(u8, card, '\n');
+        while (rows.next()) |row| {
+            if (row.len == 0) continue;
+            var grid = try vt_emulator.Grid.init(alloc, cols, 1);
+            defer grid.deinit();
+            try grid.feed(row);
+            // Each row closes the link it opens.
+            try std.testing.expectEqual(@as(u32, 0), grid.current_style.hyperlink_id);
+            const linked_before = linked.items.len;
+            for (1..@as(usize, cols) + 1) |col| {
+                const cell = grid.cellAt(1, @intCast(col)).?;
+                if (cell.style.hyperlink_id == 0) continue;
+                try linked.append(alloc, if (cell.codepoint < 0x80) @intCast(cell.codepoint) else '?');
+            }
+            // A row that opens the link links some of its text.
+            if (linkCountsForTest(row).openers > 0) try std.testing.expect(linked.items.len > linked_before);
+        }
+        try std.testing.expectEqualStrings("[Image 1]", linked.items);
+    };
+}
+
+const LinkCounts = struct { openers: usize = 0, closes: usize = 0 };
+
+/// The OSC 8 sequences in `row` that open a link and those that close one,
+/// as the terminal reads them (`link_rows.linkSequence`).
+fn linkCountsForTest(row: []const u8) LinkCounts {
+    var counts: LinkCounts = .{};
+    var at: usize = 0;
+    while (std.mem.findPos(u8, row, at, link_rows.osc8_prefix)) |start| {
+        const end = display_width.ansiSequenceEnd(row, start);
+        if (end <= start) break;
+        at = end;
+        switch (link_rows.linkSequence(row[start..end]) orelse continue) {
+            .open => counts.openers += 1,
+            .close => counts.closes += 1,
+        }
+    }
+    return counts;
+}
+
+// From #5970's review (FXC-4269): the rows counted openers as the `ESC ]8;;`
+// sequences less the closes that end in `ESC \`, so an opener with
+// parameters did not count, and a close that ends in BEL counted as one.
+test "a card row's links count as the terminal reads them" {
+    try std.testing.expectEqual(LinkCounts{ .openers = 1, .closes = 1 }, linkCountsForTest("\x1b]8;id=1;file:///x.png\x1b\\ab\x1b]8;;\x07"));
+    try std.testing.expectEqual(LinkCounts{}, linkCountsForTest("\x1b]8;file:///x.png\x1b\\ab"));
+}
+
+/// The cell where `token`'s first character draws in `card`, at `cols`.
+fn tokenCellForTest(alloc: std.mem.Allocator, card: []const u8, cols: u16, first: u21) !?vt_emulator.Cell {
+    var grid = try gridWithCard(alloc, card, cols, 12);
+    defer grid.deinit();
+    var row: u16 = 1;
+    while (row <= 12) : (row += 1) {
+        var col: u16 = 3;
+        while (col <= cols) : (col += 1) {
+            const cell = grid.cellAt(row, col).?;
+            if (cell.codepoint == first) return cell;
+        }
+    }
+    return null;
+}
+
+test "a skill token or a badge after an indent wider than the row keeps its color and link" {
+    // From #4732's review: the indent's skip took the token's color and the
+    // badge's link opener with it, so the next row drew them plain.
+    const alloc = std.testing.allocator;
+    defer resetCardStyles();
+    const image = types.ImageAttachment{ .id = 1, .path = @constCast("/tmp/x.png"), .media_type = @constCast("image/png") };
+    const images = [_]types.ImageAttachment{image};
+    const Case = struct { indent: []const u8, token: []const u8, first: u21, cols: u16, image: bool };
+    for ([_]Case{
+        .{ .indent = "      ", .token = "$review", .first = 'r', .cols = 8, .image = false },
+        .{ .indent = "\t\t", .token = "$review", .first = 'r', .cols = 13, .image = false },
+        .{ .indent = "     ", .token = "$\u{6f22}", .first = 0x6f22, .cols = 8, .image = false },
+        .{ .indent = "      ", .token = "[Image #1]", .first = '[', .cols = 8, .image = true },
+        .{ .indent = "\t\t", .token = "[Image #1]", .first = '[', .cols = 13, .image = true },
+    }) |case| for ([_]bool{ false, true }) |filled| {
+        errdefer std.debug.print("{s}{s} at {d} columns, filled {}\n", .{ case.indent, case.token, case.cols, filled });
+        if (filled) useFill(false, dark_terminal, false) else resetCardStyles();
+        const text = try std.mem.concat(alloc, u8, &.{ case.indent, case.token });
+        defer alloc.free(text);
+        const tokens = [_]visual_layout.SkillTokenSpan{.{ .raw_start = case.indent.len, .raw_end = text.len, .name = case.token[1..], .path = "/tmp/review" }};
+        const skill: []const visual_layout.SkillTokenSpan = if (case.image) &.{} else &tokens;
+        const attached: []const types.ImageAttachment = if (case.image) &images else &.{};
+        // The same card on a wide screen shows how the token draws.
+        const wide = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, text, attached, 60, skill);
+        defer alloc.free(wide);
+        const want = (try tokenCellForTest(alloc, wide, 60, case.first)).?;
+        const narrow = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, text, attached, case.cols, skill);
+        defer alloc.free(narrow);
+        const got = (try tokenCellForTest(alloc, narrow, case.cols, case.first)).?;
+        try std.testing.expect(got.style.fg.eql(want.style.fg));
+        try std.testing.expectEqual(want.style.hyperlink_id != 0, got.style.hyperlink_id != 0);
+    };
+}
+
+test "a skill token's character past the fill keeps the token's color with the guessed fill" {
+    // From #4732's review: the split at the fill's end took the token's
+    // color before the switch to the terminal's colors, which then reset it.
+    const alloc = std.testing.allocator;
+    defer resetCardStyles();
+    useFill(false, null, false);
+    const tokens = [_]visual_layout.SkillTokenSpan{.{ .raw_start = 1, .raw_end = "a$\u{6f22}".len, .name = "\u{6f22}", .path = "/tmp/skill" }};
+    const wide = try buildUserPromptCardWithSkillTokens(alloc, "a$\u{6f22}", &.{}, 40, &tokens);
+    defer alloc.free(wide);
+    const want = (try tokenCellForTest(alloc, wide, 40, 0x6f22)).?;
+    const narrow = try buildUserPromptCardWithSkillTokens(alloc, "a$\u{6f22}", &.{}, 4, &tokens);
+    defer alloc.free(narrow);
+    const got = (try tokenCellForTest(alloc, narrow, 4, 0x6f22)).?;
+    try std.testing.expect(!want.style.fg.eql(.default));
+    try std.testing.expect(got.style.fg.eql(want.style.fg));
+}
+
+test "a wide character past the fill right after a skill token takes the terminal's colors, and the token's own keeps its color" {
+    // From #4793's review: the reset and the fill that end a token moved past
+    // the switch to the terminal's colors with the sequences for the next
+    // character, so the fill came back on a wide character past the fill,
+    // into the last column, and with a guessed fill its text color too.
+    const alloc = std.testing.allocator;
+    defer resetCardStyles();
+    const Token = visual_layout.SkillTokenSpan;
+    // `first` is the first character a token draws, and `token_wide` says,
+    // for each wide character in order, whether a token draws it.
+    const Case = struct { text: []const u8, tokens: []const Token, first: u21, wide: u21, token_wide: []const bool };
+    const cases = [_]Case{
+        .{ .text = "$a\u{6f22}", .tokens = &.{.{ .raw_start = 0, .raw_end = 2, .name = "a", .path = "/tmp/skill" }}, .first = 'a', .wide = 0x6f22, .token_wide = &.{false} },
+        .{ .text = "$\u{6f22}\u{6f22}", .tokens = &.{.{ .raw_start = 0, .raw_end = 4, .name = "\u{6f22}", .path = "/tmp/skill" }}, .first = 0x6f22, .wide = 0x6f22, .token_wide = &.{ true, false } },
+        .{ .text = "$a$\u{6f22}", .tokens = &.{
+            .{ .raw_start = 0, .raw_end = 2, .name = "a", .path = "/tmp/skill" },
+            .{ .raw_start = 2, .raw_end = 6, .name = "\u{6f22}", .path = "/tmp/skill" },
+        }, .first = 'a', .wide = 0x6f22, .token_wide = &.{true} },
+        .{ .text = "$review\u{3001}", .tokens = &.{.{ .raw_start = 0, .raw_end = 7, .name = "review", .path = "/tmp/skill" }}, .first = 'r', .wide = 0x3001, .token_wide = &.{false} },
+    };
+    const Mode = struct { light: bool, terminal: ?Rgb, truecolor: bool };
+    const modes = [_]Mode{
+        .{ .light = false, .terminal = dark_terminal, .truecolor = false },
+        .{ .light = false, .terminal = dark_terminal, .truecolor = true },
+        .{ .light = false, .terminal = null, .truecolor = false },
+        .{ .light = true, .terminal = light_terminal, .truecolor = false },
+        .{ .light = true, .terminal = null, .truecolor = false },
+    };
+    // Four columns leave the text one column on the fill, so each wide
+    // character is past it.
+    const cols: u16 = 4;
+    for (cases) |case| for (modes) |mode| {
+        errdefer std.debug.print("{s}, light {}, terminal {any}, truecolor {}\n", .{ case.text, mode.light, mode.terminal, mode.truecolor });
+        useFill(mode.light, mode.terminal, mode.truecolor);
+        const wide_card = try buildUserPromptCardWithSkillTokens(alloc, case.text, &.{}, 40, case.tokens);
+        defer alloc.free(wide_card);
+        const accent = (try tokenCellForTest(alloc, wide_card, 40, case.first)).?.style.fg;
+        try std.testing.expect(!accent.eql(.default));
+        const card = try buildUserPromptCardWithSkillTokens(alloc, case.text, &.{}, cols, case.tokens);
+        defer alloc.free(card);
+        var grid = try gridWithCard(alloc, card, cols, 12);
+        defer grid.deinit();
+        var seen: usize = 0;
+        var row: u16 = 1;
+        while (row <= grid.rows) : (row += 1) {
+            try std.testing.expect(grid.cellAt(row, cols).?.style.bg.eql(.default));
+            const cell = grid.cellAt(row, 3).?;
+            if (cell.codepoint != case.wide) continue;
+            try std.testing.expect(seen < case.token_wide.len);
+            try std.testing.expect(cell.style.bg.eql(.default));
+            if (case.token_wide[seen]) {
+                try std.testing.expect(cell.style.fg.eql(accent));
+            } else {
+                try std.testing.expect(cell.style.fg.eql(.default));
+            }
+            seen += 1;
+        }
+        try std.testing.expectEqual(case.token_wide.len, seen);
+    };
+}
+
+test "a skill token's wide character forced onto its own row leaves no blank row after it" {
+    // From #4732's review: the token's reset after the character drew a rail
+    // row of its own.
+    const alloc = std.testing.allocator;
+    defer resetCardStyles();
+    const Case = struct { text: []const u8, cols: u16, rows: usize };
+    for ([_]Case{
+        .{ .text = "$\u{6f22}", .cols = 3, .rows = 1 },
+        .{ .text = "a$\u{6f22}", .cols = 4, .rows = 2 },
+    }) |case| for ([_]bool{ false, true }) |filled| {
+        errdefer std.debug.print("{s} at {d} columns, filled {}\n", .{ case.text, case.cols, filled });
+        if (filled) useFill(false, dark_terminal, false) else resetCardStyles();
+        const start = std.mem.findScalar(u8, case.text, '$').?;
+        const tokens = [_]visual_layout.SkillTokenSpan{.{ .raw_start = start, .raw_end = case.text.len, .name = "\u{6f22}", .path = "/tmp/skill" }};
+        const card = try buildUserPromptCardWithSkillTokens(alloc, case.text, &.{}, case.cols, &tokens);
+        defer alloc.free(card);
+        var rows = std.mem.splitScalar(u8, std.mem.trimEnd(u8, card, "\n"), '\n');
+        var count: usize = 0;
+        while (rows.next()) |row| {
+            count += 1;
+            // Each row draws text after its rail and space.
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row) > 2);
+        }
+        try std.testing.expectEqual(case.rows, count);
+    };
+}
+
 test "a space at the wrap point never makes a row of its own, with the fill on and off" {
     const alloc = std.testing.allocator;
     defer resetCardStyles();
@@ -1682,10 +2179,10 @@ fn cardRowsText(alloc: std.mem.Allocator, card: []const u8, cols: u16, rows: u16
     return out.toOwnedSlice(alloc);
 }
 
-/// Every row of a filled message keeps the rail's column and the last column
-/// on the terminal background, fills the columns between them, and draws no
-/// character in the last column: the fill and the text end at the same
-/// column, and the two gaps are one column each.
+/// Every row of a filled message keeps the rail's column on the terminal
+/// background, fills the columns between the rail and the last column, and
+/// leaves the last column an empty plain cell: the fill and the text end at
+/// the same column, and the two gaps are one column each.
 fn expectFillEndsWithTheText(
     grid: *const vt_emulator.Grid,
     rows: u16,
@@ -1704,7 +2201,7 @@ fn expectFillEndsWithTheText(
         }
         const gap = grid.cellAt(row, grid.cols).?;
         try std.testing.expectEqual(@as(u21, ' '), gap.codepoint);
-        try std.testing.expect(gap.style.bg.eql(.default));
+        try std.testing.expect(gap.style.eql(.{}));
     }
 }
 
@@ -2009,8 +2506,8 @@ test "a theme change never tears the fill of a card built on another thread" {
     };
 
     const rows = [_][]const u8{
-        "\x1b[38;5;235m┃\x1b[0m\x1b[48;2;242;242;242m \x1b[1mhello\x1b[32X\x1b[0m\n",
-        "\x1b[38;5;235m┃\x1b[0m\x1b[48;2;0;11;190m \x1b[1mhello\x1b[32X\x1b[0m\n",
+        shared_theme.fx_light.user_card_marker_style ++ "┃\x1b[0m\x1b[48;2;242;242;242m \x1b[1mhello\x1b[32X\x1b[0m\n",
+        shared_theme.fx_light.user_card_marker_style ++ "┃\x1b[0m\x1b[48;2;0;11;190m \x1b[1mhello\x1b[32X\x1b[0m\n",
     };
     var torn: usize = 0;
     for (0..20_000) |_| {
@@ -2038,7 +2535,7 @@ test "user card fill continues after a skill name" {
     const cols: u16 = 30;
     const card = try buildUserPromptCardWithSkillTokens(alloc, "use $review now", &.{}, cols, &tokens);
     defer alloc.free(card);
-    try std.testing.expect(std.mem.find(u8, card, "\x1b[38;5;252mreview\x1b[0m\x1b[48;5;236m\x1b[1m now") != null);
+    try std.testing.expect(std.mem.find(u8, card, shared_theme.fx_dark.user_card_accent_style ++ "review\x1b[0m\x1b[48;5;236m\x1b[1m now") != null);
     var grid = try gridWithCard(alloc, card, cols, 2);
     defer grid.deinit();
     try expectFilledCardRow(&grid, 1, .{ .indexed = 255 }, dark_fill_256);
@@ -2214,7 +2711,8 @@ test "sent messages stay readable and keep the rail clear under every theme and 
                 while (col < cols) : (col += 1) {
                     try std.testing.expect(grid.cellAt(1, col).?.style.bg.eql(fill));
                 }
-                try std.testing.expect(grid.cellAt(1, cols).?.style.bg.eql(.default));
+                const gap = grid.cellAt(1, cols).?;
+                try std.testing.expect(gap.codepoint == ' ' and gap.style.eql(.{}));
                 const fill_rgb = shownRgb(fill, case.terminal.bg);
                 const text_rgb = shownRgb(grid.cellAt(1, 3).?.style.fg, case.terminal.fg);
                 // WCAG AA for body text.
@@ -2242,4 +2740,18 @@ test "pending terminal card keeps only the visible tail rows" {
     try std.testing.expect(std.mem.find(u8, card, "row2") == null);
     try std.testing.expect(std.mem.find(u8, card, "row3") != null);
     try std.testing.expect(std.mem.find(u8, card, "row4") != null);
+}
+
+test "a card row breaks only at a space outside a sequence, and keeps the sequence whole" {
+    // From #4741's review: the break search and the trim before it read raw
+    // bytes, so a space in an OSC 8 URL was taken as a break, and the trim
+    // took the tab off `ESC` and a tab: either row ended inside a sequence.
+    const linked = "aaaa \x1b]8;;file:///x y\x1b\\bbbb\x1b]8;;\x1b\\";
+    const link_cut = wrapCut(linked, 6);
+    try std.testing.expectEqualStrings("aaaa", linked[0..link_cut.keep_bytes]);
+    try std.testing.expectEqual(@as(usize, 5), link_cut.skip_bytes);
+    const tabbed = "ab\x1b\t cd";
+    const tab_cut = wrapCut(tabbed, 2);
+    try std.testing.expectEqualStrings("ab\x1b\t", tabbed[0..tab_cut.keep_bytes]);
+    try std.testing.expectEqual(@as(usize, 5), tab_cut.skip_bytes);
 }

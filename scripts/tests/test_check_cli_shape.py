@@ -96,7 +96,7 @@ ACP_SESSIONS = r"""fn writeModelOption(w: *std.Io.Writer) !void {
 }
 """
 
-MAIN = 'pub const version = "0.0.14";\n'
+VERSION_FILE = 'pub const version = "0.0.14";\n'
 COMMAND_SPECS = 'pub const old_spelling_removal = "0.0.17";\n'
 
 ACP_SERVER = """\
@@ -117,9 +117,20 @@ const model = io_mod.getenv("FX_MODEL");
 const home = io_mod.getenv("HOME");
 """
 
+DOCTOR_AREAS = """\
+pub const Area = enum {
+    install,
+    sessions,
+
+    pub inline fn command(comptime area: Area) []const u8 {
+        return "fx doctor " ++ @tagName(area);
+    }
+};
+"""
+
 ENV_SETTINGS = """\
 pub fn collect(arena: Allocator) ![]Override {
-    if (getenv("FX_MODEL")) |value| try list.append(arena, .{ .variable = "FX_MODEL", .key = "model", .value = value });
+    if (env.modelOverride()) |value| try list.append(arena, .{ .variable = "FX_MODEL", .key = "model", .value = value });
     return list.toOwnedSlice(arena);
 }
 """
@@ -127,7 +138,7 @@ pub fn collect(arena: Allocator) ![]Override {
 
 def registry() -> dict:
     return {
-        "env": {"FX_MODEL": {"job": "setting-override", "stability": "stable"}},
+        "env": {"FX_MODEL": {"job": "setting-override", "stability": "stable", "reader": "src/env.zig"}},
         "not_env": {},
         "external_env": ["HOME"],
         "hand_parsed_flags": {"--json": "picks the error format"},
@@ -151,9 +162,10 @@ class CheckCliShapeTests(unittest.TestCase):
             check_cli_shape.SETTINGS_KEYS: SETTINGS_KEYS,
             check_cli_shape.ACP_SESSIONS: ACP_SESSIONS,
             check_cli_shape.ACP_SERVER: ACP_SERVER,
-            check_cli_shape.MAIN: MAIN,
+            check_cli_shape.VERSION_FILE: VERSION_FILE,
             check_cli_shape.COMMAND_SPECS: COMMAND_SPECS,
             check_cli_shape.LIBFX_TYPES: LIBFX_TYPES,
+            check_cli_shape.DOCTOR_AREAS: DOCTOR_AREAS,
             "src/env.zig": ENV,
         }
         self.registry = registry()
@@ -309,6 +321,44 @@ class CheckCliShapeTests(unittest.TestCase):
         self.registry["env"]["FX_TEST_GATEWAY_CHAT_URL"]["job"] = "integration"
         self.assertOnly(self.run_check(), "env", "FX_TEST_GATEWAY_CHAT_URL has job 'integration'")
 
+    def test_a_setting_override_is_read_by_name_only_in_its_reader(self) -> None:
+        # Each form of a read counts, in any file but the reader.
+        for read in ('io_mod.getenv("FX_MODEL")', 'io_mod.envOverrideText("FX_MODEL")', 'envBoolOverride("FX_MODEL")'):
+            with self.subTest(read=read):
+                self.files["src/ui/theme.zig"] = f"const raw = {read};\n"
+                problems = self.run_check()
+                self.assertOnly(problems, "env", "FX_MODEL is read here and in its reader src/env.zig")
+                self.assertEqual(("src/ui/theme.zig", 1), (problems[0].path, problems[0].number))
+        # A comment and a test name the variable without reading it.
+        self.files["src/ui/theme.zig"] = '// was io_mod.getenv("FX_MODEL")\ntest "x" {\n    _ = io_mod.getenv("FX_MODEL");\n}\n'
+        self.assertEqual([], self.run_check())
+        # A string that holds // before the read is not a comment.
+        self.files["src/ui/theme.zig"] = 'const url = "http://x"; const raw = io_mod.getenv("FX_MODEL");\n'
+        self.assertOnly(self.run_check(), "env", "FX_MODEL is read here")
+
+    def test_a_reader_reads_its_setting_override_once(self) -> None:
+        self.files["src/env.zig"] += 'const again = io_mod.getenv("FX_MODEL");\n'
+        problems = self.run_check()
+        self.assertOnly(problems, "env", "src/env.zig reads FX_MODEL more than once")
+        self.assertEqual(("src/env.zig", 3), (problems[0].path, problems[0].number))
+
+    def test_a_setting_override_names_a_reader_that_reads_it(self) -> None:
+        del self.registry["env"]["FX_MODEL"]["reader"]
+        self.assertOnly(self.run_check(), "env", "FX_MODEL is a setting override; name the file")
+        self.registry["env"]["FX_MODEL"]["reader"] = "src/ui/theme.zig"
+        self.files["src/ui/theme.zig"] = "const nothing = 0;\n"
+        problems = self.run_check()
+        self.assertEqual(
+            ["FX_MODEL is read here and in its reader src/ui/theme.zig; call the reader, so one rule reads it",
+             "FX_MODEL's reader src/ui/theme.zig does not read it by name"],
+            [problem.message for problem in problems],
+        )
+
+    def test_only_a_setting_override_names_a_reader(self) -> None:
+        self.files["src/env.zig"] += 'const hook = io_mod.getenv("FX_TEST_HOOK");\n'
+        self.registry["env"]["FX_TEST_HOOK"] = {"job": "test", "stability": "internal", "reader": "src/env.zig"}
+        self.assertOnly(self.run_check(), "env", "FX_TEST_HOOK names a reader, but only a setting override has one")
+
     def test_overrides_fx_config_list_reports_are_stable(self) -> None:
         self.registry["env"]["FX_MODEL"]["stability"] = "internal"
         problems = self.run_check()
@@ -462,6 +512,57 @@ class CheckCliShapeTests(unittest.TestCase):
         except check_cli_shape.ShapeSourceError:
             pass
 
+    def test_a_text_that_sends_the_person_to_doctor_names_an_area(self) -> None:
+        self.files["src/env.zig"] += "\n".join([
+            "// A comment may say fx doctor.",
+            'const title = "fx doctor";',
+            'const prefix = "fx doctor: ";',
+            'const named = "run `fx doctor sessions` for recovery guidance";',
+            'const fix = "fx doctor sessions --fix";',
+            'const bare = "run `fx doctor` for recovery guidance";',
+            'const again = "run fx doctor again";',
+            'const flag = "fx doctor --deep";',
+            'const unknown = "run fx doctor mcp again";',
+            'test "tests pin any text" {',
+            '    _ = "run fx doctor again";',
+            "}",
+            "",
+        ])
+        problems = self.run_check()
+        self.assertEqual([("doctor", line) for line in (8, 9, 10, 11)], [(p.check, p.number) for p in problems], [p.render() for p in problems])
+
+    def test_doctor_area_names_are_the_enum_fields_only(self) -> None:
+        source = "\n".join([
+            "pub const Area = enum {",
+            "    /// This fx, and any other fx on PATH.",
+            "    install,",
+            "    sessions, // the saved sessions",
+            "",
+            "    pub fn heading(area: Area) []const u8 {",
+            "        return switch (area) {",
+            '            .install => "Install",',
+            '            .sessions => "Sessions",',
+            "        };",
+            "    }",
+            "};",
+            "",
+        ])
+        self.assertEqual(["install", "sessions"], check_cli_shape.doctor_area_names(source))
+        real = check_cli_shape.zig_text.read(REPO_ROOT / check_cli_shape.DOCTOR_AREAS)
+        self.assertEqual(
+            ["install", "config", "auth", "mcp", "sessions", "git", "skills", "themes"],
+            check_cli_shape.doctor_area_names(real),
+        )
+
+    def test_doctor_areas_with_an_empty_enum_is_a_source_error(self) -> None:
+        with self.assertRaises(check_cli_shape.ShapeSourceError):
+            check_cli_shape.doctor_area_names("pub const Area = enum {\n    pub fn heading() void {}\n};\n")
+
+    def test_doctor_areas_without_their_enum_is_a_source_error(self) -> None:
+        self.files[check_cli_shape.DOCTOR_AREAS] = "pub const Area = u8;\n"
+        with self.assertRaises(check_cli_shape.ShapeSourceError):
+            self.run_check()
+
     def test_real_tree_passes(self) -> None:
         problems = check_cli_shape.Checker(REPO_ROOT).run()
         self.assertEqual([], [problem.render() for problem in problems])
@@ -475,27 +576,27 @@ class CheckCliShapeTests(unittest.TestCase):
         self.assertOnly(self.run_check(), "names", 'ACP config option "fast" needs a run_options row')
 
     def test_old_spellings_must_go_once_fx_reaches_their_removal(self) -> None:
-        self.edit(check_cli_shape.MAIN, '"0.0.14"', '"0.0.17"')
+        self.edit(check_cli_shape.VERSION_FILE, '"0.0.14"', '"0.0.17"')
         self.assertOnly(self.run_check(), "removal", "fx 0.0.17 drops the old spellings")
 
     def test_removal_check_passes_when_no_spelling_is_scheduled(self) -> None:
         self.edit(check_cli_shape.COMMAND_SPECS, 'pub const old_spelling_removal = "0.0.17";\n', "")
         self.assertEqual([], self.run_check())
-        self.edit(check_cli_shape.MAIN, '"0.0.14"', '"0.0.18"')
+        self.edit(check_cli_shape.VERSION_FILE, '"0.0.14"', '"0.0.18"')
         self.assertEqual([], self.run_check())
 
     def test_a_scheduled_removal_still_fails_at_its_version(self) -> None:
         self.edit(check_cli_shape.COMMAND_SPECS, '"0.0.17"', '"0.0.18"')
-        self.edit(check_cli_shape.MAIN, '"0.0.14"', '"0.0.18"')
+        self.edit(check_cli_shape.VERSION_FILE, '"0.0.14"', '"0.0.18"')
         self.assertOnly(self.run_check(), "removal", "fx 0.0.18 drops the old spellings")
 
     def test_the_versions_are_read_from_the_bytes_of_their_files(self) -> None:
         # The deep review of #4337: check_removal read main.zig and
         # command_specs.zig with read_text(), which fails on a byte that is not
         # UTF-8, where the check reads every other Zig file as its bytes.
-        self.edit(check_cli_shape.MAIN, '"0.0.14"', '"0.0.17"')
+        self.edit(check_cli_shape.VERSION_FILE, '"0.0.14"', '"0.0.17"')
         self.run_check()
-        for path in (check_cli_shape.MAIN, check_cli_shape.COMMAND_SPECS):
+        for path in (check_cli_shape.VERSION_FILE, check_cli_shape.COMMAND_SPECS):
             target = self.root / path
             target.write_bytes(b"// \xff\n" + target.read_bytes())
         self.assertOnly(check_cli_shape.Checker(self.root).run(), "removal", "fx 0.0.17 drops the old spellings")
@@ -525,7 +626,7 @@ class CheckCliShapeTests(unittest.TestCase):
         self.assertOnly(self.run_check(), "names", "names flag --modle")
 
     def test_run_options_row_must_name_a_setting_override_variable(self) -> None:
-        self.registry["env"]["FX_MODEL"]["job"] = "internal"
+        self.registry["env"]["FX_MODEL"] = {"job": "internal", "stability": "stable"}
         self.assertOnly(self.run_check(), "names", "names FX_MODEL, which the registry doesn't list as a setting-override")
 
 

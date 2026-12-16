@@ -11,6 +11,7 @@ const core_types = @import("../../core/shared/types.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
 const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
+const tool_repair = @import("../../core/tool_repair/tool_repair.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -37,11 +38,26 @@ pub const Input = struct {
     }
 };
 
+/// The fields read_file takes, in the order its schema advertises them
+/// (`src/builtins/tools.zig` pins the two lists equal).
+pub const fields = [_][]const u8{ "path", "start_line", "line_count" };
+
+/// read_file's rules for validate-then-repair at intake (`src/core/tool_repair/`).
+pub const input_rules: tool_repair.ToolRules = .{ .repair_fn = repairCountAlias };
+
+/// `limit`, the line count other read tools take, means line_count. Nothing
+/// else is guessed: a typo, or `offset`, whose base could be 0 or 1, gets
+/// decode's correction instead.
+fn repairCountAlias(_: ?*const anyopaque, arena: Allocator, object: *std.json.ObjectMap) Allocator.Error!?[]const u8 {
+    return tool_repair.moveAlias(arena, object, "limit", "line_count");
+}
+
 /// Decodes read_file JSON into an owned Input released by ToolInput.deinit.
 pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
     var args: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "read_file" };
     var parsed = args.parse(args_json) catch |err| return .{ .failure = try args.takeFailure(err) };
     defer parsed.deinit();
+    args.onlyFields(parsed.value.object, &fields) catch |err| return .{ .failure = try args.takeFailure(err) };
     const path = args.requiredString(parsed.value.object, "path") catch |err| return .{ .failure = try args.takeFailure(err) };
     // Check the line fields before allocating the input, so a rejected call
     // leaves nothing to free.
@@ -154,10 +170,10 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
         return readFileFailure(ctx.allocator, err, target);
     };
     const text = content[0..actual_len];
-    const rel = pathing.workspaceRelativePath(arena, ctx.workspace_root, target) catch target;
+    const rel = try pathing.workspaceRelativePath(arena, ctx.workspace_root, target);
 
     if (!text_utils.isModelSafeText(text)) {
-        if (try imageToolResult(ctx, rel, text, stat.size, truncated_by_size or actual_len != stat.size)) |result| return result;
+        if (try imageToolResult(ctx, arena, rel, text, stat.size, truncated_by_size or actual_len != stat.size)) |result| return result;
         tool_dispatch.reportToolResultMemory(ctx, .{
             .model_view_covers_full_file = false,
         });
@@ -226,23 +242,35 @@ fn readIntoBuffer(reader: *std.Io.Reader, buffer: []u8) !usize {
 const max_attach_image_bytes: usize = image_data.max_encoded_image_bytes / 4 * 3;
 
 /// Attaches supported images within the absolute pixel and encoded byte
-/// limits. Oversized or incompletely read images return their source path and
-/// recovery guidance. Non-image content uses the binary-omitted summary.
+/// limits. An animated image attaches its first frame only, since some
+/// providers refuse an image with more than one frame, and the history
+/// would send it again with every request. Oversized, unreadable, or
+/// incompletely read images return their source path and recovery guidance.
+/// Non-image content uses the binary-omitted summary. `arena` holds the
+/// first frame's copy until the call ends.
 fn imageToolResult(
     ctx: tool_dispatch.DispatchContext,
+    arena: Allocator,
     rel: []const u8,
-    bytes: []const u8,
+    file_bytes: []const u8,
     file_size: u64,
     incomplete_read: bool,
 ) tool_dispatch.DispatchError!?tool_dispatch.ToolResult {
-    const mime_type = image_data.detectMediaTypeFromBytes(bytes) orelse return null;
+    const mime_type = image_data.detectMediaTypeFromBytes(file_bytes) orelse return null;
+    const first_frame: ?[]const u8 = switch (try image_data.stillImage(arena, file_bytes)) {
+        .first_frame => |copy| copy,
+        .already_still => null,
+        .unreadable => return try imageNotAttached(ctx, rel, mime_type, file_size, "the image is animated and its first frame could not be read", save_first_frame_advice),
+    };
+    const bytes = first_frame orelse file_bytes;
+    // A read limit that cut the file short can still hold its whole first frame.
+    const incomplete = incomplete_read and first_frame == null;
     const dimensions = image_data.imageDimensions(bytes);
     const encoded_len = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').calcSize(bytes.len);
-    if (incomplete_read or dimensions == null or encoded_len > image_data.max_encoded_image_bytes or
+    if (incomplete or dimensions == null or encoded_len > image_data.max_encoded_image_bytes or
         dimensions.?.exceeds(image_data.max_single_image_dimension))
     {
-        tool_dispatch.reportToolResultMemory(ctx, .{ .model_view_covers_full_file = false });
-        const reason = if (incomplete_read)
+        const reason = if (incomplete)
             "the file exceeds read_file's 10 MiB read limit"
         else if (dimensions == null)
             "the image dimensions could not be verified"
@@ -250,15 +278,15 @@ fn imageToolResult(
             "the image exceeds the 5 MiB encoded attach limit"
         else
             "the image exceeds 8000 pixels per side";
-        return .{ .success = try fmt_rt.allocPrint(
-            ctx.allocator,
-            "<path>{s}</path>\n<content>image not attached: {s} ({d} bytes); {s}. Use an available image tool to save a smaller copy to a new file, then read_file the copy. If no image tool is available, ask the user before installing one.</content>",
-            .{ rel, mime_type, file_size, reason },
-        ) };
+        return try imageNotAttached(ctx, rel, mime_type, file_size, reason, save_smaller_copy_advice);
     }
     var text: std.Io.Writer.Allocating = .init(ctx.allocator);
     errdefer text.deinit();
-    fmt_rt.print(&text.writer, "<path>{s}</path>\n<content>image attached ({s}, {d} bytes)</content>", .{ rel, mime_type, file_size }) catch return error.OutOfMemory;
+    if (first_frame != null) {
+        fmt_rt.print(&text.writer, "<path>{s}</path>\n<content>image attached ({s}, {d} bytes): the first frame only, since the image is animated</content>", .{ rel, mime_type, file_size }) catch return error.OutOfMemory;
+    } else {
+        fmt_rt.print(&text.writer, "<path>{s}</path>\n<content>image attached ({s}, {d} bytes)</content>", .{ rel, mime_type, file_size }) catch return error.OutOfMemory;
+    }
     const encoded = try ctx.allocator.alloc(u8, encoded_len);
     errdefer ctx.allocator.free(encoded);
     _ = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(encoded, bytes);
@@ -275,6 +303,25 @@ fn imageToolResult(
         .images = images,
         .is_error = false,
     } };
+}
+
+const save_smaller_copy_advice = "Use an available image tool to save a smaller copy to a new file, then read_file the copy.";
+const save_first_frame_advice = "Use an available image tool to save its first frame as a PNG file, then read_file the copy.";
+
+fn imageNotAttached(
+    ctx: tool_dispatch.DispatchContext,
+    rel: []const u8,
+    mime_type: []const u8,
+    file_size: u64,
+    reason: []const u8,
+    advice: []const u8,
+) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    tool_dispatch.reportToolResultMemory(ctx, .{ .model_view_covers_full_file = false });
+    return .{ .success = try fmt_rt.allocPrint(
+        ctx.allocator,
+        "<path>{s}</path>\n<content>image not attached: {s} ({d} bytes); {s}. {s} If no image tool is available, ask the user before installing one.</content>",
+        .{ rel, mime_type, file_size, reason, advice },
+    ) };
 }
 
 const LineRecord = struct {
@@ -588,7 +635,8 @@ fn longLineText(alloc: Allocator, line_count: usize) ![]u8 {
 }
 
 test "read_file decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
-    const arguments = "{\"path\":\"notes.txt\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    // The null field's escaped name decodes to 8 KiB, which only the parse holds.
+    const arguments = "{\"path\":\"notes.txt\",\"" ++ text_utils.repeat("\\u0070", 8 * 1024) ++ "\":null}";
     var turn: testing_allocator.TurnArena = .init();
     defer turn.deinit();
     const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments)) {
@@ -597,6 +645,39 @@ test "read_file decode parses its arguments in the scratch allocator and leaves 
     };
     try std.testing.expectEqualStrings("notes.txt", input.path);
     try std.testing.expect(turn.requested_bytes < 4096);
+}
+
+test "read_file refuses a field it does not take before reading, and names its fields" {
+    const alloc = std.testing.allocator;
+    const fields_note = "; its fields are path, start_line, line_count";
+    for ([_][2][]const u8{
+        .{ "{\"path\":\"a.txt\",\"line_cout\":1}", "read_file has no field \"line_cout\"" ++ fields_note },
+        .{ "{\"path\":\"a.txt\",\"limit\":1}", "read_file has no field \"limit\"" ++ fields_note },
+        .{ "{\"path\":\"a.txt\",\"line_count\":2,\"limit\":1}", "read_file has no field \"limit\"" ++ fields_note },
+        .{ "{\"path\":\"a.txt\",\"offset\":5}", "read_file has no field \"offset\"" ++ fields_note },
+    }) |case| {
+        switch (try decode(.{ .allocator = alloc }, case[0])) {
+            .input => |input| {
+                input.deinit(alloc);
+                return error.TestUnexpectedResult;
+            },
+            .failure => |text| {
+                defer alloc.free(text);
+                try std.testing.expectEqualStrings(case[1], text);
+            },
+        }
+    }
+    // A null asks for nothing, so it changes no range.
+    switch (try decode(.{ .allocator = alloc }, "{\"path\":\"a.txt\",\"offset\":null,\"line_count\":3}")) {
+        .input => |erased| {
+            defer erased.deinit(alloc);
+            try std.testing.expectEqual(@as(usize, 3), erased.as(Input).line_count);
+        },
+        .failure => |text| {
+            alloc.free(text);
+            return error.TestUnexpectedResult;
+        },
+    }
 }
 
 test "read_file reads workspace-relative path" {
@@ -646,6 +727,29 @@ test "read_file keeps its per-call read on the scratch allocator" {
     try std.testing.expectEqual(.success, result.status);
     // The 128 KiB file is read in the call's scratch; the turn keeps only the result text.
     try std.testing.expect(turn_state.queryCapacity() - before < 64 * 1024);
+}
+
+fn checkReadFileAllocationFailures(gpa: Allocator, workspace: []const u8) !void {
+    var input: Input = .{ .path = @constCast("notes.txt") };
+    const result = try call(
+        .{ .allocator = gpa, .scratch_allocator = gpa, .workspace_root = workspace },
+        .{ .ptr = &input, .deinit_fn = noopInputDeinit },
+    );
+    defer result.deinit(gpa);
+    try std.testing.expect(result == .success);
+}
+
+test "out of memory while showing the read path relative to the workspace is returned, never the absolute path" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+    // The file is empty so the call's arena holds no spare room when the path
+    // is made relative: with content, the arena serves that allocation from
+    // the block it took for the content, and no failure reaches it.
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "notes.txt", .data = "" });
+    try testing_allocator.expectEachAllocationFailureReturned(checkReadFileAllocationFailures, .{workspace});
 }
 
 test "read_file external absolute path preserves absolute display" {
@@ -882,6 +986,55 @@ test "read_file attaches a png image to the tool result" {
     try std.testing.expectEqualStrings("image/png", result.images[0].mime_type);
     try std.testing.expectEqualStrings(test_png_base64, result.images[0].data);
     try std.testing.expect(result.tool_result_memory.?.model_view_covers_full_file.?);
+}
+
+test "read_file attaches only the first frame of an animated gif" {
+    const alloc = std.testing.allocator;
+    const screen = "GIF89a\x01\x00\x01\x00\xf0\x00\x00\xff\x00\x00\x00\x00\xff";
+    const loop = "\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00";
+    const delay = "\x21\xf9\x04\x04\x32\x00\x00\x00";
+    const red = "\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00";
+    const blue = "\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00";
+    const animated = screen ++ loop ++ delay ++ red ++ delay ++ blue ++ "\x3b";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bug.gif", .data = animated });
+    const path = try tmpPath(alloc, tmp, "bug.gif");
+    defer alloc.free(path);
+    const args = try alloc.print("{{\"path\":\"{s}\"}}", .{path});
+    defer alloc.free(args);
+
+    const result = try dispatchReadFile(alloc, args);
+    defer result.deinit(alloc);
+
+    try std.testing.expectEqual(.success, result.status);
+    try std.testing.expect(std.mem.find(u8, result.body, "image attached (image/gif, 85 bytes): the first frame only, since the image is animated") != null);
+    try std.testing.expectEqual(@as(usize, 1), result.images.len);
+    try std.testing.expectEqualStrings("image/gif", result.images[0].mime_type);
+    var sent: [64]u8 = undefined;
+    const sent_len = try std.base64.standard.Decoder.calcSizeForSlice(result.images[0].data);
+    try std.base64.standard.Decoder.decode(sent[0..sent_len], result.images[0].data);
+    try std.testing.expectEqualSlices(u8, screen ++ delay ++ red ++ "\x3b", sent[0..sent_len]);
+}
+
+test "read_file explains an animated image whose first frame it cannot read" {
+    const alloc = std.testing.allocator;
+    // An extended WebP with the animation flag and no frame.
+    const webp = "RIFF\x16\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x02\x00\x00\x00\x02\x00\x00\x01\x00\x00";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "broken.webp", .data = webp });
+    const path = try tmpPath(alloc, tmp, "broken.webp");
+    defer alloc.free(path);
+    const args = try alloc.print("{{\"path\":\"{s}\"}}", .{path});
+    defer alloc.free(args);
+
+    const result = try dispatchReadFile(alloc, args);
+    defer result.deinit(alloc);
+
+    try std.testing.expectEqual(.success, result.status);
+    try std.testing.expect(std.mem.find(u8, result.body, "image not attached: image/webp (30 bytes); the image is animated and its first frame could not be read. Use an available image tool to save its first frame as a PNG file") != null);
+    try std.testing.expectEqual(@as(usize, 0), result.images.len);
 }
 
 test "read_file detects images by magic bytes regardless of extension" {

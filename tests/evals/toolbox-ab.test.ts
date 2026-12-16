@@ -6,15 +6,19 @@ import type { RecordedRequest } from "./prompt-cache-ab";
 import {
   MARKERS,
   TASKS,
+  candidateFailures,
   loadToolboxAbConfigFromEnv,
   mainAgentRequests,
+  missingEvidence,
   runTask,
   runToolboxAbComparison,
   sideTotals,
   summarizeConversation,
+  taskEnvs,
   writeTaskFixture,
   type ConversationSummary,
 } from "./toolbox-ab";
+import { buildTmuxLaunchCommand } from "../e2e/tmux-helpers";
 
 const tools = (...names: string[]) => names.map((name) => ({ name, description: `${name} tool` }));
 let seq = 0;
@@ -27,11 +31,37 @@ const request = (toolNames: string[], usage: RecordedRequest["usage"]): Recorded
 const usage = (noCache: number, cacheRead: number, cacheWrite = 0) => ({ noCache, cacheRead, cacheWrite });
 
 describe("toolbox A/B helpers", () => {
-  test("only requests whose tools include read_file are the main agent's", () => {
+  test("the main agent's requests are the ones that send tools, but the reviewer's, wherever read_file is placed", () => {
     const main = request(["read_file", "toolbox"], usage(10, 0));
-    const reviewer = request(["decide"], usage(5, 0));
+    // A tool placement can move read_file behind toolbox.
+    const placed = request(["shell", "toolbox"], usage(10, 0));
+    const reviewer = request(["permission_decision", "read_prior_result"], usage(5, 0));
     const title = { seq: ++seq, path: "/v4/ai/language-model", body: { prompt: [], tools: [] }, usage: null };
-    expect(mainAgentRequests([main, reviewer, title])).toEqual([main]);
+    const untooled = { seq: ++seq, path: "/v4/ai/language-model", body: { prompt: [] }, usage: null };
+    expect(mainAgentRequests([main, placed, reviewer, title, untooled])).toEqual([main, placed]);
+  });
+
+  test("a conversation is no evidence without a main-agent request or its usage, and the candidate's also fails on a wrong answer, an unclean exit, or a changed tool list", () => {
+    const right = `It returned ${MARKERS.mcp}.`;
+    const summarize = (requests: RecordedRequest[], answer = right, exitedCleanly = true) =>
+      summarizeConversation(requests, { task: "mcp", side: "candidate", model: "m", answer, exitedCleanly });
+    const good = summarize([request(["toolbox"], usage(10, 0)), request(["toolbox"], usage(2, 8))]);
+    expect(missingEvidence(good)).toEqual([]);
+    expect(candidateFailures(good)).toEqual([]);
+
+    // Only the reviewer's request: the task never reached the main agent.
+    const none = summarize([request(["permission_decision"], usage(5, 0))]);
+    expect(missingEvidence(none)).toEqual(["no main-agent request reached the proxy"]);
+    expect(candidateFailures(none)).toEqual(["no main-agent request reached the proxy"]);
+
+    const noUsage = summarize([request(["toolbox"], null), request(["toolbox"], usage(2, 8))]);
+    expect(missingEvidence(noUsage)).toEqual(["1 main-agent request reported no usage"]);
+
+    expect(candidateFailures(summarize([request(["toolbox"], usage(10, 0))], "PINEAPPLE"))).toEqual(["the answer is wrong"]);
+    expect(candidateFailures(summarize([request(["toolbox"], usage(10, 0))], right, false))).toEqual(["fx did not exit cleanly"]);
+    const changed = summarize([request(["toolbox"], usage(10, 0)), request(["toolbox", "mcp_fixture_echo"], usage(2, 8))]);
+    expect(missingEvidence(changed)).toEqual([]);
+    expect(candidateFailures(changed)).toEqual(["the main agent sent 2 tool lists"]);
   });
 
   test("a conversation counts its tool lists and the later requests' cached input", () => {
@@ -124,6 +154,54 @@ describe("toolbox A/B helpers", () => {
     expect(config.timeoutMs).toBe(400000);
   });
 
+  test("a credential that the task sets itself wins over the shell's, for the TUI task as for fx ask", () => {
+    const shell = { PATH: "/usr/bin", AI_GATEWAY_API_KEY: "shell-key", VERCEL_OIDC_TOKEN: "shell-oidc", FX_TEST_RUNNER_CANARY: "1" };
+    const env = taskEnvs({ HOME: "/tmp/example", AI_GATEWAY_API_KEY: "own-key" }, shell);
+    expect(env.tui.AI_GATEWAY_API_KEY).toBe("own-key");
+    expect(env.ask.AI_GATEWAY_API_KEY).toBe("own-key");
+    // A credential the task does not set still comes from the shell.
+    expect(env.tui.VERCEL_OIDC_TOKEN).toBe("shell-oidc");
+    expect(env.ask.VERCEL_OIDC_TOKEN).toBe("shell-oidc");
+    expect(env.tui.FX_PERMISSION_MODE).toBe("auto");
+  });
+
+  test("the TUI task's launch script holds only the task's own names, and fx ask's env is fxChildEnv's", () => {
+    const shell = {
+      PATH: "/usr/bin",
+      OTHER_SHELL_SECRET: "leak-sentinel-value",
+      AI_GATEWAY_API_KEY: "shell-gateway-key",
+      FX_TEST_RUNNER_CANARY: "1",
+    };
+    const own = { HOME: "/tmp/example", NO_COLOR: "1", FX_MODEL: "fake/model" };
+    const env = taskEnvs(own, shell);
+    const built = buildTmuxLaunchCommand({
+      cmd: "/bin/true",
+      cwd: "/tmp/example",
+      env: env.tui,
+      exitStatusPath: "/tmp/example.exit",
+      launchScriptPath: "/tmp/example.launch.sh",
+      inheritedEnv: shell,
+    });
+    // The launch script stays in the temp folder if the test process dies.
+    expect(built.launchScript).not.toContain("OTHER_SHELL_SECRET");
+    expect(built.launchScript).not.toContain("leak-sentinel-value");
+    expect(built.launchScript).not.toContain("PATH=/usr/bin");
+    expect(built.launchScript).toContain("FX_PERMISSION_MODE=auto");
+    expect(built.launchScript).toContain("FX_MODEL=fake/model");
+    // A live model needs the shell's key, which goes to tmux, never to the script.
+    expect(built.launchScript).not.toContain("shell-gateway-key");
+    expect(built.sessionEnvArgs).toEqual(["-e", "AI_GATEWAY_API_KEY=shell-gateway-key"]);
+    // fx ask starts through node's spawn, so it gets the whole environment.
+    expect(env.ask).toMatchObject({
+      PATH: "/usr/bin",
+      OTHER_SHELL_SECRET: "leak-sentinel-value",
+      AI_GATEWAY_API_KEY: "shell-gateway-key",
+      HOME: "/tmp/example",
+      FX_MODEL: "fake/model",
+    });
+    expect(env.ask.FX_PERMISSION_MODE).toBeUndefined();
+  });
+
   test("runTask removes its /tmp root and stops any started proxy when setup throws", async () => {
     const prefix = "fx-toolbox-ab-many-";
     const before = new Set(readdirSync("/tmp").filter((name) => name.startsWith(prefix)));
@@ -209,11 +287,16 @@ const live =
 
 describe.skipIf(!live)("toolbox A/B (live models)", () => {
   test(
-    "the candidate's conversations never change their tools",
+    "the candidate's conversations answer right and never change their tools, and both sides' conversations are evidence",
     async () => {
-      const { totals } = await runToolboxAbComparison();
-      const candidate = totals.find((t) => t.side === "candidate")!;
-      expect(candidate.toolsChanged).toBe(0);
+      const { summaries } = await runToolboxAbComparison();
+      expect(summaries.length).toBeGreaterThan(0);
+      const failures = summaries.flatMap((summary) =>
+        (summary.side === "candidate" ? candidateFailures(summary) : missingEvidence(summary)).map(
+          (why) => `${summary.model} ${summary.task} ${summary.side}: ${why}`,
+        ),
+      );
+      expect(failures).toEqual([]);
     },
     24 * 60 * 60 * 1000,
   );

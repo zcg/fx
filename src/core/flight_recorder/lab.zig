@@ -2,6 +2,7 @@
 //! full-disk tests (`tests/tla/drivers/flight_recorder/`). Not part of `fx`.
 
 const std = @import("std");
+const io_mod = @import("../shared/io.zig");
 const testing = std.testing;
 const fr = @import("flight_recorder.zig");
 const lab_script = @import("lab_script.zig");
@@ -148,7 +149,7 @@ pub const ProgressMap = struct {
             .read = true,
             .truncate = true,
             .exclusive = false,
-            .permissions = .fromMode(0o600),
+            .permissions = io_mod.permissionsForMode(0o600),
         });
         errdefer file.close(io);
         try file.setLength(io, byte_len);
@@ -188,7 +189,7 @@ pub fn openPrivateDir(io: std.Io, dir_path: []const u8) !std.Io.Dir {
     errdefer dir.close(io);
     const st = try dir.stat(io);
     if (st.permissions.toMode() & 0o777 != 0o700) {
-        try dir.setPermissions(io, .fromMode(0o700));
+        try dir.setPermissions(io, io_mod.permissionsForMode(0o700));
     }
     return dir;
 }
@@ -462,6 +463,7 @@ fn summarizeThread(gpa: std.mem.Allocator, tid: u32, raw_indexes: []u64) !Thread
 }
 
 test "summarizeThread collapses contiguous runs and counts unique indexes" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var input = [_]u64{ 5, 0, 2, 1, 2, 6, 8 };
     const summary = try summarizeThread(testing.allocator, 3, &input);
     defer testing.allocator.free(summary.ranges);
@@ -473,6 +475,7 @@ test "summarizeThread collapses contiguous runs and counts unique indexes" {
 }
 
 test "lab emit and read round trip preserves all indexes" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 

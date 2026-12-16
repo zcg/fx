@@ -1,5 +1,6 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
+const doctor_areas = @import("../cli/doctor_areas.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_render_runtime = @import("app_render_runtime.zig");
@@ -384,7 +385,9 @@ pub fn Runtime(comptime App: type) type {
         fn draftNotice(app: *App, agent: *AppAgent) ?[]const u8 {
             const other_screen_draft_notice = "submit or clear the prompt on another screen before updating";
             if (comptime @hasField(App, "input_runtime")) {
-                if (app.input_runtime.paste.active()) return "finish the paste before updating";
+                // A stalled paste's late rest still comes: the new fx would
+                // read it as keys.
+                if (app.input_runtime.paste.active() or app.input_runtime.late_paste.active()) return "finish the paste before updating";
                 if (app.input_runtime.composerHoldsInput()) return "submit or clear the current prompt before updating";
             }
             if (comptime agents.hasAgentField(App, "pending_images")) {
@@ -489,7 +492,7 @@ pub fn Runtime(comptime App: type) type {
 
             app.prepareResumeHandoffForUpgrade(agent) catch |err| {
                 const notice = try app.alloc.print(
-                    "update paused because this conversation is not safely resumable: {s}; run `fx doctor` for recovery guidance",
+                    "update paused because this conversation is not safely resumable: {s}; run `" ++ doctor_areas.Area.command(.sessions) ++ "` for recovery guidance",
                     .{@errorName(err)},
                 );
                 defer app.alloc.free(notice);
@@ -1005,11 +1008,17 @@ const TestApp = struct {
     model_cache: struct { menu: struct { active: bool = false } = .{} } = .{},
     skills: struct {
         active: bool = false,
-        pub fn menuVisible(self: *const @This()) bool {
+        pub fn menuVisible(self: *const @This(), _: []const u8) bool {
             return self.active;
         }
     } = .{},
-    mcp: struct { host_menu: struct { active: bool = false } = .{} } = .{},
+    mcp: struct {
+        host_menu: struct { active: bool = false } = .{},
+
+        pub fn hostMenuActive(self: *const @This()) bool {
+            return self.host_menu.active;
+        }
+    } = .{},
     auth: TestAuth = .{},
     subagents: TestSubagents = .{},
     terminal: TestTerminal = .{},
@@ -1112,7 +1121,7 @@ const TestApp = struct {
         self.held_work_logs += 1;
     }
 
-    fn writeDomainNotice(self: *TestApp, notice: types.SemanticNotice, _: bool) !void {
+    pub fn writeDomainNotice(self: *TestApp, notice: types.SemanticNotice, _: bool) !void {
         if (self.notice_fail_always) return error.WriteNoticeFailed;
         if (self.notice_fail_once) {
             self.notice_fail_once = false;
@@ -1141,7 +1150,7 @@ const StreamOnlyApp = struct {
     fn requestUpgradeRelaunch(_: *StreamOnlyApp, _: []const u8) !void {}
     fn requestResumeHandoffForUpgrade(_: *StreamOnlyApp, _: anytype) void {}
 
-    fn writeDomainNotice(self: *StreamOnlyApp, notice: types.SemanticNotice, _: bool) !void {
+    pub fn writeDomainNotice(self: *StreamOnlyApp, notice: types.SemanticNotice, _: bool) !void {
         try self.notices.appendSlice(self.alloc, notice.body);
     }
 
@@ -1180,6 +1189,7 @@ const WakeKeepingUpgradeTestApp = struct {
 };
 
 test "app_upgrade_runtime's typed-input check leaves a resize wake for the event loop" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     if (comptime @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
     defer for (stdin_pipe) |fd| {
@@ -1478,6 +1488,24 @@ test "app_upgrade_runtime waits for a draft to be sent or cleared before the res
     try std.testing.expect(app.should_exit);
 }
 
+test "app_upgrade_runtime waits while a stalled paste's late rest is dropped, so the new fx reads none of it as keys" {
+    var app = TestApp{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    app.upgrader.state = .ready;
+    app.input_runtime.late_paste.begin(.composer, 0);
+    var deps_state = TestDepsState{};
+
+    const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, (&app).agent(), deps_state.deps());
+    try std.testing.expectEqual(ApplyOutcome.waiting, outcome);
+    try std.testing.expectEqual(auto_upgrade.RestartWait.when_idle, app.upgrader.restart);
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expect(!app.should_exit);
+
+    _ = app.input_runtime.late_paste.end(.late_end_marker);
+    Runtime(TestApp).collectUpgradeFacts(&app);
+    try std.testing.expect(app.should_exit);
+}
+
 test "app_upgrade_runtime still refuses while a response streams in an app that cannot stop turns between steps" {
     var stream_app = StreamOnlyApp{ .alloc = std.testing.allocator };
     defer stream_app.notices.deinit(std.testing.allocator);
@@ -1523,7 +1551,7 @@ const NoUpgradeHostApp = struct {
     fn requestUpgradeRelaunch(_: *NoUpgradeHostApp, _: []const u8) !void {}
     fn requestResumeHandoffForUpgrade(_: *NoUpgradeHostApp, _: anytype) void {}
 
-    fn writeDomainNotice(self: *NoUpgradeHostApp, notice: types.SemanticNotice, _: bool) !void {
+    pub fn writeDomainNotice(self: *NoUpgradeHostApp, notice: types.SemanticNotice, _: bool) !void {
         try self.notices.appendSlice(self.alloc, notice.body);
     }
 
@@ -2611,23 +2639,13 @@ test "app_upgrade_runtime auto-restart holds while any menu, picker, or catalog 
 
 test "app_upgrade_runtime auto-restart holds while any stashed or off-screen draft is non-empty" {
     const alloc = std.testing.allocator;
-    {
+    // Every model picker's set-aside draft holds it: Ctrl+P's, a card's, and
+    // a worker's Gemini API key prompt's.
+    for (std.enums.values(core_input_runtime.ModelPicker)) |picker| {
         var app = TestApp{ .alloc = alloc };
         defer app.deinit();
         app.upgrader.state = .ready;
-        app.input_runtime.model_picker_draft = .{ .picker = .ctrl_p, .draft = try captureStashText(alloc, "ctrl+p draft") };
-        try expectAutoRestartHeldUntilCleared(&app, struct {
-            fn clear(a: *TestApp) void {
-                if (a.input_runtime.model_picker_draft) |*d| d.draft.deinit(a.alloc);
-                a.input_runtime.model_picker_draft = null;
-            }
-        }.clear);
-    }
-    {
-        var app = TestApp{ .alloc = alloc };
-        defer app.deinit();
-        app.upgrader.state = .ready;
-        app.input_runtime.model_picker_draft = .{ .picker = .agent_choice, .draft = try captureStashText(alloc, "card picker draft") };
+        app.input_runtime.model_picker_draft = .{ .picker = picker, .draft = try captureStashText(alloc, "picker draft") };
         try expectAutoRestartHeldUntilCleared(&app, struct {
             fn clear(a: *TestApp) void {
                 if (a.input_runtime.model_picker_draft) |*d| d.draft.deinit(a.alloc);

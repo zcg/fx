@@ -12,6 +12,7 @@ const collections = @import("../shared/collections.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const posix_symbols = @import("../shared/posix_symbols.zig");
 const catalog_state = @import("catalog_state.zig");
 const session_child_store = @import("../session/session_child_store.zig");
 const session_adapter = @import("../session/session_adapter.zig");
@@ -222,7 +223,9 @@ test "a session record names the calls of the session fx has open, after a resum
     // fx keeps `.fx` private, and resuming a session checks that.
     const fx_dir = try std.Io.Dir.path.joinZ(alloc, &.{ home, ".fx" });
     defer alloc.free(fx_dir);
-    if (std.c.chmod(fx_dir.ptr, 0o700) != 0) return error.TestChmodFailed;
+    // A Windows folder carries an inherited ACL instead of a mode, and the
+    // shared helper answers that case as an already-private folder.
+    if (posix_symbols.chmod(fx_dir.ptr, 0o700) != 0) return error.TestChmodFailed;
     var environ = std.process.Environ.Map.init(alloc);
     defer environ.deinit();
     try environ.put("HOME", home);

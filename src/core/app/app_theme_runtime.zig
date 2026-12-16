@@ -28,6 +28,25 @@ pub const State = struct {
     files_stamp: ?u64 = null,
     files_for_buf: [64]u8 = undefined,
     files_for_len: usize = 0,
+    /// The theme `/theme` chose while a finalize read the theme, which the
+    /// loop applies once the hold ends (`main.zig` `collectThemeFacts`).
+    held_choice: ?HeldChoice = null,
+
+    /// Keeps `value`, a value `/theme` took, as the choice to apply once
+    /// the hold ends, in place of one kept before.
+    pub fn holdChoice(self: *State, value: []const u8) void {
+        // A reserved word, or a name that loads, which `validThemeName` bounds.
+        std.debug.assert(value.len <= themes.max_theme_name_bytes);
+        var choice: HeldChoice = .{ .len = value.len };
+        @memcpy(choice.buf[0..value.len], value);
+        self.held_choice = choice;
+    }
+
+    /// The choice that waits, which the caller applies, and none after.
+    pub fn takeHeldChoice(self: *State) ?HeldChoice {
+        defer self.held_choice = null;
+        return self.held_choice;
+    }
 
     fn filesFor(self: *const State) []const u8 {
         return self.files_for_buf[0..self.files_for_len];
@@ -49,6 +68,15 @@ pub const State = struct {
     }
 };
 
+pub const HeldChoice = struct {
+    buf: [themes.max_theme_name_bytes]u8 = undefined,
+    len: usize,
+
+    pub fn text(self: *const HeldChoice) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
 pub fn Runtime(comptime App: type) type {
     return struct {
         /// Runs on the loop's tick, at most every `check_interval_ms`.
@@ -67,7 +95,7 @@ pub fn Runtime(comptime App: type) type {
         /// Applies the profile's theme when it differs from the one showing.
         /// `FX_THEME` wins over the setting, as it does when fx starts.
         fn followSettings(app: *App) !void {
-            if (io_mod.getenv("FX_THEME")) |value| if (value.len > 0) return;
+            if (themes.envOverride() != null) return;
             const home = io_mod.homeDir() orelse return;
             const state = &app.theme_sync;
             const stamp = try profile_shortcuts.stampOf(app.alloc, home);

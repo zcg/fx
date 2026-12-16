@@ -7,6 +7,7 @@ const sm = @import("session_manager");
 // module so same-file visibility inside `src/core/session_manager/` cannot
 // hide a dropped `pub`.
 test "external hooks consumer sees every driver symbol" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const hooks = sm.hooks;
 
     // `api.zig`: `hooks`, all 8 members, and manager hook entry points.

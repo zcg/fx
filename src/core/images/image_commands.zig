@@ -1,5 +1,4 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const clipboard_read = @import("clipboard_read.zig");
@@ -8,18 +7,15 @@ const image_attachments = @import("image_attachments.zig");
 const types = @import("../shared/types.zig");
 const entity_spans = @import("../shared/entity_spans.zig");
 const render_request = @import("../../ui/render_request.zig");
-const composer_insertion = @import("../input/composer_insertion.zig");
-const composer_stash = @import("../input/composer_stash.zig");
 const edit_contract = @import("../input/editor_state.zig");
-const edit_history = @import("../input/edit_history.zig");
-const input_limit_rejection = @import("../input/input_limit_rejection.zig");
-const picker_state = @import("../input/picker_state.zig");
 const registered_entities = @import("../input/registered_entities.zig");
-const vertical_navigation = @import("../input/vertical_navigation.zig");
 
 const clipboard_protocol = @import("../../ui/terminal/clipboard_protocol.zig");
 const io_mod = @import("../shared/io.zig");
+const builtin = @import("builtin");
 const terminal_env = @import("../shared/terminal_env.zig");
+const text_utils = @import("../shared/text_utils.zig");
+const status_note = @import("../output/status_note.zig");
 
 const InsertImageResult = enum { inserted, rejected, input_full };
 const ImageSourceLifetime = enum { retained, temporary };
@@ -36,19 +32,20 @@ pub const terminal_clipboard_denied_notice = "clipboard access denied; allow it 
 pub const ClipboardImageResult = enum { handled, no_image };
 
 fn writeInputFullNotice(app: anytype) !void {
-    try app.writeDomainNotice(.{
+    try status_note.showOn(app, .{
         .topic = "images",
         .tone = .neutral,
         .body = "input is full; image not attached",
-    }, true);
+    });
 }
 
 /// Whether Ctrl+V asks the terminal for its image instead of reading the
-/// clipboard here. Local macOS reads it itself. Over SSH the terminal must
-/// send it. Elsewhere fx asks only after the terminal has shown paste-event
-/// support, so a terminal without it gets the text paste at once.
-pub fn ctrlVAsksTerminalForImage(on_macos: bool, ssh_session: bool, paste_events_proven: bool) bool {
-    const reads_locally = on_macos and !ssh_session;
+/// clipboard here. A local macOS or Windows session reads it itself. Over SSH
+/// the terminal must send it. Elsewhere fx asks only after the terminal has
+/// shown paste-event support, so a terminal without it gets the text paste at
+/// once.
+pub fn ctrlVAsksTerminalForImage(on_native: bool, ssh_session: bool, paste_events_proven: bool) bool {
+    const reads_locally = on_native and !ssh_session;
     return !reads_locally and (ssh_session or paste_events_proven);
 }
 
@@ -70,7 +67,6 @@ pub fn Commands(comptime App: type) type {
                 const line = switch (err) {
                     error.UnsupportedImageType => try app.alloc.dupe(u8, "unsupported image type"),
                     error.FileNotFound => try app.alloc.dupe(u8, "image file not found"),
-                    error.ImageTooLarge => try app.alloc.dupe(u8, image_attachments.image_too_large_notice),
                     else => try app.alloc.print("failed to attach image: {s}", .{@errorName(err)}),
                 };
                 defer app.alloc.free(line);
@@ -86,7 +82,7 @@ pub fn Commands(comptime App: type) type {
                 },
             }
 
-            const line = try app.alloc.print("attached image: {s}", .{std.Io.Dir.path.basename(image.path)});
+            const line = try app.alloc.print("attached image: {f}", .{text_utils.terminalSafe(std.Io.Dir.path.basename(image.path))});
             defer app.alloc.free(line);
             try app.writeDomainNotice(.{ .topic = "images", .tone = .neutral, .body = line }, true);
         }
@@ -95,12 +91,12 @@ pub fn Commands(comptime App: type) type {
             const trimmed = std.mem.trim(u8, rest, " \t");
             if (std.mem.eql(u8, trimmed, "clear")) {
                 app.clearPendingImages(agent);
-                try app.writeDomainNotice(.{ .topic = "images", .tone = .neutral, .body = "cleared pending images" }, true);
+                try status_note.showOn(app, .{ .topic = "images", .tone = .neutral, .body = "cleared pending images" });
                 return;
             }
 
             if (agent.pending_images.items.len == 0) {
-                try app.writeDomainNotice(.{ .topic = "images", .tone = .neutral, .body = "no pending images" }, true);
+                try status_note.showOn(app, .{ .topic = "images", .tone = .neutral, .body = "no pending images" });
                 return;
             }
 
@@ -108,7 +104,7 @@ pub fn Commands(comptime App: type) type {
             defer out.deinit();
             try out.writer.print("{d} pending\n", .{agent.pending_images.items.len});
             for (agent.pending_images.items) |image| {
-                try out.writer.print(" - {s} ({s})\n", .{ std.Io.Dir.path.basename(image.path), image.media_type });
+                try out.writer.print(" - {f} ({s})\n", .{ text_utils.terminalSafe(std.Io.Dir.path.basename(image.path)), image.media_type });
             }
             const text = try out.toOwnedSlice();
             defer app.alloc.free(text);
@@ -119,67 +115,103 @@ pub fn Commands(comptime App: type) type {
             }, true);
         }
 
-        pub fn attachClipboard(app: *App) void {
-            // Every failure here is reported, never returned: a paste is one
-            // user action, and ending the session because the temporary folder
-            // is unwritable or the clipboard is held would lose the draft.
-            var loaded = image_attachments.loadClipboardImageAttachment(app.alloc, .{}) catch |err| {
-                // ClipboardBusy exists only on Windows. Branching at comptime
-                // keeps that error out of other targets' error sets entirely.
-                if (comptime builtin.target.os.tag == .windows) {
-                    if (err == error.ClipboardBusy) {
-                        return reportClipboardNotice(app, .neutral, "the clipboard is busy; try again");
-                    }
-                }
-                // NoClipboardImage is produced only on Windows and macOS;
-                // Linux reports Unsupported. Keep that case out of targets
-                // whose error set does not contain it.
-                if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .macos) {
-                    if (err == error.NoClipboardImage) return;
-                }
-                if (err == error.Unsupported) return;
-                const line = app.alloc.print("failed to paste clipboard image: {s}", .{@errorName(err)}) catch {
-                    return reportClipboardNotice(app, .@"error", "failed to paste clipboard image");
-                };
-                defer app.alloc.free(line);
-                return reportClipboardNotice(app, .@"error", line);
-            };
-            defer loaded.deinit(app.alloc);
-            switch (insertImageAtCursor(App, app, loaded.takeAttachment(), .temporary) catch |err| {
-                return reportClipboardNotice(app, .@"error", @errorName(err));
-            }) {
-                .inserted => app.shell.render_requests.request(.footer),
-                .rejected => {},
-                .input_full => writeInputFullNotice(app) catch |err| {
-                    reportClipboardNotice(app, .@"error", @errorName(err));
-                },
-            }
+        /// The session facts the Ctrl+V rule reads. Test apps supply the SSH
+        /// fact and the paste-event proof, as the clipboard reader is supplied.
+        fn ctrlVNeedsTerminalImage(app: *App) bool {
+            const ssh_session = if (comptime @hasDecl(App, "clipboardSshSession"))
+                app.clipboardSshSession()
+            else
+                terminal_env.sshSession();
+            const proven = if (comptime @hasDecl(App, "terminalPasteEventsProven"))
+                app.terminalPasteEventsProven()
+            else
+                false;
+            return ctrlVAsksTerminalForImage(builtin.target.os.tag == .macos or builtin.target.os.tag == .windows, ssh_session, proven);
         }
 
-        fn reportClipboardNotice(app: *App, tone: types.NoticeTone, body: []const u8) void {
-            app.writeDomainNotice(.{ .topic = "images", .tone = tone, .body = body }, true) catch {};
+        /// Asks for the clipboard image for the agent on screen and returns
+        /// at once. Where fx cannot read the clipboard itself, the terminal
+        /// sends the image later (`attachTerminalClipboardOutcome`).
+        /// Otherwise fx reads it off the input loop (`startClipboardRead`),
+        /// and `on_no_image` says what that read does when it finds none.
+        fn startClipboardImage(app: *App, on_no_image: clipboard_read.NoImage) !ClipboardImageResult {
+            if (comptime @hasDecl(App, "requestTerminalClipboardImage")) {
+                if (ctrlVNeedsTerminalImage(app)) {
+                    try app.requestTerminalClipboardImage();
+                    return .handled;
+                }
+            }
+            return startClipboardRead(app, on_no_image);
+        }
+
+        /// Ctrl+V. fx's own read starts silently, as a text paste shows
+        /// nothing first, and pastes the clipboard text instead of a notice
+        /// when it finds no image: the result is the feedback.
+        pub fn attachClipboardImage(app: *App) !ClipboardImageResult {
+            return startClipboardImage(app, .paste_text);
+        }
+
+        /// An empty bracketed paste reads only a clipboard fx can read itself:
+        /// asking the terminal on every empty paste would show an error in
+        /// terminals without the clipboard protocol, such as VS Code over SSH.
+        pub fn attachClipboardForEmptyPaste(app: *App) !void {
+            if (comptime @hasDecl(App, "requestTerminalClipboardImage")) {
+                if (!image_attachments.nativeClipboardImageReadable()) {
+                    debug_trace.logf("images", "empty paste clipboard check skipped reason=no_local_clipboard", .{});
+                    return;
+                }
+            }
+            return attachClipboard(app);
+        }
+
+        /// `/paste` and an empty paste: image only, never clipboard text.
+        /// fx's own read says "reading clipboard" and, with no image, "no
+        /// image found on clipboard". Silent where neither fx nor the
+        /// terminal can give an image.
+        pub fn attachClipboard(app: *App) !void {
+            _ = try startClipboardImage(app, .notice);
+        }
+
+        /// Starts fx's own read for the agent on screen. Only `/paste` and an
+        /// empty paste say "reading clipboard"; a refused or failed start is
+        /// reported in both modes.
+        fn startClipboardRead(app: *App, on_no_image: clipboard_read.NoImage) !ClipboardImageResult {
+            if (comptime !@hasField(App, "clipboard_read")) return .no_image;
+            // The read learns that a key field opened only after it began.
+            if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "secretEntriesOpened")) {
+                app.clipboard_read.noteKeyEntriesOpened(app.auth.secretEntriesOpened());
+            }
+            const started = app.clipboard_read.start(app.alloc, agents.screenAgentOf(app), on_no_image) catch |err| {
+                try writeClipboardPasteFailure(app, err);
+                return .handled;
+            };
+            switch (started) {
+                .started => switch (on_no_image) {
+                    .notice => try status_note.showOn(app, .{ .topic = "images", .tone = .neutral, .body = "reading clipboard" }),
+                    .paste_text => {},
+                },
+                .busy => try status_note.showOn(app, .{ .topic = "images", .tone = .neutral, .body = "already reading clipboard" }),
+                .unsupported => return .no_image,
+            }
+            return .handled;
         }
 
         /// Shows how fx's own clipboard read ended, for the agent in context,
-        /// which is the agent that asked. `draft` is that agent's stashed
-        /// draft while it is hidden, or null when it is on screen and owns
-        /// the composer. Takes the image out of `outcome`.
-        pub fn finishClipboard(app: *App, outcome: *clipboard_read.Outcome, draft: ?*composer_stash.State) !void {
+        /// which is the agent that asked, and puts its image into the
+        /// composer. A hidden agent's draft is in the composer's place for
+        /// it (`app_input_runtime` `editHiddenDraft`). Takes the image out
+        /// of `outcome`.
+        pub fn finishClipboard(app: *App, outcome: *clipboard_read.Outcome) !void {
             switch (outcome.*) {
                 .image => |*loaded| {
-                    const result = if (draft) |stash| inserted: {
-                        var composer: DraftComposer = .init(stash);
-                        defer composer.deinit(app.alloc);
-                        break :inserted try insertImageInto(App, app, &composer, loaded.takeAttachment(), .temporary);
-                    } else try insertImageAtCursor(App, app, loaded.takeAttachment(), .temporary);
-                    switch (result) {
+                    switch (try insertImageAtCursor(App, app, loaded.takeAttachment(), .temporary)) {
                         .inserted => app.shell.render_requests.request(.footer),
                         .rejected => {},
                         .input_full => try writeInputFullNotice(app),
                     }
                 },
-                .no_image => try app.writeDomainNotice(.{ .topic = "images", .tone = .neutral, .body = no_clipboard_image_notice }, true),
-                .timed_out => try app.writeDomainNotice(.{ .topic = "images", .tone = .@"error", .body = "clipboard read timed out" }, true),
+                .no_image => try status_note.showOn(app, .{ .topic = "images", .tone = .neutral, .body = no_clipboard_image_notice }),
+                .timed_out => try status_note.showOn(app, .{ .topic = "images", .tone = .@"error", .body = "clipboard read timed out" }),
                 .failed => |err| try writeClipboardPasteFailure(app, err),
             }
         }
@@ -201,20 +233,20 @@ pub fn Commands(comptime App: type) type {
                 .denied => .{ .topic = "images", .tone = .@"error", .body = terminal_clipboard_denied_notice },
                 .busy => .{ .topic = "images", .tone = .@"error", .body = terminal_clipboard_busy_notice },
                 .timed_out => .{ .topic = "images", .tone = .@"error", .body = "terminal didn't send the clipboard image; paste again" },
-                .too_large => return writeImageTooLargeNotice(app),
+                .too_large => return writeImageTooLargeNotice(app, .{ .name = null, .size_bytes = null, .is_png = true }),
                 .malformed => .{ .topic = "images", .tone = .@"error", .body = "terminal sent an unreadable clipboard image; paste again" },
             };
-            try app.writeDomainNotice(notice, true);
+            try status_note.showOn(app, notice);
         }
 
         fn attachTerminalClipboardImage(app: *App, bytes: []const u8) !void {
             var loaded = image_attachments.clipboardImageAttachmentFromBytes(app.alloc, bytes) catch |err| return switch (err) {
-                error.UnsupportedImageType => app.writeDomainNotice(.{
+                error.UnsupportedImageType => status_note.showOn(app, .{
                     .topic = "images",
                     .tone = .@"error",
                     .body = "unsupported image type",
-                }, true),
-                error.ImageTooLarge => writeImageTooLargeNotice(app),
+                }),
+                error.ImageTooLarge => writeImageTooLargeNotice(app, .{ .name = null, .size_bytes = bytes.len, .is_png = image_attachments.isPng(bytes) }),
                 else => writeClipboardPasteFailure(app, err),
             };
             defer loaded.deinit(app.alloc);
@@ -226,48 +258,47 @@ pub fn Commands(comptime App: type) type {
         }
 
         fn writeClipboardPasteFailure(app: *App, err: anyerror) !void {
+            if (comptime builtin.target.os.tag == .windows) {
+                if (err == error.ClipboardBusy) {
+                    return status_note.showOn(app, .{ .topic = "images", .tone = .neutral, .body = "the clipboard is busy; try again" });
+                }
+            }
             const line = try app.alloc.print("failed to paste clipboard image: {s}", .{@errorName(err)});
             defer app.alloc.free(line);
-            try app.writeDomainNotice(.{ .topic = "images", .tone = .@"error", .body = line }, true);
+            try status_note.showOn(app, .{ .topic = "images", .tone = .@"error", .body = line });
         }
 
-        fn writeImageTooLargeNotice(app: *App) !void {
-            try app.writeDomainNotice(.{
+        fn writeImageTooLargeNotice(app: *App, image: image_attachments.TooLargeImage) !void {
+            const notice = try image_attachments.tooLargeNotice(app.alloc, image);
+            defer app.alloc.free(notice);
+            try status_note.showOn(app, .{
                 .topic = "images",
                 .tone = .@"error",
-                .body = image_attachments.image_too_large_notice,
-            }, true);
+                .body = notice,
+            });
         }
 
+        /// A clipboard read whose agent has closed: its image has nowhere to
+        /// go, so it is dropped with a notice and a trace line.
         pub fn dropClipboard(app: *App, outcome: *const clipboard_read.Outcome) !void {
             debug_trace.logf("images", "event=clipboard_read_dropped reason=agent_closed outcome={s}", .{@tagName(outcome.*)});
             if (outcome.* != .image) return;
-            try app.writeDomainNotice(.{
+            try status_note.showOn(app, .{
                 .topic = "images",
                 .tone = .neutral,
                 .body = "clipboard image not attached: the agent that asked has closed",
-            }, true);
+            });
         }
 
+        /// Inserts `image`'s placeholder at the composer's cursor and
+        /// attaches it to the agent in context.
         fn insertImageAtCursor(
             comptime A: type,
             app: *A,
             image: types.ImageAttachment,
             source_lifetime: ImageSourceLifetime,
         ) !InsertImageResult {
-            return insertImageInto(A, app, &app.input_runtime, image, source_lifetime);
-        }
-
-        /// Inserts `image`'s placeholder at `composer`'s cursor and attaches
-        /// it to the agent in context: the live composer, or a hidden
-        /// agent's `DraftComposer`.
-        fn insertImageInto(
-            comptime A: type,
-            app: *A,
-            composer: anytype,
-            image: types.ImageAttachment,
-            source_lifetime: ImageSourceLifetime,
-        ) !InsertImageResult {
+            const composer = &app.input_runtime;
             var attached = image;
             var owns_attached = true;
             defer if (owns_attached) image_attachments.discardImageAttachment(app.alloc, attached);
@@ -287,10 +318,17 @@ pub fn Commands(comptime App: type) type {
             if (!composer.insertionState().canInsert(placeholder.len, max_input_len)) {
                 return .input_full;
             }
+            // The image matters more than the space after it: a draft with
+            // room for only the placeholder gets the placeholder alone.
+            const separator: []const u8 = if (registered_entities.imageSeparatorNeeded(
+                composer.edit_state.input.items,
+                composer.edit_state.cursor,
+            ) and composer.insertionState().canInsert(placeholder.len + 1, max_input_len)) " " else "";
+            const inserted_len = placeholder.len + separator.len;
 
             try composer.edit_state.input.ensureUnusedCapacity(
                 app.alloc,
-                placeholder.len,
+                inserted_len,
             );
             try agents.screenAgentOf(app).pending_images.ensureUnusedCapacity(app.alloc, 1);
             if (comptime @hasField(@TypeOf(composer.*), "entities")) {
@@ -313,6 +351,7 @@ pub fn Commands(comptime App: type) type {
                 app.alloc,
                 placeholder,
             );
+            composer.insertionState().insertSliceAssumeCapacity(app.alloc, separator);
             if (comptime @hasField(@TypeOf(composer.*), "entities")) {
                 composer.entities.registerImageTokenAssumeCapacity(.{
                     .id = id,
@@ -320,6 +359,7 @@ pub fn Commands(comptime App: type) type {
                         .raw_start = raw_start,
                         .raw_end = raw_start + placeholder.len,
                     },
+                    .owns_trailing_separator = separator.len > 0,
                 });
             }
             if (agents.screenAgentOf(app).pending_images.items.len > 0) {
@@ -336,46 +376,6 @@ pub fn Commands(comptime App: type) type {
         }
     };
 }
-
-/// A hidden agent's stashed draft, as a composer to insert into. The live
-/// composer's picker belongs to the agent on screen, so insertion here
-/// reconciles a scratch picker and leaves the visible one alone.
-const DraftComposer = struct {
-    edit_state: *edit_contract.State,
-    entities: *registered_entities.State,
-    edit_history: *edit_history.State,
-    vertical_navigation: *vertical_navigation.State,
-    picker: picker_state.State = .{},
-    input_limit_rejection: input_limit_rejection.State = .{},
-
-    fn init(draft: *composer_stash.State) DraftComposer {
-        return .{
-            .edit_state = &draft.edit,
-            .entities = &draft.entities,
-            .edit_history = &draft.edit_history,
-            .vertical_navigation = &draft.vertical_navigation,
-        };
-    }
-
-    fn deinit(self: *DraftComposer, alloc: std.mem.Allocator) void {
-        self.picker.deinit(alloc);
-    }
-
-    fn insertionState(self: *DraftComposer) composer_insertion.State {
-        return .{
-            .edit = self.edit_state,
-            .history = self.edit_history,
-            .picker = &self.picker,
-            .entities = self.entities,
-            .vertical_navigation = self.vertical_navigation,
-            .input_limit_rejection = &self.input_limit_rejection,
-        };
-    }
-
-    pub fn historyBoundary(self: *DraftComposer, alloc: std.mem.Allocator) void {
-        self.edit_history.reset(alloc);
-    }
-};
 
 fn noClipboardImage(_: ?*anyopaque, _: std.mem.Allocator, _: image_attachments.CaptureBudget) anyerror!image_attachments.ClipboardImageAttachment {
     return error.NoClipboardImage;
@@ -606,8 +606,9 @@ test "attachPath inserts placeholder at cursor and tracks the attachment" {
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
     try std.testing.expectEqualStrings("image/png", app.agent().pending_images.items[0].media_type);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items[0].id);
-    try std.testing.expectEqualStrings("[Image #1]", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqual(@as(usize, "[Image #1]".len), app.input_runtime.edit_state.cursor);
+    try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, "[Image #1] ".len), app.input_runtime.edit_state.cursor);
+    try std.testing.expect(app.input_runtime.entities.image_tokens.items[0].owns_trailing_separator);
     try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
     try std.testing.expectEqual(
         entity_spans.Span{ .raw_start = 0, .raw_end = "[Image #1]".len },
@@ -671,8 +672,8 @@ test "attachPath keeps image ids stable across turns" {
 
     try Commands(FakeApp).attachPath(&app, one);
     try Commands(FakeApp).attachPath(&app, two);
-    try std.testing.expectEqualStrings("[Image #1][Image #2]", app.input_runtime.edit_state.input.items);
-    try expectBadgeProjection(alloc, &app, "[Image 1][Image 2]");
+    try std.testing.expectEqualStrings("[Image #1] [Image #2] ", app.input_runtime.edit_state.input.items);
+    try expectBadgeProjection(alloc, &app, "[Image 1] [Image 2] ");
 
     // Submitting the turn releases the draft; the session id counter survives it.
     app.clearPendingImages(app.agent());
@@ -682,8 +683,8 @@ test "attachPath keeps image ids stable across turns" {
     try Commands(FakeApp).attachPath(&app, three);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
     try std.testing.expectEqual(@as(usize, 3), app.agent().pending_images.items[0].id);
-    try std.testing.expectEqualStrings("[Image #3]", app.input_runtime.edit_state.input.items);
-    try expectBadgeProjection(alloc, &app, "[Image 3]");
+    try std.testing.expectEqualStrings("[Image #3] ", app.input_runtime.edit_state.input.items);
+    try expectBadgeProjection(alloc, &app, "[Image 3] ");
 }
 
 test "attachPath after a resumed session badges the next collision-free id" {
@@ -707,7 +708,59 @@ test "attachPath after a resumed session badges the next collision-free id" {
     try Commands(FakeApp).attachPath(&app, path);
 
     try std.testing.expectEqual(@as(usize, 3), app.agent().pending_images.items[0].id);
-    try expectBadgeProjection(alloc, &app, "[Image 3]");
+    try expectBadgeProjection(alloc, &app, "[Image 3] ");
+}
+
+test "the /image and /images notices draw a file name terminal-safe" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const name = "shot\x1b[31m\x07.png";
+    try writeTestImage(&tmp, name);
+    const path = try realTmpPath(alloc, &tmp, name);
+    defer alloc.free(path);
+    const root = try realTmpPath(alloc, &tmp, ".");
+    defer alloc.free(root);
+    const snapshot_dir = try std.Io.Dir.path.join(alloc, &.{ root, "snapshots" });
+    defer alloc.free(snapshot_dir);
+
+    var app = FakeApp{ .alloc = alloc, .snapshot_dir = snapshot_dir };
+    defer app.deinit();
+    try Commands(FakeApp).attachPath(&app, path);
+    try Commands(FakeApp).managePending(&app, app.agent(), "");
+
+    try expectTranscriptContains(&app, "attached image: shot\\x1b[31m\\x07.png");
+    try expectTranscriptContains(&app, " - shot\\x1b[31m\\x07.png (image/png)");
+    try std.testing.expect(std.mem.findScalar(u8, app.text(), 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, app.text(), 0x07) == null);
+}
+
+test "a PNG path over 20 MiB attaches as a smaller JPEG copy, and the notice says so" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const png_downscale = @import("png_downscale.zig");
+    const small = try png_downscale.testSolidGrayPng(alloc, 300, 200, 40);
+    defer alloc.free(small);
+    const png = try png_downscale.testPaddedPng(alloc, small, image_attachments.max_image_bytes);
+    defer alloc.free(png);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "CleanShot 2026-12-10.png", .data = png });
+    const path = try realTmpPath(alloc, &tmp, "CleanShot 2026-12-10.png");
+    defer alloc.free(path);
+    const root = try realTmpPath(alloc, &tmp, ".");
+    defer alloc.free(root);
+    const snapshot_dir = try std.Io.Dir.path.join(alloc, &.{ root, "snapshots" });
+    defer alloc.free(snapshot_dir);
+
+    var app = FakeApp{ .alloc = alloc, .next_image_id_counter = 6, .snapshot_dir = snapshot_dir };
+    defer app.deinit();
+    try Commands(FakeApp).attachPath(&app, path);
+
+    try std.testing.expectEqualStrings("[Image #6] ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
+    try std.testing.expectEqualStrings("image/jpeg", app.agent().pending_images.items[0].media_type);
+    try expectTranscriptContains(&app, "Image #6 (CleanShot 2026-12-10.png) is a 300×200 PNG of 20.0 MiB, more than a model takes (5 MiB encoded and 8000 pixels per side), so fx attached a 300×200 JPEG copy of ");
+    try std.testing.expect(std.mem.find(u8, app.text(), "exceeds") == null);
 }
 
 test "path and clipboard insertion recover from provider size rejection without mutating the draft" {
@@ -752,7 +805,7 @@ test "path and clipboard insertion recover from provider size rejection without 
     try std.testing.expectEqual(@as(usize, 1), app.notice_count);
     try std.testing.expectEqual(types.NoticeTone.@"error", app.last_tone.?);
     try std.testing.expectEqualStrings(
-        "image exceeds the 20 MiB limit\n",
+        "Image #8 (provider-too-large.png) is 20.0 MiB, more than a model takes, and fx could not read this PNG to make a smaller copy, so fx did not attach it. Attach a smaller copy.\n",
         app.text(),
     );
     try std.testing.expectEqual(@as(usize, 0), try countSnapshotFiles(snapshot_dir));
@@ -921,7 +974,7 @@ fn checkImageInsertionAllocationFailureIsAtomic(
     };
 
     allocation_count.* = failing.alloc_index - start_alloc_index;
-    try std.testing.expectEqualStrings("[Image #7]", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("[Image #7] ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
     try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
     try std.testing.expectEqual(@as(usize, 8), app.next_image_id_counter);
@@ -1108,9 +1161,29 @@ test "attachPath inserts at the cursor position with surrounding text" {
 
     try Commands(FakeApp).attachPath(&app, path);
 
-    try std.testing.expectEqualStrings("ab[Image #1]XY", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqual(@as(usize, "ab[Image #1]".len), app.input_runtime.edit_state.cursor);
+    try std.testing.expectEqualStrings("ab[Image #1] XY", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, "ab[Image #1] ".len), app.input_runtime.edit_state.cursor);
     try std.testing.expectEqual(@as(usize, 1), app.input_runtime.history_boundary_count);
+}
+
+test "attachPath adds no space before whitespace that already follows the cursor" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestImage(&tmp, "shot.png");
+    const path = try realTmpPath(alloc, &tmp, "shot.png");
+    defer alloc.free(path);
+
+    var app = FakeApp{ .alloc = alloc };
+    defer app.deinit();
+    try app.input_runtime.edit_state.input.appendSlice(alloc, "ab XY");
+    app.input_runtime.edit_state.cursor = 2;
+
+    try Commands(FakeApp).attachPath(&app, path);
+
+    try std.testing.expectEqualStrings("ab[Image #1] XY", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, "ab[Image #1]".len), app.input_runtime.edit_state.cursor);
+    try std.testing.expect(!app.input_runtime.entities.image_tokens.items[0].owns_trailing_separator);
 }
 
 test "attachPath at distinct cursor positions assigns ids in order of attachment" {
@@ -1136,7 +1209,7 @@ test "attachPath at distinct cursor positions assigns ids in order of attachment
     app.input_runtime.edit_state.cursor = 0;
     try Commands(FakeApp).attachPath(&app, path_b);
 
-    try std.testing.expectEqualStrings("[Image #2]hello[Image #1]", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("[Image #2] hello[Image #1] ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 2), app.agent().pending_images.items.len);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items[0].id);
     try std.testing.expectEqual(@as(usize, 2), app.agent().pending_images.items[1].id);
@@ -1242,7 +1315,68 @@ test "an empty paste never asks the terminal for the clipboard" {
     var app = FakeApp{ .alloc = alloc };
     defer app.deinit();
 
-    Commands(FakeApp).attachClipboard(&app);
+    try Commands(FakeApp).attachClipboardForEmptyPaste(&app);
+
+    try std.testing.expectEqual(@as(usize, 0), app.terminal_clipboard_requests);
+    try std.testing.expectEqual(@as(usize, 0), app.transcript.items.len);
+}
+
+test "clipboard image request rule asks the terminal only over SSH or once paste events are proven" {
+    try std.testing.expect(!ctrlVAsksTerminalForImage(false, false, false));
+    try std.testing.expect(ctrlVAsksTerminalForImage(false, false, true));
+    try std.testing.expect(ctrlVAsksTerminalForImage(false, true, false));
+    try std.testing.expect(!ctrlVAsksTerminalForImage(true, false, false));
+    try std.testing.expect(!ctrlVAsksTerminalForImage(true, false, true));
+    try std.testing.expect(ctrlVAsksTerminalForImage(true, true, false));
+}
+
+test "clipboard image stays local on Linux before paste events are proven" {
+    if (builtin.target.os.tag == .macos) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    var app = FakeApp{ .alloc = alloc };
+    defer app.deinit();
+
+    const result = try Commands(FakeApp).attachClipboardImage(&app);
+    try std.testing.expect(result == .no_image);
+    try std.testing.expectEqual(@as(usize, 0), app.terminal_clipboard_requests);
+}
+
+test "clipboard image asks the terminal on Linux once paste events are proven" {
+    if (builtin.target.os.tag == .macos) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    var app = FakeApp{ .alloc = alloc, .paste_events_proven = true };
+    defer app.deinit();
+
+    const result = try Commands(FakeApp).attachClipboardImage(&app);
+    try std.testing.expect(result == .handled);
+    try std.testing.expectEqual(@as(usize, 1), app.terminal_clipboard_requests);
+}
+
+test "clipboard image asks the terminal over SSH before paste events are proven" {
+    if (builtin.target.os.tag == .macos) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    var app = FakeApp{ .alloc = alloc, .clipboard_over_ssh = true };
+    defer app.deinit();
+
+    const result = try Commands(FakeApp).attachClipboardImage(&app);
+    try std.testing.expect(result == .handled);
+    try std.testing.expectEqual(@as(usize, 1), app.terminal_clipboard_requests);
+}
+
+test "over SSH Ctrl+V and /paste ask the terminal and never start fx's own read" {
+    const alloc = std.testing.allocator;
+    var app = FakeApp{
+        .alloc = alloc,
+        .clipboard_over_ssh = true,
+        .clipboard_read = .{ .loader = .{ .load = noClipboardImage } },
+    };
+    defer app.deinit();
+
+    try std.testing.expectEqual(ClipboardImageResult.handled, try Commands(FakeApp).attachClipboardImage(&app));
+    try Commands(FakeApp).attachClipboard(&app);
 
     try std.testing.expectEqual(@as(usize, 2), app.terminal_clipboard_requests);
     try std.testing.expect(app.clipboard_read.phase == .idle);
@@ -1267,7 +1401,7 @@ test "a terminal clipboard image is inserted at the cursor as a snapshot" {
 
     try Commands(FakeApp).attachTerminalClipboardOutcome(&app, outcome);
 
-    try std.testing.expectEqualStrings("[Image #1]", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("[Image #1] ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
     const pending = app.agent().pending_images.items[0];
     try std.testing.expectEqualStrings("image/png", pending.media_type);
@@ -1284,7 +1418,7 @@ test "terminal clipboard failures leave the draft alone and say what to do" {
         .{ .outcome = .denied, .needle = "clipboard access denied", .tone = .@"error" },
         .{ .outcome = .busy, .needle = "terminal clipboard is busy", .tone = .@"error" },
         .{ .outcome = .timed_out, .needle = "didn't send the clipboard image", .tone = .@"error" },
-        .{ .outcome = .too_large, .needle = image_attachments.image_too_large_notice, .tone = .@"error" },
+        .{ .outcome = .too_large, .needle = "The clipboard image is more than the 64 MiB fx reads, so fx did not attach it. Attach a smaller copy.", .tone = .@"error" },
         .{ .outcome = .malformed, .needle = "unreadable clipboard image", .tone = .@"error" },
     };
     for (cases) |case| {
@@ -1384,9 +1518,9 @@ test "attachClipboard returns while the clipboard export blocks and refuses a se
     var finished = try takeClipboardRead(&app);
     defer finished.outcome.deinit(alloc);
     try std.testing.expectEqual(@as(?*const anyopaque, app.agent()), finished.requester);
-    try Commands(FakeApp).finishClipboard(&app, &finished.outcome, null);
+    try Commands(FakeApp).finishClipboard(&app, &finished.outcome);
 
-    try std.testing.expectEqualStrings("typed [Image #1]", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("typed [Image #1] ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
     try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.image_tokens.items.len);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
@@ -1425,41 +1559,6 @@ test "attachClipboard reports a worker that failed to start" {
     try std.testing.expectEqual(@as(u32, 0), held.calls.load(.seq_cst));
 }
 
-test "finishClipboard puts the image into a hidden agent's stashed draft and leaves the composer alone" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try realTmpPath(alloc, &tmp, ".");
-    defer alloc.free(root);
-    const snapshot_dir = try std.Io.Dir.path.join(alloc, &.{ root, "snapshots" });
-    defer alloc.free(snapshot_dir);
-
-    var app = FakeApp{ .alloc = alloc, .snapshot_dir = snapshot_dir };
-    defer app.deinit();
-    try app.input_runtime.edit_state.input.appendSlice(alloc, "visible draft");
-    app.input_runtime.edit_state.cursor = 7;
-
-    var stash: composer_stash.State = .{};
-    defer stash.deinit(alloc);
-    try stash.edit.input.appendSlice(alloc, "hidden draft");
-    stash.edit.cursor = "hidden".len;
-
-    var outcome: clipboard_read.Outcome = .{ .image = try testClipboardImage(alloc, &tmp, "clipboard-hidden") };
-    defer outcome.deinit(alloc);
-    try Commands(FakeApp).finishClipboard(&app, &outcome, &stash);
-
-    try std.testing.expectEqualStrings("hidden[Image #1] draft", stash.edit.input.items);
-    try std.testing.expectEqual(@as(usize, "hidden[Image #1]".len), stash.edit.cursor);
-    try std.testing.expectEqual(@as(usize, 1), stash.entities.image_tokens.items.len);
-    try std.testing.expectEqual(@as(usize, "hidden".len), stash.entities.image_tokens.items[0].span.raw_start);
-    try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
-    // The composer belongs to the agent on screen and is untouched.
-    try std.testing.expectEqualStrings("visible draft", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqual(@as(usize, 7), app.input_runtime.edit_state.cursor);
-    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.image_tokens.items.len);
-    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.history_boundary_count);
-}
-
 test "finishClipboard reports a full composer and removes the clipboard's temp file" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1472,7 +1571,7 @@ test "finishClipboard reports a full composer and removes the clipboard's temp f
     var outcome: clipboard_read.Outcome = .{ .image = try testClipboardImage(alloc, &tmp, "clipboard-full-finish") };
     const source_dir = try alloc.dupe(u8, outcome.image.source_dir);
     defer alloc.free(source_dir);
-    try Commands(FakeApp).finishClipboard(&app, &outcome, null);
+    try Commands(FakeApp).finishClipboard(&app, &outcome);
     outcome.deinit(alloc);
 
     try std.testing.expectEqualStrings("input is full; image not attached\n", app.text());
@@ -1487,12 +1586,12 @@ test "finishClipboard shows a missing image, a timeout, and a failure as notices
     defer app.deinit();
 
     var no_image: clipboard_read.Outcome = .no_image;
-    try Commands(FakeApp).finishClipboard(&app, &no_image, null);
+    try Commands(FakeApp).finishClipboard(&app, &no_image);
     var timed_out: clipboard_read.Outcome = .timed_out;
-    try Commands(FakeApp).finishClipboard(&app, &timed_out, null);
+    try Commands(FakeApp).finishClipboard(&app, &timed_out);
     try std.testing.expectEqual(types.NoticeTone.@"error", app.last_tone.?);
     var failed: clipboard_read.Outcome = .{ .failed = error.AccessDenied };
-    try Commands(FakeApp).finishClipboard(&app, &failed, null);
+    try Commands(FakeApp).finishClipboard(&app, &failed);
 
     try std.testing.expectEqualStrings(
         "no image found on clipboard\nclipboard read timed out\nfailed to paste clipboard image: AccessDenied\n",
@@ -1533,7 +1632,7 @@ test "attachClipboard never reads clipboard text" {
     var finished = try takeClipboardRead(&app);
     defer finished.outcome.deinit(alloc);
     try std.testing.expect(finished.on_no_image == .notice);
-    try Commands(FakeApp).finishClipboard(&app, &finished.outcome, null);
+    try Commands(FakeApp).finishClipboard(&app, &finished.outcome);
 
     try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
     try std.testing.expectEqualStrings("reading clipboard\nno image found on clipboard\n", app.text());

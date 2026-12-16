@@ -1,6 +1,6 @@
 //! Allocators for tests: one with a repeatable allocation sequence, one
-//! that counts what code holds, and one that checks what code wipes before
-//! it gives a block back.
+//! that counts what code holds, and two that check what code wipes: before
+//! it gives a block back, and in the blocks it still holds.
 
 const std = @import("std");
 
@@ -93,6 +93,46 @@ pub const OneShotFailure = struct {
         self.child.rawFree(memory, alignment, ret_addr);
     }
 };
+
+/// Runs `check`, which takes an allocator first and then `extra_args`, once
+/// for each allocation it makes, with that one allocation refused, and
+/// expects `error.OutOfMemory` from each run. A run that succeeds after its
+/// allocation was refused swallowed the error, so this returns
+/// `error.SwallowedOutOfMemoryError`. `std.testing.checkAllAllocationFailures`
+/// runs first, for the leaks on each error path.
+pub fn expectEachAllocationFailureReturned(comptime check: anytype, extra_args: anytype) !void {
+    try std.testing.checkAllAllocationFailures(no_resize, check, extra_args);
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var once: OneShotFailure = .{ .child = no_resize, .fail_index = fail_index };
+        if (@call(.auto, check, .{once.allocator()} ++ extra_args)) |_| {
+            if (once.induced) return error.SwallowedOutOfMemoryError;
+            return;
+        } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+    }
+}
+
+fn copyOrFallBack(gpa: std.mem.Allocator, text: []const u8) !void {
+    const first = gpa.dupe(u8, text) catch null;
+    defer if (first) |copy| gpa.free(copy);
+    const second = try gpa.dupe(u8, text);
+    gpa.free(second);
+}
+
+fn copyTwice(gpa: std.mem.Allocator, text: []const u8) !void {
+    const first = try gpa.dupe(u8, text);
+    defer gpa.free(first);
+    const second = try gpa.dupe(u8, text);
+    gpa.free(second);
+}
+
+test "expectEachAllocationFailureReturned finds an out of memory that a later allocation would hide" {
+    try expectEachAllocationFailureReturned(copyTwice, .{"text"});
+    try std.testing.expectError(
+        error.SwallowedOutOfMemoryError,
+        expectEachAllocationFailureReturned(copyOrFallBack, .{"text"}),
+    );
+}
 
 test "OneShotFailure refuses its one allocation and forwards the rest" {
     var once: OneShotFailure = .{ .child = std.testing.allocator, .fail_index = 1 };
@@ -234,6 +274,88 @@ test "ReleaseScan counts the blocks given back that still hold the needle" {
     a.rawFree(moved, .of(u8), @returnAddress());
     try std.testing.expectEqual(@as(usize, 4), scan.released);
     try std.testing.expectEqual(@as(usize, 2), scan.holding);
+}
+
+/// `std.testing.allocator` that lists the blocks it gave out and has not got
+/// back, so a test can count the ones still held that hold `needle`, such as
+/// a connection a pool keeps between requests. Threads that share one
+/// allocator, as a pool's request threads do, can share it. It never resizes
+/// or remaps a block, so every growth gives out a new block it lists.
+pub const HeldScan = struct {
+    needle: []const u8,
+    lock: std.atomic.Value(bool) = .init(false),
+    blocks: [max_blocks][]u8 = undefined,
+    len: usize = 0,
+
+    /// An allocation past this many held blocks fails, so no block goes unchecked.
+    pub const max_blocks = 64;
+
+    pub fn allocator(self: *HeldScan) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = scanAlloc,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = scanFree,
+        } };
+    }
+
+    /// How many blocks still held hold `needle`.
+    pub fn holding(self: *HeldScan) usize {
+        self.take();
+        defer self.give();
+        var count: usize = 0;
+        for (self.blocks[0..self.len]) |block| {
+            if (std.mem.find(u8, block, self.needle) != null) count += 1;
+        }
+        return count;
+    }
+
+    fn take(self: *HeldScan) void {
+        while (self.lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+    }
+
+    fn give(self: *HeldScan) void {
+        self.lock.store(false, .release);
+    }
+
+    fn scanAlloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *HeldScan = @ptrCast(@alignCast(ctx));
+        self.take();
+        defer self.give();
+        if (self.len == max_blocks) return null;
+        const memory = std.testing.allocator.rawAlloc(len, alignment, ret_addr) orelse return null;
+        self.blocks[self.len] = memory[0..len];
+        self.len += 1;
+        return memory;
+    }
+
+    fn scanFree(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *HeldScan = @ptrCast(@alignCast(ctx));
+        self.take();
+        for (self.blocks[0..self.len], 0..) |block, i| {
+            if (block.ptr != memory.ptr) continue;
+            self.blocks[i] = self.blocks[self.len - 1];
+            self.len -= 1;
+            break;
+        }
+        self.give();
+        std.testing.allocator.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+test "HeldScan counts the blocks still held that hold the needle" {
+    var scan: HeldScan = .{ .needle = "needle" };
+    const a = scan.allocator();
+    const kept = try a.dupe(u8, "a needle");
+    defer a.free(kept);
+    const wiped = try a.dupe(u8, "a needle");
+    defer a.free(wiped);
+    const given_back = try a.dupe(u8, "a needle");
+    try std.testing.expectEqual(@as(usize, 3), scan.holding());
+    a.free(given_back);
+    @memset(wiped, 0);
+    try std.testing.expectEqual(@as(usize, 1), scan.holding());
+    try std.testing.expect(!a.resize(kept, 64));
 }
 
 /// A turn's arena for a tool call's test. Like the agent loop's, it frees

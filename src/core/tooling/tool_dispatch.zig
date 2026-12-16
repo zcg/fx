@@ -4,6 +4,7 @@ const lexical_relevance = @import("../shared/lexical_relevance.zig");
 const observation = @import("../agent/runtime/observation.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
+const tool_repair = @import("../tool_repair/tool_repair.zig");
 const command_admission = @import("../permissions/command_admission.zig");
 const sandbox_policy = @import("../runner/runner.zig");
 const core_permissions = @import("../permissions/permissions.zig");
@@ -29,13 +30,15 @@ const text_utils = @import("../shared/text_utils.zig");
 const web_fetch_runtime = @import("web_fetch_runtime.zig");
 const web_fetch_artifacts = @import("../session/web_fetch_artifacts.zig");
 const model_tool_schema = @import("model_tool_schema.zig");
+const mcp_tool_words = @import("../mcp/tool_words.zig");
 const host = @import("../hosts/host.zig");
 const tool_result_errors = @import("tool_result_errors.zig");
 const tool_result_limits = @import("tool_result_limits.zig");
 const tool_mcp_runtime = @import("tool_mcp_runtime.zig");
-const mcp_call_capability = @import("mcp_call_capability.zig");
+const mcp_call_capability = @import("../tool_bridge/tool_bridge.zig").capability;
 const web_search_contract = @import("web_search_contract.zig");
 const context_limits = @import("../config/context_limits.zig");
+const model_capabilities = @import("../config/model_capabilities.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const terminal_client_runtime = @import("../terminal/client.zig");
 const terminal_contracts = @import("../terminal/contracts.zig");
@@ -354,11 +357,18 @@ pub const DispatchContext = struct {
     web_fetch_artifact_store: ?*web_fetch_artifacts.Store = null,
     web_fetch_artifact_error: ?anyerror = null,
     web_search_backend: ?WebSearchBackend = null,
+    /// The AI Gateway routing for this call's own model requests, such as
+    /// fx's web search worker (`tool_runtime.Context.gatewayRouting`).
+    gateway_routing: model_capabilities.GatewayRouting = .{},
     tool_call_id: []const u8 = "",
     tool_call_name: []const u8 = "",
     /// `ToolCall.carried_by`: the tool the model called when this is the call
     /// a `toolbox {run}` carries. Null for a direct call.
     tool_call_carried_by: ?[]const u8 = null,
+    /// `ToolCall.mcp_tool`: the names a host gave the MCP tool this call
+    /// runs, from its catalog or the session's record, so the person's line
+    /// names it after the tool went away. Borrowed for this call only.
+    tool_call_mcp_tool: ?core_types.McpToolName = null,
     web_search_progress_ctx: ?*anyopaque = null,
     on_web_search_progress: ?WebSearchProgressFn = null,
     web_fetch_progress_ctx: ?*anyopaque = null,
@@ -374,7 +384,7 @@ pub const DispatchContext = struct {
     mcp_call_options: tool_mcp_runtime.CallOptions = .{},
     mcp_execution_error_sink: ?*?anyerror = null,
     /// This tool call's own permission check and MCP call, valid while it
-    /// runs; `toolbox {run}` uses it (`mcp_call_capability.zig`).
+    /// runs; `toolbox {run}` uses it (`src/core/tool_bridge/capability.zig`).
     mcp_call_capability: ?mcp_call_capability.Capability = null,
     /// What the agent lends a command's `fx mcp call` for the command's life,
     /// and where this tool call shows the rows of those calls while it follows
@@ -402,6 +412,7 @@ pub const DispatchContext = struct {
     command_result_json_sink: ?*?[]const u8 = null,
     result_commit_sink: ?*?result_commit.Token = null,
     display_output_sink: ?*?[]u8 = null,
+    status_detail_sink: ?*?[]u8 = null,
 };
 
 /// Function pointer used by ask_user_question to request live user answers.
@@ -469,6 +480,8 @@ pub const LabelArgKind = enum {
     server,
     selector,
     session_id,
+    /// A monitor's `id`, which names the monitor, not a shell session.
+    id,
     open,
     run,
     search,
@@ -655,6 +668,9 @@ pub const Tool = struct {
     /// such as a command moved out of the action field. Admission reads this
     /// so it never classifies a call as something decode would not run.
     classify_action_fn: ?ClassifyActionFn = null,
+    /// The tool's own rules for validate-then-repair at intake, beyond what
+    /// its schema says (`tool_input_repair.zig`).
+    input_rules: tool_repair.ToolRules = .{},
     process_local_fn: ?ProcessLocalFn = null,
     cancel_if_requested_after_call: bool = false,
     run_command_compatibility: ?RunCommandCompatibility = null,
@@ -683,6 +699,16 @@ pub fn recordFailureDisplayOutput(ctx: DispatchContext, text: ?[]u8) void {
         sink.* = plain;
     } else {
         ctx.allocator.free(plain);
+    }
+}
+
+pub fn recordFailureStatusDetail(ctx: DispatchContext, text: ?[]u8) void {
+    const detail = text orelse return;
+    if (ctx.status_detail_sink) |sink| {
+        if (sink.*) |old| ctx.allocator.free(old);
+        sink.* = detail;
+    } else {
+        ctx.allocator.free(detail);
     }
 }
 
@@ -715,11 +741,17 @@ pub fn unsupportedToolOutputTexts(
             .{model_context_encoding.scalar(hint)},
         );
     }
-    return model_context_encoding.formatModelAndDisplay(
+    const texts = try model_context_encoding.formatModelAndDisplay(
         alloc,
         "Unsupported tool: {f}",
         .{model_context_encoding.scalar(name)},
     );
+    // A person reads an MCP tool in words, never its alias.
+    if (!core_types.isMcpToolName(name)) return texts;
+    errdefer texts.deinit(alloc);
+    const shown = try mcp_tool_words.missingText(alloc, name, null);
+    if (texts.display) |old| alloc.free(old);
+    return .{ .model = texts.model, .display = shown };
 }
 
 pub const ProgressLabelKind = enum {
@@ -858,7 +890,9 @@ fn labelValueForKind(kind: LabelArgKind, args: std.json.ObjectMap) ?[]const u8 {
         .path => tool_args.optionalStringArg(args, "path"),
         .pattern => tool_args.optionalStringArg(args, "pattern"),
         .url => tool_args.optionalStringArg(args, "url"),
-        .command => tool_args.optionalStringArg(args, "command"),
+        // The shell and the monitor tool drop a null placeholder such as
+        // "null" before they run, so a row names no command for it.
+        .command => tool_args.nullablePlaceholderStringArg(args, "command"),
         .description => tool_args.optionalStringArg(args, "description"),
         .source => tool_args.optionalStringArg(args, "source"),
         .resource => tool_args.optionalStringArg(args, "resource"),
@@ -866,8 +900,10 @@ fn labelValueForKind(kind: LabelArgKind, args: std.json.ObjectMap) ?[]const u8 {
         .query => tool_args.optionalStringArg(args, "query"),
         .server => tool_args.optionalStringArg(args, "server"),
         .selector => tool_args.optionalStringArg(args, "selector"),
-        .session_id => tool_args.optionalStringArg(args, "session_id"),
-        .open => if (tool_args.optionalStringArg(args, "open")) |value| openLabel(value) else null,
+        // The shell drops a null placeholder session_id before it runs.
+        .session_id => tool_args.nullablePlaceholderStringArg(args, "session_id"),
+        .id => tool_args.optionalStringArg(args, "id"),
+        .open => openLabel(tool_args.optionalStringArg(args, "open") orelse return null),
         .run => tool_args.optionalStringArg(args, "run"),
         .search => tool_args.optionalStringArg(args, "search"),
     };
@@ -875,8 +911,10 @@ fn labelValueForKind(kind: LabelArgKind, args: std.json.ObjectMap) ?[]const u8 {
 
 /// What a `toolbox {open}` row names: the skill's name when the model opened
 /// a skill by its folder, its SKILL.md, or a `skill:` location, as the skill
-/// tool's rows did, and the value itself otherwise.
-fn openLabel(value: []const u8) []const u8 {
+/// tool's rows did, and the value itself otherwise. Null for a value of only
+/// spaces, which names nothing.
+fn openLabel(value: []const u8) ?[]const u8 {
+    if (std.mem.trim(u8, value, " \t\r\n").len == 0) return null;
     const is_location = std.mem.startsWith(u8, value, "skill:");
     if (!is_location and !std.Io.Dir.path.isAbsolute(value)) return value;
     var trimmed = std.mem.trimEnd(u8, value, "/");
@@ -896,7 +934,9 @@ test "an open row names the skill, not the path it was opened by" {
         .{ .value = "skill:0000000000000013:1/review", .label = "review" },
         .{ .value = "/", .label = "/" },
     };
-    for (cases) |case| try std.testing.expectEqualStrings(case.label, openLabel(case.value));
+    for (cases) |case| try std.testing.expectEqualStrings(case.label, openLabel(case.value).?);
+    try std.testing.expect(openLabel("") == null);
+    try std.testing.expect(openLabel(" \t") == null);
 }
 
 /// Side-effect-free admission result for a registered tool call.
@@ -1028,7 +1068,7 @@ pub fn admitToolCall(ctx: DispatchContext, registry: Registry, call: message.Too
                 call_ctx.execution_authority = .ordinary;
             }
 
-            if (core_permissions.isFilesystemMutationTool(input.tool.name)) {
+            if (file_mutation_contract.isToolName(input.tool.name)) {
                 var execution_decision = permission_gate.decideOrdinary(input.tool, input.value, call_ctx);
                 defer execution_decision.deinit(call_ctx.allocator);
                 switch (execution_decision.action) {
@@ -1116,6 +1156,7 @@ pub fn dispatchToolCall(ctx: DispatchContext, registry: Registry, call: message.
     var captured_model_content_kind: ModelContentKind = .ordinary;
     var captured_command_result_json: ?[]const u8 = null;
     var captured_display_output: ?[]u8 = null;
+    var captured_status_detail: ?[]u8 = null;
     var call_ctx = ctx;
     if (call_ctx.inner_usage_sink == null) call_ctx.inner_usage_sink = &captured_usage;
     if (call_ctx.web_search_completion_sink == null) call_ctx.web_search_completion_sink = &captured_web_search_completion;
@@ -1127,6 +1168,9 @@ pub fn dispatchToolCall(ctx: DispatchContext, registry: Registry, call: message.
     const own_display_sink = call_ctx.display_output_sink == null;
     if (own_display_sink) call_ctx.display_output_sink = &captured_display_output;
     errdefer if (own_display_sink) if (captured_display_output) |plain| ctx.allocator.free(plain);
+    const own_status_detail_sink = call_ctx.status_detail_sink == null;
+    if (own_status_detail_sink) call_ctx.status_detail_sink = &captured_status_detail;
+    errdefer if (own_status_detail_sink) if (captured_status_detail) |detail| ctx.allocator.free(detail);
 
     const admission = try admitToolCall(call_ctx, registry, call);
     switch (admission) {
@@ -1152,6 +1196,7 @@ pub fn dispatchToolCall(ctx: DispatchContext, registry: Registry, call: message.
             const tool_result_memory = if (admitted.context.tool_result_memory_sink) |slot| slot.* else captured_tool_result_memory;
             const command_result_json = if (admitted.context.command_result_json_sink) |slot| slot.* else captured_command_result_json;
             const display_output = if (own_display_sink) captured_display_output else null;
+            const status_detail = if (own_status_detail_sink) captured_status_detail else null;
             const output = result.intoAuthorized();
             return .{
                 .status = output.status,
@@ -1161,6 +1206,7 @@ pub fn dispatchToolCall(ctx: DispatchContext, registry: Registry, call: message.
                     .ordinary,
                 .body = output.body,
                 .images = output.images,
+                .status_detail = status_detail,
                 .inner_usage = inner_usage,
                 .web_search_completion = web_search_completion,
                 .web_fetch_completion = web_fetch_completion,
@@ -1324,7 +1370,7 @@ pub fn traceDeniedWebSearch(ctx: debug_trace.TraceContext, call: message.ToolCal
     const query_value = parsed.value.object.get("query") orelse return;
     if (query_value != .string) return;
 
-    const masked = text_utils.maskSecrets(arena, query_value.string) catch "<redaction-error>";
+    const masked = text_utils.maskSecretsCutShort(arena, query_value.string) catch "<redaction-error>";
     var preview_buf: [160]u8 = undefined;
     const query_preview = debug_trace.terminalPreview(&preview_buf, masked);
     debug_trace.eventf("permission", "web_search_denied", ctx, "call_id={s} tool_name={s} query={s} query_bytes={d} reason={s}", .{ call.id, call.name, query_preview, query_value.string.len, @tagName(reason) });
@@ -1521,6 +1567,10 @@ test "toolLabelValue reads the label field named by registered metadata" {
     defer parsed.deinit();
     try std.testing.expectEqualStrings("zig build", toolLabelValue(labeled_tool, parsed.value.object).?);
     try std.testing.expect(toolLabelValue(mock_tool, parsed.value.object) == null);
+
+    var placeholder = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"command\":\" null \"}", .{});
+    defer placeholder.deinit();
+    try std.testing.expect(toolLabelValue(labeled_tool, placeholder.value.object) == null);
 }
 
 test "validateRegisteredToolCall distinguishes unregistered valid and rejected calls without execution" {
@@ -1783,6 +1833,80 @@ test "dispatchToolCall traces denied web_search query without secrets or executi
     try std.testing.expect(std.mem.find(u8, trace, "result body") == null);
 }
 
+test "the denied web_search trace masks a key the query cut short" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "web-search-denied-trace.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "permission");
+
+    const call: message.ToolCall = .{ .id = "c1", .name = "web_search", .arguments_json = "{\"query\":\"why is ghp_SplitSecret123456... rejected\"}" };
+    traceDeniedWebSearch(.{}, call, .user_denied);
+    const styled: message.ToolCall = .{ .id = "c2", .name = "web_search", .arguments_json = "{\"query\":\"\\u001b[1mBearer OPENAI_API_KEY=opaque/secret+value\\u001b[0m\"}" };
+    traceDeniedWebSearch(.{}, styled, .user_denied);
+    const nested: message.ToolCall = .{ .id = "c3", .name = "web_search", .arguments_json = "{\"query\":\"Bearer OPENAI_API_KEY=PASSWORD=\\\"quoted nested pass\\\"\"}" };
+    traceDeniedWebSearch(.{}, nested, .user_denied);
+    const apostrophe: message.ToolCall = .{ .id = "c4", .name = "web_search", .arguments_json = "{\"query\":\"OPENAI_API_KEY=MY_TOKEN='{\\\"password\\\":\\\"it's quoted json pass\\\"}'\"}" };
+    traceDeniedWebSearch(.{}, apostrophe, .user_denied);
+    const plain_name: message.ToolCall = .{ .id = "c5", .name = "web_search", .arguments_json = "{\"query\":\"Bearer OPENAI_API_KEY=x=\\\"plain name pass\\\" docs\"}" };
+    traceDeniedWebSearch(.{}, plain_name, .user_denied);
+    const cookie: message.ToolCall = .{ .id = "c6", .name = "web_search", .arguments_json = "{\"query\":\"MY_TOKEN='Cookie: \\\"sid=abc' PASSWORD=\\\"cookie quote pass\\\"\"}" };
+    traceDeniedWebSearch(.{}, cookie, .user_denied);
+    debug_trace.shutdown();
+
+    var file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
+    defer file.close(std.testing.io);
+    const trace = try io_mod.readFileToEnd(alloc, &file, 8192);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "event=web_search_denied") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "ghp_Sp") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "query=why is [redacted]... rejected") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "call_id=c2") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "opaque") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "call_id=c3") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "quoted nested pass") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "call_id=c4") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "quoted json pass") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "call_id=c5") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "plain name pass") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "call_id=c6") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "cookie quote pass") == null);
+}
+
+test "the denied web_search trace masks a whole Google API key that more token bytes follow" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "web-search-denied-trace.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "permission");
+
+    // A real key is `AIza` and 35 bytes; a key that runs into more token
+    // bytes is still a key (vercel-labs/fx/236).
+    const call: message.ToolCall = .{ .id = "c1", .name = "web_search", .arguments_json = "{\"query\":\"why AIzaSyD-fake0fake1fake2fake3fake4fake56Suffix7Tail rejected\"}" };
+    traceDeniedWebSearch(.{}, call, .user_denied);
+    debug_trace.shutdown();
+
+    var file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
+    defer file.close(std.testing.io);
+    const trace = try io_mod.readFileToEnd(alloc, &file, 8192);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "event=web_search_denied") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "fake0fake1") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "query=why [redacted] rejected") != null);
+}
+
 test "the denied web_search trace parses the query on the leak-checked scratch allocator" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1905,6 +2029,10 @@ test "unsupportedToolOutputTexts hints only bash using the visible shell tool na
     try std.testing.expectEqualStrings("Unsupported tool: bash", has_bash);
 
     const no_shell = (try unsupportedToolOutputTexts(arena, without_shell, "bash")).model;
+    // An MCP tool fx doesn't know: the model hears its alias, the person reads it in words.
+    const mcp = try unsupportedToolOutputTexts(arena, without_shell, "mcp_fixture_nosuch");
+    try std.testing.expectEqualStrings("Unsupported tool: mcp_fixture_nosuch", mcp.model);
+    try std.testing.expectEqualStrings("fx can't find Fixture to nosuch.", mcp.display.?);
     try std.testing.expectEqualStrings("Unsupported tool: bash", no_shell);
 }
 

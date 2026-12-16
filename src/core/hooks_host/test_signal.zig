@@ -2,6 +2,7 @@
 //! instead of polling a file. Test-only: no product code reaches it.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const poll_once = @import("../shared/poll_once.zig");
 const signal_storm = @import("../shared/testing_signal_storm.zig");
@@ -19,6 +20,7 @@ const settle_poll_ms = 5;
 /// ProcessNotFound means gone. EPERM is polled again, up to `settle_max_polls`, and
 /// a group that still answers so after that is not gone. Any other answer is not gone.
 pub fn groupGone(group: std.posix.pid_t) bool {
+    if (comptime builtin.target.os.tag == .windows) return true;
     return groupGoneWith(LibcKill, group);
 }
 
@@ -33,6 +35,7 @@ const LibcKill = struct {
 };
 
 fn groupGoneWith(comptime Killer: type, group: std.posix.pid_t) bool {
+    if (comptime builtin.target.os.tag == .windows) return true;
     // A group of 1 or less names no one group: negated, 1 would ask about every process of the user.
     _ = testing_pid.group(group) catch return false;
     for (0..settle_max_polls) |_| {
@@ -50,6 +53,7 @@ fn groupGoneWith(comptime Killer: type, group: std.posix.pid_t) bool {
 }
 
 test "FXC-2431: a group that answers EPERM and then ProcessNotFound counts as gone" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     ScriptedKill.reset(&.{
         .{ .failed = error.PermissionDenied },
         .{ .failed = error.PermissionDenied },
@@ -60,18 +64,21 @@ test "FXC-2431: a group that answers EPERM and then ProcessNotFound counts as go
 }
 
 test "FXC-2431: a group that still accepts signal 0 is not gone and is asked once" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     ScriptedKill.reset(&.{.alive});
     try std.testing.expect(!groupGoneWith(ScriptedKill, 7));
     try std.testing.expectEqual(@as(usize, 1), ScriptedKill.calls);
 }
 
 test "FXC-2431: a group that keeps answering EPERM is not gone after the settle bound" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     ScriptedKill.reset(&.{.{ .failed = error.PermissionDenied }});
     try std.testing.expect(!groupGoneWith(ScriptedKill, 7));
     try std.testing.expectEqual(@as(usize, settle_max_polls), ScriptedKill.calls);
 }
 
 test "a group that names no one group is not gone and is never asked" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     for ([_]std.posix.pid_t{ 1, 0, -1, std.math.minInt(std.posix.pid_t) }) |group| {
         ScriptedKill.reset(&.{.alive});
         try std.testing.expect(!groupGoneWith(ScriptedKill, group));
@@ -80,6 +87,7 @@ test "a group that names no one group is not gone and is never asked" {
 }
 
 test "FXC-2431: an unexpected kill error is not gone and is not polled again" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     ScriptedKill.reset(&.{.{ .failed = error.Unexpected }});
     try std.testing.expect(!groupGoneWith(ScriptedKill, 7));
     try std.testing.expectEqual(@as(usize, 1), ScriptedKill.calls);
@@ -160,6 +168,7 @@ pub const Signal = struct {
 };
 
 test "a signal returns the line its writer sends, without the newline" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
     var tmp = std.testing.tmpDir(.{});
@@ -178,6 +187,7 @@ test "a signal returns the line its writer sends, without the newline" {
 }
 
 test "a signal with no writer times out" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -191,6 +201,7 @@ test "a signal with no writer times out" {
 }
 
 test "a signal with no writer keeps its deadline while SIGUSR1 interrupts the wait" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

@@ -30,6 +30,7 @@ pub fn pollOnce(fds: []posix.pollfd, timeout_ms: i64) posix.PollError!Outcome {
 }
 
 test "pollOnce reports a ready descriptor and a timeout" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.target.os.tag == .wasi) return;
     var ends: [2]posix.fd_t = undefined;
     if (std.c.pipe(&ends) != 0) return error.PipeFailed;
@@ -44,6 +45,7 @@ test "pollOnce reports a ready descriptor and a timeout" {
 }
 
 test "pollOnce hands a signal back instead of restarting its timeout" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.target.os.tag == .wasi) return;
     var ends: [2]posix.fd_t = undefined;
     if (std.c.pipe(&ends) != 0) return error.PipeFailed;

@@ -54,6 +54,7 @@ fn expectEndedBy(io: std.Io, child: *std.process.Child, expected: std.posix.SIG)
 }
 
 test "killAll ends the group of a sleeping hook, which then reports a signal" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
     var spawned = try spawnSleeper(io, newOwner());
     defer process_group.release(spawned.slot);
@@ -62,6 +63,7 @@ test "killAll ends the group of a sleeping hook, which then reports a signal" {
 }
 
 test "killOwned ends only the groups of its owner" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const io = std.testing.io;
     const owner_a = newOwner();
     const owner_b = newOwner();

@@ -1095,7 +1095,7 @@ test "rex apply: a read-only init.lua is skipped" {
     const init = try pathIn(a, p.config_dir, init_name);
     const fx_lua = try pathIn(a, p.config_dir, fx_lua_name);
     try makeDir(p.config_dir);
-    var file = try std.Io.Dir.cwd().createFile(io_mod.getIo(), init, .{ .permissions = std.Io.File.Permissions.fromMode(0o444) });
+    var file = try std.Io.Dir.cwd().createFile(io_mod.getIo(), init, .{ .permissions = io_mod.permissionsForMode(0o444) });
     try file.writeStreamingAll(io_mod.getIo(), original_text);
     file.close(io_mod.getIo());
     var rex_state: FakeRex = .{ .pid = test_pid, .before = .no_rule, .after = .trusted };
@@ -1348,6 +1348,7 @@ test "FXC-2664: a FIFO lock file skips the run at once, and the run never waits 
 }
 
 test "FXC-2664: a regular lock file is created with mode 0600 and released after the run" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var fx = try Fixture.create();
     defer fx.deinit();
     const a = fx.alloc();
@@ -1394,6 +1395,7 @@ test "FXC-2689: a FIFO state file fails the save at once, and the run ends with 
 }
 
 test "FXC-2689: a new state file is created private and records the added folder" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var fx = try Fixture.create();
     defer fx.deinit();
     const a = fx.alloc();

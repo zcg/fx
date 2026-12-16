@@ -17,6 +17,7 @@ const credentials = @import("credentials.zig");
 const journal = @import("journal.zig");
 const sandbox = @import("sandbox.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
+const error_words = @import("../../shared/error_words.zig");
 const testing_fifo = @import("../../shared/testing_fifo.zig");
 const stream = @import("stream.zig");
 const sync = @import("sync.zig");
@@ -183,7 +184,7 @@ pub fn run(arena: Allocator, ctx: *sandbox.Context, session_id: []const u8, inpu
     var lock = io_mod.acquireTimedAdvisoryLockCancellableWithOps(ctx.state_dir, sync.lock_name, input.lock_wait_ms, ctx.cancel, input.lock_ops) catch |err| return .{ .failed = switch (err) {
         error.LockBusy => sync.busy_detail,
         error.Cancelled => "the run was cancelled",
-        else => @errorName(err),
+        else => error_words.text(arena, err) catch "fx ran out of memory",
     } };
     defer lock.release();
 
@@ -339,6 +340,10 @@ const OneChunk = struct {
     }
 };
 
+/// The most bytes of an input that `fuzzBackArchive` reads. A saved input past it
+/// reads as empty.
+const vercel_back_archive_buffer_bytes = 64 * 1024;
+
 /// The script's stdout as fuzzed bytes: base64 of a gzip tar, decoded and applied through the real
 /// write rules into a temporary folder (V9). Each file it writes is one whose name passes the path
 /// rules, and each is recorded once.
@@ -346,7 +351,7 @@ fn fuzzBackArchive(_: void, smith: *std.testing.Smith) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const raw = try arena.alloc(u8, 64 * 1024);
+    const raw = try arena.alloc(u8, vercel_back_archive_buffer_bytes);
     const len = smith.slice(raw);
     var one: OneChunk = .{ .bytes = raw[0..len] };
     var feed: Feed = undefined;
@@ -384,13 +389,17 @@ fn escapeForTest(arena: Allocator, text: []const u8) Allocator.Error![]const u8 
     return out.items;
 }
 
+/// The most bytes of an input that `fuzzBackText` reads. A saved input past it
+/// reads as empty.
+const vercel_back_text_buffer_bytes = 64 * 1024;
+
 /// The text the script prints on stderr, and a name the path rules accept (V9). A deferred line that
 /// unescapes escapes back to the same text, and an accepted name has no empty, dot, or `.git` part.
 fn fuzzBackText(_: void, smith: *std.testing.Smith) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const raw = try arena.alloc(u8, 64 * 1024);
+    const raw = try arena.alloc(u8, vercel_back_text_buffer_bytes);
     const len = smith.slice(raw);
     const bytes = raw[0..len];
     var lines = std.mem.splitScalar(u8, bytes, '\n');
@@ -424,8 +433,8 @@ test "the bring-back archive decodes and writes only files whose names pass the 
     });
 }
 
-test "every saved input of the vercel_back_archive fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_back_archive);
+test "every saved input of the vercel_back_archive fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").vercel_back_archive, vercel_back_archive_buffer_bytes);
 }
 
 test "a stderr note and a deferred path parse or are ignored, a deferred path survives its escaping, and an accepted name is clean, on fuzzed bytes" {
@@ -434,8 +443,8 @@ test "a stderr note and a deferred path parse or are ignored, a deferred path su
     });
 }
 
-test "every saved input of the vercel_back_text fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_back_text);
+test "every saved input of the vercel_back_text fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").vercel_back_text, vercel_back_text_buffer_bytes);
 }
 
 test "a deferred path unescapes exactly, and a bad escape is refused (V9)" {
@@ -595,7 +604,7 @@ fn fetch(arena: Allocator, ctx: *sandbox.Context, session_id: []const u8, reques
         .path = path,
         .body = .{ .sized = .{ .len = request.len, .source = &body } },
         .limits = stream.bring_back_limits,
-    }) catch |err| return @errorName(err);
+    }) catch |err| return error_words.text(arena, err) catch "fx ran out of memory";
     defer opened.close();
     if (opened.status != 200) return "the sandbox did not accept the bring-back";
 
@@ -604,7 +613,7 @@ fn fetch(arena: Allocator, ctx: *sandbox.Context, session_id: []const u8, reques
     var feed: Feed = undefined;
     const text = source.source();
     feed.init(text);
-    applyArchive(&feed.reader, apply) catch |err| return @errorName(err);
+    applyArchive(&feed.reader, apply) catch |err| return error_words.text(arena, err) catch "fx ran out of memory";
     while (text.next() catch return "the stream from the sandbox broke") |_| {}
     const code = source.exit_code orelse return "the sandbox did not report an exit code";
     if (code != 0) return "the bring-back script failed";
@@ -1174,7 +1183,7 @@ fn writeTemp(parent: std.Io.Dir, name: []const u8, mode: std.posix.mode_t, file:
     const io = io_mod.getIo();
     var temp = try parent.createFile(io, name, .{
         .exclusive = true,
-        .permissions = std.Io.File.Permissions.fromMode(mode),
+        .permissions = io_mod.permissionsForMode(mode),
     });
     defer temp.close(io);
     var buffer: [io_buffer_bytes]u8 = undefined;
@@ -1722,7 +1731,7 @@ test "a journal that cannot be removed after the manifest is written is reported
     apply.ctx = &context;
 
     // A folder where the journal file belongs cannot be removed as a file.
-    try state_dir.dir.createDir(io, journal.file_name, std.Io.File.Permissions.fromMode(0o700));
+    try state_dir.dir.createDir(io, journal.file_name, io_mod.permissionsForMode(0o700));
     try testing.expectError(error.JournalNotRemoved, apply.finish());
 }
 
@@ -1752,7 +1761,7 @@ test "a failed manifest write keeps every covered pending record for the next ru
     const baseline = [_]sandbox.BringBackFile{.{ .rel = "out/app", .size = 7, .mtime_ns = 9 }};
     try notePending(&context, "0123456789abcdef", 42, &baseline, .{ .exited = 0 }, true);
     // A folder where manifest.json belongs makes the manifest write fail.
-    try state_dir.dir.createDir(io, "manifest.json", std.Io.File.Permissions.fromMode(0o700));
+    try state_dir.dir.createDir(io, "manifest.json", io_mod.permissionsForMode(0o700));
     const ordered = try sandbox.readPending(arena, &context);
     var manifest = try testManifest(arena, &.{});
     var counts: Counts = .{};
@@ -2174,4 +2183,39 @@ test "a lock timeout ends the bring-back with its busy detail, and the pending r
 
 test "bring_back raw template inflates byte for byte" {
     try std.testing.expectEqualStrings(@embedFile("bring_back_script.txt"), cold_blob.bring_back.get());
+}
+
+test "a bring-back request that can't reach the sandbox says why in words" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var buffer: [64]u8 = undefined;
+    // Nothing listens on port 1.
+    var context: sandbox.Context = .{
+        .alloc = arena,
+        .cancel = &cancel,
+        .base = transport.resolveBaseUrl(try std.mem.print(&buffer, "http://127.0.0.1:{d}", .{1})),
+        .token = .{ .value = "fx-test-token" },
+        .trace = capture.trace(),
+        .team_id = "team_1",
+        .project_id = "prj_1",
+        .name = "fx-repo",
+        .repo_root = "/vercel/sandbox/repo",
+        .state_dir = &state_dir,
+    };
+    var manifest = try testManifest(arena, &.{});
+    var counts: Counts = .{};
+    var overflow: std.ArrayList([]const u8) = .empty;
+    var baselines: Baselines = .empty;
+    var notes: Notes = .{ .alloc = arena };
+    var apply = testApply(arena, tmp.dir, &manifest, &counts, &overflow, &baselines, &notes, &.{}, max_files_per_run);
+    apply.ctx = &context;
+    const detail = fetch(arena, &context, "sess_1", "{}", &apply, &notes) orelse return error.TestExpectedFailure;
+    try error_words.expectNoErrorName(detail);
 }

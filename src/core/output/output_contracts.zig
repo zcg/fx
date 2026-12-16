@@ -4,6 +4,7 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
 const doctor_runtime = @import("../cli/doctor_runtime.zig");
+const error_words = @import("../shared/error_words.zig");
 const io_mod = @import("../shared/io.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
@@ -13,6 +14,9 @@ const mode_contract = @import("../modes/mode_contract.zig");
 const host_target = @import("../hosts/target.zig");
 const provider_catalog = @import("../auth/provider_catalog.zig");
 const permissions = @import("../permissions/permissions.zig");
+const tool_names = @import("../mcp/tool_names.zig");
+const control_names = @import("../tooling/control_names.zig");
+const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const session_codec = @import("../session/session_codec.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const session_json = @import("../session/session_json.zig");
@@ -23,6 +27,7 @@ const session_list_text = @import("session_list_text.zig");
 const usage = @import("../../usage/usage.zig");
 const local_time = @import("../shared/local_time.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const display_width = @import("../shared/display_width.zig");
 const types = @import("../shared/types.zig");
 const update_notes = @import("../upgrade/update_notes.zig");
@@ -1257,6 +1262,7 @@ pub const UsageSnapshot = struct {
         const s = self.snapshot;
         if (s.scope == .codex) return self.renderCodexText(alloc);
         if (s.scope == .grok) return self.renderGrokText(alloc);
+        if (isGoogleUsage(s)) return self.renderGoogleText(alloc);
         const v = s.of(self.period);
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
@@ -1272,7 +1278,8 @@ pub const UsageSnapshot = struct {
                 .no_gateway_sign_in => "Usage needs an AI Gateway sign-in: run fx login or set an API key.",
                 .no_team => "Usage needs a team: run fx login and pick one.",
                 .unsupported_provider => "Usage isn't shown for this provider yet; it reads AI Gateway.",
-                .refresh_needed => "The sign-in needs a refresh: send a message in fx, then run fx usage again.",
+                .refresh_needed, .google_refresh_needed => "The sign-in needs a refresh: send a message in fx, then run fx usage again.",
+                .google_api_key => "A Gemini API key has no Google AI Ultra plan allowance. Sign in with Google: fx login google.",
             }}),
         }
         if (v.budget) |b| {
@@ -1420,6 +1427,58 @@ pub const UsageSnapshot = struct {
         return try out.toOwnedSlice();
     }
 
+    /// A Google AI Ultra plan: the monthly allowance and per-model usage shares.
+    fn renderGoogleText(self: UsageSnapshot, alloc: Allocator) ![]u8 {
+        const s = self.snapshot;
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+
+        try out.writer.writeAll("Usage: Google AI Ultra plan");
+        if (s.fetchedAtMs()) |ms| try writeLocalClock(&out.writer, ", updated ", ms);
+        try out.writer.writeByte('\n');
+        switch (s.status) {
+            .ready => {},
+            .fetching => if (s.google_usage == null) try out.writer.writeAll("Fetching usage from Google.\n"),
+            .failed => |f| try writeUsageFailure(&out.writer, f, "Google"),
+            .unavailable => |u| try out.writer.print("{s}\n", .{switch (u) {
+                .google_api_key => "A Gemini API key has no Google AI Ultra plan allowance. Sign in with Google: fx login google.",
+                .google_refresh_needed, .refresh_needed => "The sign-in needs a refresh: send a message in fx, then run fx usage again.",
+                else => "Google plan usage is unavailable.",
+            }}),
+        }
+        const u = s.google_usage orelse return try out.toOwnedSlice();
+        var used_buf: [16]u8 = undefined;
+        var left_buf: [16]u8 = undefined;
+        try out.writer.print("{s} used, {s} left this month", .{
+            usage.google.formatPercent(&used_buf, u.used_percent),
+            usage.google.formatPercent(&left_buf, u.remaining_percent),
+        });
+        if (u.resetsAtMs()) |at| {
+            try out.writer.writeAll(", resets ");
+            if (local_time.local(at)) |reading| {
+                var date_buf: [24]u8 = undefined;
+                try out.writer.print("{s} ", .{formatDate(&date_buf, &reading)});
+                try writeClock(&out.writer, &reading);
+            } else try out.writer.writeAll("unknown");
+        }
+        try out.writer.writeByte('\n');
+        if (u.models.len > 0) {
+            try out.writer.writeAll("Share of usage by model\n");
+            for (u.models) |model| {
+                var share_buf: [16]u8 = undefined;
+                try out.writer.writeAll("- ");
+                try writeTerminalSafe(&out.writer, alloc, model.model_id);
+                try out.writer.print("  {s}\n", .{usage.google.formatPercent(&share_buf, model.used_percent)});
+            }
+        }
+        return try out.toOwnedSlice();
+    }
+
+    fn isGoogleUsage(s: *const usage.Snapshot) bool {
+        if (s.scope == .google) return true;
+        return s.status == .unavailable and (s.status.unavailable == .google_api_key or s.status.unavailable == .google_refresh_needed);
+    }
+
     pub fn renderJson(self: UsageSnapshot, alloc: Allocator) ![]u8 {
         const s = self.snapshot;
         const v = s.of(self.period);
@@ -1430,16 +1489,22 @@ pub const UsageSnapshot = struct {
         try j.fields(.{
             .kind = strVal("usage"),
             .schema_version = u64Val(2),
-            .source = strVal(switch (s.scope orelse .member) {
+            .source = strVal(if (isGoogleUsage(s))
+                "google"
+            else switch (s.scope orelse .member) {
                 .codex => "chatgpt",
                 .grok => "grok",
+                .google => "google",
                 .member, .api_key => "ai_gateway",
             }),
             .period = v.period.label(),
             .status = @tagName(s.status),
             .reason = optStr(switch (s.status) {
                 .failed => |f| @tagName(f),
-                .unavailable => |u| @tagName(u),
+                .unavailable => |u| switch (u) {
+                    .google_refresh_needed => "refresh_needed",
+                    else => @tagName(u),
+                },
                 .ready, .fetching => null,
             }),
             .fetched_at_ms = optI64Null(s.fetchedAtMsFor(self.period)),
@@ -1470,6 +1535,8 @@ pub const UsageSnapshot = struct {
         try text_utils.writeJsonCompact(s.codex_usage, j.w);
         try j.key("grok");
         try text_utils.writeJsonCompact(s.grok_usage, j.w);
+        try j.key("google");
+        try text_utils.writeJsonCompact(s.google_usage, j.w);
         try j.endObj();
         return try out.toOwnedSlice();
     }
@@ -1811,6 +1878,354 @@ fn writeConfigValue(writer: *std.Io.Writer, alloc: Allocator, value: std.json.Va
         },
     }
 }
+
+/// One theme `fx theme list` shows.
+pub const ThemeEntrySnapshot = struct {
+    name: []const u8,
+    /// `reserved`, `shipped`, `file`, or `mod`.
+    source: []const u8,
+    /// `light`, `dark`, `both`, or null for a file that does not load.
+    mode: ?[]const u8,
+    /// What `/theme` says about it.
+    about: []const u8,
+    file: ?[]const u8 = null,
+    mod: ?[]const u8 = null,
+    problem: ?[]const u8 = null,
+    current: bool = false,
+};
+
+/// Widest name column `fx theme list` pads to, so one long file name does
+/// not push every row's text off the screen.
+const theme_list_name_columns = 32;
+
+pub const ThemeListSnapshot = struct {
+    /// In the order `/theme` lists them.
+    themes: []const ThemeEntrySnapshot,
+    /// A themes folder held more files than fx lists, so some are left out.
+    capped: bool = false,
+    /// Most files fx lists from one folder.
+    cap: usize,
+
+    pub fn render(self: ThemeListSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
+        return switch (format) {
+            .text => self.renderText(alloc),
+            .json => self.renderJson(alloc),
+        };
+    }
+
+    fn renderText(self: ThemeListSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var name_width: usize = 0;
+        for (self.themes) |theme| name_width = @max(name_width, text_utils.terminalSafeVisibleWidth(theme.name));
+        name_width = @min(name_width, theme_list_name_columns);
+        for (self.themes) |theme| {
+            try out.writer.writeAll(if (theme.current) "* " else "  ");
+            try writeThemeText(&out.writer, arena, theme.name, theme_text_max_bytes);
+            const width = text_utils.terminalSafeVisibleWidth(theme.name);
+            try out.writer.splatByteAll(' ', (if (width < name_width) name_width - width else 0) + 2);
+            try writeSafeInline(&out.writer, arena, theme.about, 240);
+            try out.writer.writeByte('\n');
+        }
+        if (self.capped) try out.writer.print("fx lists at most {d} files from each themes folder, so some files are left out\n", .{self.cap});
+        return try out.toOwnedSlice();
+    }
+
+    fn renderJson(self: ThemeListSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var j: JsonOut = .{ .w = &out.writer, .stringify_strings = true };
+        try j.beginObj();
+        try j.fields(.{ .kind = strVal("theme_list"), .count = self.themes.len, .capped = self.capped });
+        try j.beginArrayField("themes");
+        for (self.themes, 0..) |theme, i| {
+            if (i > 0) try j.w.writeByte(',');
+            try j.obj(.{
+                .name = theme.name,
+                .source = theme.source,
+                .mode = theme.mode,
+                .about = theme.about,
+                .file = theme.file,
+                .mod = theme.mod,
+                .problem = theme.problem,
+                .current = theme.current,
+            });
+        }
+        try j.endArray();
+        try j.endObj();
+        return try out.toOwnedSlice();
+    }
+};
+
+/// Most bytes of a theme file path, or of a sentence that names one, in text
+/// output: a path of up to 4096 bytes with each byte escaped in up to 4, and
+/// the words around it, so a long name is never cut before its reason.
+const theme_text_max_bytes = 20 * 1024;
+
+/// One problem with a theme: why its value does not show as set, or a key
+/// or value in its file. `fx theme show` and `fx theme check` list these.
+pub const ThemeProblemSnapshot = struct {
+    /// The file the problem is in, or null when there is no file.
+    file: ?[]const u8 = null,
+    /// Where in the file, as `colors.divider`; null for the whole file or
+    /// the whole value, and then `why` is a whole sentence.
+    key: ?[]const u8 = null,
+    /// `error` when fx shows other colors instead, `warning` when it
+    /// ignores a key or does without colors by design.
+    level: []const u8,
+    /// Why, after `key` and `value` when there is a key.
+    why: []const u8,
+    /// The reason from the parser's closed set, as `unknown_key`.
+    issue: ?[]const u8 = null,
+    /// The string the key holds, when it holds one.
+    value: ?[]const u8 = null,
+    /// The closest key fx reads, for one it does not.
+    suggestion: ?[]const u8 = null,
+
+    fn isError(self: ThemeProblemSnapshot) bool {
+        return std.mem.eql(u8, self.level, "error");
+    }
+
+    /// `colors.divider "red" is not a color: ...; did you mean ...?`, or
+    /// `why` alone when there is no key.
+    fn writeSentence(self: ThemeProblemSnapshot, w: *std.Io.Writer, arena: Allocator) !void {
+        const key = self.key orelse return writeThemeText(w, arena, self.why, theme_text_max_bytes);
+        try writeThemeText(w, arena, key, 256);
+        if (self.value) |value| {
+            try w.writeAll(" \"");
+            try writeThemeText(w, arena, value, 256);
+            try w.writeByte('"');
+        }
+        try w.writeByte(' ');
+        try writeThemeText(w, arena, self.why, theme_text_max_bytes);
+        if (self.suggestion) |name| try w.print("; did you mean {s}?", .{name});
+    }
+
+    fn writeJson(self: ThemeProblemSnapshot, j: *JsonOut) !void {
+        try j.obj(.{
+            .file = self.file,
+            .key = self.key,
+            .level = self.level,
+            .why = self.why,
+            .issue = self.issue,
+            .value = self.value,
+            .suggestion = self.suggestion,
+        });
+    }
+};
+
+/// One file `fx theme check` read.
+pub const ThemeFileCheckSnapshot = struct {
+    file: []const u8,
+    /// The mod that has the file, or null.
+    mod: ?[]const u8 = null,
+    /// `light` or `dark`; null when it does not load.
+    mode: ?[]const u8,
+    problems: []const ThemeProblemSnapshot = &.{},
+    /// Problems past the report's limit, counted and not listed.
+    left_out: usize = 0,
+};
+
+pub const ThemeCheckSnapshot = struct {
+    /// The name or path checked.
+    target: []const u8,
+    /// `loads`, `broken`, `missing`, `shipped`, `reserved`, or `in_two_mods`.
+    outcome: []const u8,
+    /// The last line of text output, which says the outcome.
+    summary: []const u8,
+    files: []const ThemeFileCheckSnapshot = &.{},
+    /// Problems with the name itself, in no file, such as no theme by it.
+    problems: []const ThemeProblemSnapshot = &.{},
+    errors: usize = 0,
+    warnings: usize = 0,
+
+    pub fn render(self: ThemeCheckSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
+        return switch (format) {
+            .text => self.renderText(alloc),
+            .json => self.renderJson(alloc),
+        };
+    }
+
+    fn renderText(self: ThemeCheckSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const w = &out.writer;
+        for (self.files) |file| {
+            try writeThemeText(w, arena, file.file, theme_text_max_bytes);
+            if (file.mode) |mode| try w.print(", {s}", .{mode});
+            try w.writeByte('\n');
+            for (file.problems) |problem| {
+                try w.writeAll(if (problem.isError()) "  error    " else "  warning  ");
+                try problem.writeSentence(w, arena);
+                try w.writeByte('\n');
+            }
+            if (file.left_out > 0) try w.print("  and {d} more\n", .{file.left_out});
+        }
+        try writeThemeText(w, arena, self.summary, 4096);
+        try w.writeByte('\n');
+        return try out.toOwnedSlice();
+    }
+
+    fn renderJson(self: ThemeCheckSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var j: JsonOut = .{ .w = &out.writer, .stringify_strings = true };
+        try j.beginObj();
+        try j.fields(.{
+            .kind = strVal("theme_check"),
+            .target = self.target,
+            .outcome = self.outcome,
+            .summary = self.summary,
+            .errors = self.errors,
+            .warnings = self.warnings,
+        });
+        try j.beginArrayField("files");
+        for (self.files, 0..) |file, i| {
+            if (i > 0) try j.w.writeByte(',');
+            try j.obj(.{ .file = file.file, .mod = file.mod, .mode = file.mode, .left_out = file.left_out });
+        }
+        try j.endArray();
+        try j.beginArrayField("problems");
+        var first = true;
+        for (self.problems) |problem| {
+            if (!first) try j.w.writeByte(',');
+            first = false;
+            try problem.writeJson(&j);
+        }
+        for (self.files) |file| {
+            for (file.problems) |problem| {
+                if (!first) try j.w.writeByte(',');
+                first = false;
+                try problem.writeJson(&j);
+            }
+        }
+        try j.endArray();
+        try j.endObj();
+        return try out.toOwnedSlice();
+    }
+};
+
+/// The theme a run uses, as `fx theme show` reports it.
+pub const ThemeShowSnapshot = struct {
+    /// The theme value: `fx`, `off`, `light`, `dark`, or a name.
+    value: []const u8,
+    /// `env`, `global`, `workspace`, or `default`, as `fx config get` says.
+    origin: []const u8,
+    /// `FX_THEME` when `origin` is `env`.
+    variable: ?[]const u8 = null,
+    /// The value whose colors show: `value`, or `fx` when it does not load.
+    shown: []const u8,
+    /// `reserved`, `shipped`, `file`, or `mod`, for `shown`.
+    source: []const u8,
+    file: ?[]const u8 = null,
+    mod: ?[]const u8 = null,
+    /// `light` or `dark`: the mode of the colors fx shows.
+    mode: []const u8,
+    /// The `#rrggbb` background the theme that shows gives the terminal, or
+    /// null when the terminal keeps its own.
+    background: ?[]const u8 = null,
+    /// `light`, `dark`, or null when nothing says.
+    terminal_mode: ?[]const u8,
+    /// `pin`, `colorfgbg`, or `unknown`.
+    terminal_mode_from: []const u8,
+    problems: []const ThemeProblemSnapshot = &.{},
+    /// Problems past the report's limit, counted and not listed.
+    left_out: usize = 0,
+
+    pub fn render(self: ThemeShowSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
+        return switch (format) {
+            .text => self.renderText(alloc),
+            .json => self.renderJson(alloc),
+        };
+    }
+
+    fn renderText(self: ThemeShowSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const w = &out.writer;
+        try w.writeAll("theme     ");
+        try writeThemeText(w, arena, self.value, 128);
+        try w.writeAll(if (std.mem.eql(u8, self.origin, "env"))
+            ", from FX_THEME\n"
+        else if (std.mem.eql(u8, self.origin, "global"))
+            ", from settings.json\n"
+        else if (std.mem.eql(u8, self.origin, "workspace"))
+            ", from this workspace in settings.json\n"
+        else
+            ", the default\n");
+        try w.writeAll("shows     ");
+        try writeThemeText(w, arena, self.shown, 128);
+        if (self.file) |file| {
+            try w.writeAll(", ");
+            try writeThemeText(w, arena, file, theme_text_max_bytes);
+        } else if (self.mod) |mod| {
+            try w.writeAll(", from mod ");
+            try writeThemeText(w, arena, mod, 128);
+        }
+        try w.writeAll("\nmode      ");
+        try w.writeAll(self.mode);
+        if (self.background) |background| {
+            try w.writeAll(", with background ");
+            try w.writeAll(background);
+        }
+        try w.writeAll("\nterminal  ");
+        if (self.terminal_mode) |mode| {
+            try w.writeAll(mode);
+            try w.writeAll(if (std.mem.eql(u8, self.terminal_mode_from, "pin"))
+                ", fixed by the theme value\n"
+            else
+                ", from COLORFGBG\n");
+        } else {
+            try w.writeAll("unknown: nothing says whether it is light or dark, so fx shows dark colors\n");
+        }
+        for (self.problems) |problem| {
+            try w.writeAll(if (problem.isError()) "problem   " else "note      ");
+            try problem.writeSentence(w, arena);
+            try w.writeByte('\n');
+        }
+        if (self.left_out > 0) try w.print("note      and {d} more\n", .{self.left_out});
+        return try out.toOwnedSlice();
+    }
+
+    fn renderJson(self: ThemeShowSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var j: JsonOut = .{ .w = &out.writer, .stringify_strings = true };
+        try j.beginObj();
+        try j.fields(.{
+            .kind = strVal("theme"),
+            .value = self.value,
+            .origin = self.origin,
+            .variable = omitStr(self.variable),
+            .shown = self.shown,
+            .source = self.source,
+            .file = self.file,
+            .mod = self.mod,
+            .mode = self.mode,
+            .background = self.background,
+            .terminal_mode = self.terminal_mode,
+            .terminal_mode_from = self.terminal_mode_from,
+            .left_out = self.left_out,
+        });
+        try j.beginArrayField("problems");
+        for (self.problems, 0..) |problem, i| {
+            if (i > 0) try j.w.writeByte(',');
+            try problem.writeJson(&j);
+        }
+        try j.endArray();
+        try j.endObj();
+        return try out.toOwnedSlice();
+    }
+};
 
 pub const WorkspaceSnapshot = struct {
     primary_directory: []const u8,
@@ -2438,6 +2853,12 @@ pub const ModInstallPreviewSnapshot = struct {
     }
 };
 
+/// Theme names, paths, and sentences as `fx theme --json` gives them: escaped,
+/// with each space kept.
+noinline fn writeThemeText(w: *std.Io.Writer, arena: Allocator, value: []const u8, max_len: usize) !void {
+    try w.writeAll((try text_utils.encodeTerminalSafe(arena, value, max_len)).bytes);
+}
+
 noinline fn writeSafeInline(w: *std.Io.Writer, arena: Allocator, value: []const u8, max_len: usize) !void {
     try w.writeAll((try text_utils.encodeTerminalSafeInline(arena, value, max_len)).bytes);
 }
@@ -2694,6 +3115,7 @@ pub const StatusSnapshot = struct {
 
     pub const native_acp_commands = [_]SessionCommand{
         .{ .name = "compact", .description = capitalized(command_specs.compact_description) },
+        .{ .name = "rename", .description = capitalized(command_specs.rename_description) },
     };
 
     fn capitalized(comptime text: []const u8) []const u8 {
@@ -2973,6 +3395,20 @@ pub const PermissionsSnapshot = struct {
     /// The open saved session's remembered rules, which only the
     /// `/permissions` panel shows. `fx permissions` leaves it null.
     saved_rules: ?[]const SavedRule = null,
+    /// The permission names of the MCP tools fx has listed, so a rule that
+    /// names one is never taken for an older fx's name of a tool
+    /// (`tool_names.ruleNamesOlderAlias`).
+    mcp_permission_names: []const []const u8 = &.{},
+    /// The names exact allow rules give that are an MCP tool's permission
+    /// name and not its alias, so the allow no longer runs it and fx asks.
+    mcp_permission_only_names: []const []const u8 = &.{},
+    /// fx's tools, so a rule that names none of them gets a warning
+    /// (`control_names.writeRuleWarning`); null leaves out only the warning
+    /// that needs that list: a rule that names none of fx's tools.
+    tools: ?tool_dispatch.Registry = null,
+    /// The configured MCP servers' names, so the advice for an open rule
+    /// written for a server names the other servers its tool rule covers.
+    mcp_servers: []const []const u8 = &.{},
 
     pub const SavedRule = struct {
         /// What `/permissions revoke` takes.
@@ -2981,6 +3417,10 @@ pub const PermissionsSnapshot = struct {
         /// The tool and arguments the rule matches, as it was remembered.
         identity: []const u8,
     };
+
+    fn known(self: PermissionsSnapshot) control_names.Known {
+        return .{ .tools = self.tools, .mcp_servers = self.mcp_servers };
+    }
 
     pub fn render(self: PermissionsSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
         return switch (format) {
@@ -2998,6 +3438,27 @@ pub const PermissionsSnapshot = struct {
         try w.writeAll(permissions.permissionModeDisplayLabel(self.mode));
         try w.writeByte('\n');
         try writePermissionRulesText(w, self.rules);
+        for (self.rules.rules, 0..) |rule, index| {
+            var named: std.Io.Writer.Allocating = .init(alloc);
+            defer named.deinit();
+            if (try control_names.writeRuleWarning(&named.writer, "the", rule, self.rules.rules[0..index], self.known())) {
+                try w.writeAll("[permissions] warning: ");
+                try w.writeAll(named.written());
+                try w.writeByte('\n');
+            } else if (self.namesOlderAlias(rule)) {
+                try w.writeAll("[permissions] warning: ");
+                try writeOlderAliasWarning(w, "the", rule);
+                try w.writeByte('\n');
+            } else if (self.allowsByPermissionOnly(rule)) {
+                try w.writeAll("[permissions] warning: ");
+                try writePermissionOnlyAllowWarning(w, "the", rule);
+                try w.writeByte('\n');
+            } else if (allowsLongWildcard(rule)) {
+                try w.writeAll("[permissions] warning: ");
+                try writeLongWildcardWarning(w, "the", rule);
+                try w.writeByte('\n');
+            }
+        }
         if (self.grants.len == 0) {
             try w.writeAll("[permissions] session grants: (none)\n");
             return try out.toOwnedSlice();
@@ -3029,6 +3490,19 @@ pub const PermissionsSnapshot = struct {
             "{s} {s} → {s}",
             .{ @tagName(rule.action), rule.permission, rule.pattern },
         )) });
+        for (self.rules.rules, 0..) |rule, index| {
+            var warning: std.Io.Writer.Allocating = .init(alloc);
+            if (try control_names.writeRuleWarning(&warning.writer, "The", rule, self.rules.rules[0..index], self.known())) {
+                // Said by `control_names`.
+            } else if (self.namesOlderAlias(rule)) {
+                try writeOlderAliasWarning(&warning.writer, "The", rule);
+            } else if (self.allowsByPermissionOnly(rule)) {
+                try writePermissionOnlyAllowWarning(&warning.writer, "The", rule);
+            } else if (allowsLongWildcard(rule)) {
+                try writeLongWildcardWarning(&warning.writer, "The", rule);
+            } else continue;
+            try rows.append(alloc, .{ .label = "Warning", .value = warning.written() });
+        }
         try rows.append(alloc, .{ .label = "Session grants", .value = try countText(alloc, self.grants.len) });
         for (self.grants) |grant| try rows.append(alloc, .{ .label = "", .item = true, .value = try safeText(alloc, try alloc.print(
             "{s} → {s}",
@@ -3045,6 +3519,28 @@ pub const PermissionsSnapshot = struct {
         try rows.append(alloc, .{ .label = "Remember", .value = "/permissions remember allow|deny <tool-name> <arguments-json>" });
         try rows.append(alloc, .{ .label = "Revoke", .value = "/permissions revoke <rule-id>" });
         return rows.toOwnedSlice(alloc);
+    }
+
+    /// Whether a configured rule names one MCP tool the way only an older fx
+    /// did (`writeOlderAliasWarning`); false for a rule with a pattern in its
+    /// name.
+    fn namesOlderAlias(self: PermissionsSnapshot, rule: types.PermissionRule) bool {
+        if (std.mem.findScalar(u8, rule.permission, '*') != null) return false;
+        return tool_names.ruleNamesOlderAlias(rule.permission, self.mcp_permission_names);
+    }
+
+    /// Whether a configured rule allows, by one exact name, an MCP tool's
+    /// permission name that is not its alias (`mcp_permission_only_names`).
+    fn allowsByPermissionOnly(self: PermissionsSnapshot, rule: types.PermissionRule) bool {
+        if (rule.action != .allow) return false;
+        for (self.mcp_permission_only_names) |name| if (std.mem.eql(u8, name, rule.permission)) return true;
+        return false;
+    }
+
+    /// Whether a configured rule allows MCP tools by a wildcard that spells
+    /// out more than a hashed alias keeps (`tool_names.wildcardMissesHashed`).
+    fn allowsLongWildcard(rule: types.PermissionRule) bool {
+        return rule.action == .allow and tool_names.wildcardMissesHashed(rule.permission);
     }
 
     pub fn renderJson(self: PermissionsSnapshot, alloc: Allocator) ![]u8 {
@@ -4058,6 +4554,8 @@ pub const DoctorSnapshot = struct {
     agent_step_limit: usize,
     checks: []const doctor_runtime.Check,
     mcp: ?McpLocalSnapshot = null,
+    /// The areas this run checked.
+    areas: doctor_runtime.Selection = .full,
 
     pub fn render(self: DoctorSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
         return switch (format) {
@@ -4120,20 +4618,20 @@ pub const DoctorSnapshot = struct {
             value.clearRetainingCapacity();
             try v.print("{d} server{s}", .{ mcp.servers.len, if (mcp.servers.len == 1) "" else "s" });
             if (mcp.configuration_issues.len > 0) try v.print(" \u{00b7} {d} config issue{s}", .{ mcp.configuration_issues.len, if (mcp.configuration_issues.len == 1) "" else "s" });
-            if (mcp.inspection_error) |error_name| try v.print(" \u{00b7} could not be read: {s}", .{error_name});
+            if (mcp.inspection_error) |error_name| try v.print(" \u{00b7} could not be read: {f}", .{error_words.named(error_name)});
             try writeDoctorField(w, alloc, "MCP", value.written(), style.columns);
         }
 
-        for (std.enums.values(DoctorGroup)) |group| {
+        for (std.enums.values(doctor_runtime.Area)) |area| {
             var shown = false;
             for (self.checks) |entry| {
-                if (DoctorGroup.of(entry.name) != group) continue;
+                if (entry.name.area() != area) continue;
                 // The header already names the workspace.
-                if (std.mem.eql(u8, entry.name, "workspace") and entry.status == .ok) continue;
+                if (entry.name == .workspace and entry.status == .ok) continue;
                 if (!shown) {
                     try w.writeByte('\n');
                     try paint.begin(w, .bold);
-                    try w.writeAll(group.title());
+                    try w.writeAll(area.heading());
                     try paint.end(w);
                     try w.writeByte('\n');
                     shown = true;
@@ -4148,9 +4646,10 @@ pub const DoctorSnapshot = struct {
                 try paint.end(w);
                 try w.writeByte(' ');
                 try paint.begin(w, .dim);
-                try writeTerminalSafe(w, alloc, entry.name);
+                const name = @tagName(entry.name);
+                try w.writeAll(name);
                 try paint.end(w);
-                try w.splatByteAll(' ', @max(1, doctor_name_width -| entry.name.len));
+                try w.splatByteAll(' ', @max(1, doctor_name_width -| name.len));
                 try writeDoctorWrapped(w, alloc, entry.detail, doctor_detail_column, style.columns);
                 try w.writeByte('\n');
                 if (entry.fix) |fix| {
@@ -4216,12 +4715,22 @@ pub const DoctorSnapshot = struct {
         }
         try writer.writeAll(",\"permission_mode\":");
         try text_utils.writeJsonCompact(permissionModeLabel(self.permission_mode), writer);
-        try writer.print(",\"agent_step_limit\":{d},\"checks\":[", .{self.agent_step_limit});
+        try writer.print(",\"agent_step_limit\":{d},\"areas\":[", .{self.agent_step_limit});
+        var first_area = true;
+        for (std.enums.values(doctor_runtime.Area)) |area| {
+            if (!self.areas.contains(area)) continue;
+            if (!first_area) try writer.writeByte(',');
+            first_area = false;
+            try text_utils.writeJsonCompact(@tagName(area), writer);
+        }
+        try writer.writeAll("],\"checks\":[");
 
         for (self.checks, 0..) |entry, i| {
             if (i > 0) try writer.writeByte(',');
             try writer.writeAll("{\"name\":");
-            try text_utils.writeJsonCompact(entry.name, writer);
+            try text_utils.writeJsonCompact(@tagName(entry.name), writer);
+            try writer.writeAll(",\"area\":");
+            try text_utils.writeJsonCompact(@tagName(entry.name.area()), writer);
             try writer.writeAll(",\"status\":");
             try text_utils.writeJsonCompact(checkStatusLabel(entry.status), writer);
             try writer.writeAll(",\"detail\":");
@@ -4241,6 +4750,110 @@ pub const DoctorSnapshot = struct {
         try writer.writeByte('}');
     }
 };
+
+/// The usage error of a `fx doctor` that names nothing to check: the problem,
+/// then every area with what it checks and what it reaches, so a person or a
+/// model can pick. It exits 2 and checks nothing.
+pub const DoctorAreaUsageSnapshot = struct {
+    /// The word that names no area, from the command line; null when no area
+    /// was named at all.
+    unknown: ?[]const u8 = null,
+    /// The area closest to `unknown`, if one is close.
+    suggestion: ?doctor_runtime.Area = null,
+
+    const Area = doctor_runtime.Area;
+    const example = "fx doctor mcp sessions";
+    const name_width = blk: {
+        var widest: usize = 0;
+        for (std.enums.values(Area)) |area| widest = @max(widest, @tagName(area).len);
+        break :blk widest + 3;
+    };
+    const summary_width = blk: {
+        var widest: usize = 0;
+        for (std.enums.values(Area)) |area| widest = @max(widest, area.summary().len);
+        break :blk widest + 3;
+    };
+
+    pub fn code(self: DoctorAreaUsageSnapshot) []const u8 {
+        return if (self.unknown == null) "DoctorAreaMissing" else "DoctorAreaUnknown";
+    }
+
+    fn writeProblem(self: DoctorAreaUsageSnapshot, w: *std.Io.Writer, alloc: Allocator, terminal_safe: bool) !void {
+        const word = self.unknown orelse return w.writeAll("name what to check, or use --all");
+        try w.writeAll("unknown area ");
+        if (terminal_safe) try writeTerminalSafe(w, alloc, word) else try w.writeAll(word);
+        if (self.suggestion) |area| try w.print(" (did you mean {s}?)", .{@tagName(area)});
+    }
+
+    /// The lines for stderr.
+    pub fn renderText(self: DoctorAreaUsageSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        const w = &out.writer;
+        try w.writeAll("fx doctor: ");
+        try self.writeProblem(w, alloc, true);
+        try w.writeAll("\n\n");
+        for (std.enums.values(Area)) |area| {
+            try w.writeAll("  ");
+            try w.writeAll(@tagName(area));
+            try w.splatByteAll(' ', name_width - @tagName(area).len);
+            try w.writeAll(area.summary());
+            try w.splatByteAll(' ', summary_width - area.summary().len);
+            try w.writeAll(area.reach().label());
+            try w.writeByte('\n');
+        }
+        try w.writeAll("\nExample: " ++ example ++ "\n");
+        return try out.toOwnedSlice();
+    }
+
+    /// The usage error shape every command shares, with the areas added.
+    pub fn renderJson(self: DoctorAreaUsageSnapshot, alloc: Allocator) ![]u8 {
+        var problem: std.Io.Writer.Allocating = .init(alloc);
+        defer problem.deinit();
+        try self.writeProblem(&problem.writer, alloc, false);
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var j: JsonOut = .{ .w = &out.writer };
+        try j.beginObj();
+        const Failure = struct { kind: []const u8, @"error": []const u8, code: []const u8 };
+        try j.fields(Failure{ .kind = "doctor", .@"error" = problem.written(), .code = self.code() });
+        try j.beginArrayField("areas");
+        const Entry = struct { name: []const u8, summary: []const u8, reaches: []const u8 };
+        for (std.enums.values(Area), 0..) |area, i| {
+            if (i > 0) try out.writer.writeByte(',');
+            try j.obj(Entry{ .name = @tagName(area), .summary = area.summary(), .reaches = @tagName(area.reach()) });
+        }
+        try j.endArray();
+        try j.endObj();
+        return try out.toOwnedSlice();
+    }
+};
+
+test "doctor's area usage error lists every area in text and JSON" {
+    const alloc = std.testing.allocator;
+    const missing: DoctorAreaUsageSnapshot = .{};
+    const text = try missing.renderText(alloc);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.startsWith(u8, text, "fx doctor: name what to check, or use --all\n\n  install    this fx and any other fx on PATH"));
+    try std.testing.expect(std.mem.find(u8, text, "  mcp        MCP config, and each approved server's tools     starts servers\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, text, "\nExample: fx doctor mcp sessions\n"));
+
+    const unknown: DoctorAreaUsageSnapshot = .{ .unknown = "m\x1b[31mpc", .suggestion = .mcp };
+    const unknown_text = try unknown.renderText(alloc);
+    defer alloc.free(unknown_text);
+    try std.testing.expect(std.mem.findScalar(u8, unknown_text, 0x1b) == null);
+    const json = try unknown.renderJson(alloc);
+    defer alloc.free(json);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqualStrings("DoctorAreaUnknown", root.get("code").?.string);
+    try std.testing.expectEqualStrings("unknown area m\x1b[31mpc (did you mean mcp?)", root.get("error").?.string);
+    const areas = root.get("areas").?.array.items;
+    try std.testing.expectEqual(std.enums.values(doctor_runtime.Area).len, areas.len);
+    try std.testing.expectEqualStrings("mcp", areas[3].object.get("name").?.string);
+    try std.testing.expectEqualStrings("servers", areas[3].object.get("reaches").?.string);
+}
 
 pub const CreditsSnapshot = struct {
     balance: ?[]const u8 = null,
@@ -4538,10 +5151,43 @@ fn displayGrantTarget(alloc: Allocator, workspace_root: []const u8, grant: types
     }
 
     if (std.Io.Dir.path.isAbsolute(grant.target_path)) {
-        return std.Io.Dir.path.relativeAlloc(alloc, "/", null, workspace_root, grant.target_path) catch alloc.dupe(u8, grant.target_path);
+        return std.Io.Dir.path.relativeAlloc(alloc, "/", null, workspace_root, grant.target_path);
     }
 
     return alloc.dupe(u8, grant.target_path);
+}
+
+/// What `/permissions` and `fx permissions` say of a rule that names an MCP
+/// tool the way only an older fx did. Such a name never allows, but a deny or
+/// ask still holds each tool an older fx could have given it
+/// (`tool_names.olderFxAliasOf`): for a name of 64 bytes, every tool whose
+/// permission name starts with what it kept, and for a shorter numbered
+/// name, only the tool whose permission name is what it kept. The words
+/// say "each tool an older fx could have given that name", which is true in
+/// both cases. `article` is "the" or "The". Terminal-safe.
+fn writeOlderAliasWarning(writer: *std.Io.Writer, article: []const u8, rule: types.PermissionRule) std.Io.Writer.Error!void {
+    try writer.print("{s} rule {s} {f} names an MCP tool the way an older fx did. If fx cut that name short or ended it with a number, ", .{ article, @tagName(rule.action), text_utils.terminalSafe(rule.permission) });
+    try writer.writeAll(switch (rule.action) {
+        .allow => "this rule allows no tool now, and fx asks before it runs that tool. To allow it without asking, add the rule again with mcp_, its server, _, and the tool's own name, in full.",
+        .deny => "this rule still denies each tool an older fx could have given that name. To deny only the tool you mean, add the rule again with mcp_, its server, _, and the tool's own name, in full.",
+        .ask => "fx still asks before it runs each tool an older fx could have given that name. To ask only for the tool you mean, add the rule again with mcp_, its server, _, and the tool's own name, in full.",
+    });
+}
+
+/// Where a person can read the name the agent calls an MCP tool by, the name
+/// an allow must use: the rows name the tool in words, and `fx mcp show` and
+/// `/mcp` give its own name, so only the agent's search results, which Ctrl+O
+/// shows, and `fx mcp call list` in a command fx's shell tool runs, give it.
+const where_agent_name = "Ctrl+O shows that name in the agent's search results, and fx mcp call list <server> prints it in a command fx's shell tool runs.";
+
+/// What `/permissions` and `fx permissions` say of an exact allow of a
+/// permission name more than one MCP tool could have. Terminal-safe.
+fn writePermissionOnlyAllowWarning(writer: *std.Io.Writer, article: []const u8, rule: types.PermissionRule) std.Io.Writer.Error!void {
+    try writer.print("{s} rule allow {f} names an MCP tool by its permission name, not by the name the agent calls it by, so fx now asks before it runs that tool. To allow it without asking, add the rule again with the name the agent calls it by. " ++ where_agent_name, .{ article, text_utils.terminalSafe(rule.permission) });
+}
+
+fn writeLongWildcardWarning(writer: *std.Io.Writer, article: []const u8, rule: types.PermissionRule) std.Io.Writer.Error!void {
+    try writer.print("{s} rule allow {f} has more than {d} characters before its first *. When an MCP tool's full name is too long, or has a character a name can't have, the name the agent calls it by keeps only its first {d} characters and ends in a hash, so this rule can't match that name, and fx now asks before it runs such a tool. To allow one without asking, add a rule with the name the agent calls it by. " ++ where_agent_name, .{ article, text_utils.terminalSafe(rule.permission), tool_names.hashed_start_bytes, tool_names.hashed_start_bytes });
 }
 
 fn writePermissionRulesText(writer: *std.Io.Writer, rules: types.PermissionRuleSet) !void {
@@ -4590,54 +5236,6 @@ fn countDoctorChecks(checks: []const doctor_runtime.Check) DoctorCheckCounts {
     return counts;
 }
 
-/// The groups `fx doctor` shows its checks under, in this order.
-const DoctorGroup = enum {
-    install,
-    config,
-    auth,
-    sessions,
-    mcp,
-    tools,
-    other,
-
-    fn of(check_name: []const u8) DoctorGroup {
-        const names = [_]struct { []const u8, DoctorGroup }{
-            .{ "workspace", .install },
-            .{ "install", .install },
-            .{ "config", .config },
-            .{ "env", .config },
-            .{ "hooks", .config },
-            .{ "startup", .config },
-            .{ "mcp_config", .mcp },
-            .{ "auth", .auth },
-            .{ "login", .auth },
-            .{ "provider", .auth },
-            .{ "model", .auth },
-            .{ "state", .sessions },
-            .{ "session", .sessions },
-            .{ "sessions", .sessions },
-            .{ "mcp", .mcp },
-            .{ "git", .tools },
-            .{ "gh", .tools },
-            .{ "skills", .tools },
-        };
-        for (names) |entry| if (std.mem.eql(u8, entry[0], check_name)) return entry[1];
-        return .other;
-    }
-
-    fn title(group: DoctorGroup) []const u8 {
-        return switch (group) {
-            .install => "Install",
-            .config => "Config",
-            .auth => "Auth and model",
-            .sessions => "Sessions",
-            .mcp => "MCP servers",
-            .tools => "Tools",
-            .other => "Other",
-        };
-    }
-};
-
 fn doctorStatusMark(status: doctor_runtime.CheckStatus) []const u8 {
     return switch (status) {
         .ok => "\u{2713}",
@@ -4667,6 +5265,9 @@ fn writeDoctorWrapped(w: *std.Io.Writer, alloc: Allocator, raw: []const u8, inde
     var encoded = try text_utils.encodeTerminalSafe(alloc, raw, std.math.maxInt(usize));
     defer encoded.deinit(alloc);
     var rest = display_width.trimBreakWhitespace(encoded.bytes);
+    // Rows of only zero-width characters go with the break next to them
+    // (`display_width.zeroWidthRowsLenAtLineStart`).
+    rest = rest[display_width.zeroWidthRowsLenAtLineStart(rest, width - indent)..];
     var first = true;
     while (rest.len > 0) {
         var line = display_width.wrapCutIgnoringAnsi(rest, width - indent);
@@ -4678,6 +5279,7 @@ fn writeDoctorWrapped(w: *std.Io.Writer, alloc: Allocator, raw: []const u8, inde
         }
         try w.writeAll(std.mem.trimEnd(u8, line, " \t"));
         rest = display_width.trimBreakWhitespace(rest[line.len..]);
+        rest = rest[display_width.zeroWidthRowsLenAfterBreak(rest, width - indent)..];
         first = false;
     }
 }
@@ -5338,18 +5940,18 @@ test "status JSON lists ACP slash commands when present and omits them when empt
     try std.testing.expect(std.mem.find(
         u8,
         json,
-        "\"commands\":[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"}],\"workspace\":",
+        "\"commands\":[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"},{\"name\":\"rename\",\"description\":\"Rename the session, or name it again from recent messages\"}],\"workspace\":",
     ) != null);
 
     try std.testing.expectEqualStrings(
-        \\{"kind":"status","model":"provider/model","update_channel":"stable","build_channel":"stable","build_revision":"","auth":"missing","auth_refreshable":false,"permission_mode":"auto","commands":[{"name":"compact","description":"Summarize context into a fresh window"}],"workspace":"/tmp/fx","history_turns":0,"session_permission_grants":0,"agent_step_limit":24,"ultrafast_requested":false}
+        \\{"kind":"status","model":"provider/model","update_channel":"stable","build_channel":"stable","build_revision":"","auth":"missing","auth_refreshable":false,"permission_mode":"auto","commands":[{"name":"compact","description":"Summarize context into a fresh window"},{"name":"rename","description":"Rename the session, or name it again from recent messages"}],"workspace":"/tmp/fx","history_turns":0,"session_permission_grants":0,"agent_step_limit":24,"ultrafast_requested":false}
     , json);
 
     snapshot.commands = &.{};
     const plain = try snapshot.renderJson(std.testing.allocator);
     defer std.testing.allocator.free(plain);
     try std.testing.expect(std.mem.find(u8, plain, "\"commands\"") == null);
-    try expectSnapshotWithout(json, "\"commands\":[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"}],", plain);
+    try expectSnapshotWithout(json, "\"commands\":[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"},{\"name\":\"rename\",\"description\":\"Rename the session, or name it again from recent messages\"}],", plain);
 }
 
 test "config output redacts provider credentials in text and JSON" {
@@ -5617,6 +6219,60 @@ test "core permissions snapshot text and json stay stable" {
     );
 }
 
+test "a rule that names an MCP tool the way an older fx did, or an exact allow of a shared name, is warned about in text and the panel, and JSON keeps its fields" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cut = "mcp_alias-cut-repro-server-name-that-is-longer-than-sixty-bytes-";
+    // A rule for a plain name covers its tool whatever its alias, so only
+    // the cut and the numbered names are warned about, and a listed tool
+    // whose own name ends in a number is not.
+    const rules = [_]types.PermissionRule{
+        .{ .permission = @constCast(cut), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("mcp_a_b_c_2"), .pattern = @constCast("*"), .action = .deny },
+        .{ .permission = @constCast("mcp_a_b_c_3"), .pattern = @constCast("*"), .action = .ask },
+        .{ .permission = @constCast(cut[0..62] ++ "_2"), .pattern = @constCast("*"), .action = .deny },
+        .{ .permission = @constCast("mcp_my-srv_step_2"), .pattern = @constCast("*"), .action = .deny },
+        .{ .permission = @constCast("mcp_a_b_c"), .pattern = @constCast("*"), .action = .deny },
+        .{ .permission = @constCast("mcp_Team_notes_echo"), .pattern = @constCast("*"), .action = .deny },
+        .{ .permission = @constCast("mcp_fixture_get_item"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("mcp_fixture_get_item_8010c6f790f03b57"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("mcp_a_*"), .pattern = @constCast("*"), .action = .deny },
+        .{ .permission = @constCast("mcp_tttttttttttttttttttt-long-server-name-for-the-gate-check-xyz_*"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("mcp_tttttttttttttttttttt-long-server-name-for-the-gate-check-xyz_*"), .pattern = @constCast("*"), .action = .deny },
+    };
+    const snapshot = PermissionsSnapshot{
+        .workspace_root = "/Users/example/w",
+        .mode = .auto,
+        .grants = &.{},
+        .rules = .{ .rules = @constCast(&rules) },
+        .mcp_permission_names = &.{ "mcp_my-srv_step_2", "mcp_a_b_c", "mcp_fixture_get_item" },
+        .mcp_permission_only_names = &.{"mcp_fixture_get_item"},
+    };
+    const text = try snapshot.renderText(arena);
+    const older = " names an MCP tool the way an older fx did. If fx cut that name short or ended it with a number, ";
+    const in_full = " add the rule again with mcp_, its server, _, and the tool's own name, in full.\n";
+    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow " ++ cut ++ older ++ "this rule allows no tool now, and fx asks before it runs that tool. To allow it without asking," ++ in_full) != null);
+    const denies = "this rule still denies each tool an older fx could have given that name. To deny only the tool you mean,";
+    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule deny mcp_a_b_c_2" ++ older ++ denies ++ in_full) != null);
+    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule deny " ++ cut[0..62] ++ "_2" ++ older ++ denies ++ in_full) != null);
+    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule ask mcp_a_b_c_3" ++ older ++ "fx still asks before it runs each tool an older fx could have given that name. To ask only for the tool you mean," ++ in_full) != null);
+    // A short numbered name holds only the tool whose permission name is what it kept, so no word claims more.
+    try std.testing.expect(std.mem.find(u8, text, "starts the same way") == null);
+    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow mcp_fixture_get_item names an MCP tool by its permission name, not by the name the agent calls it by, so fx now asks before it runs that tool. To allow it without asking, add the rule again with the name the agent calls it by. Ctrl+O shows that name in the agent's search results, and fx mcp call list <server> prints it in a command fx's shell tool runs.\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow mcp_tttttttttttttttttttt-long-server-name-for-the-gate-check-xyz_* has more than 47 characters before its first *. When an MCP tool's full name is too long, or has a character a name can't have, the name the agent calls it by keeps only its first 47 characters and ends in a hash, so this rule can't match that name, and fx now asks before it runs such a tool. To allow one without asking, add a rule with the name the agent calls it by. Ctrl+O shows that name in the agent's search results, and fx mcp call list <server> prints it in a command fx's shell tool runs.\n") != null);
+    try std.testing.expectEqual(@as(usize, 6), std.mem.count(u8, text, "[permissions] warning:"));
+    const rows = try snapshot.panelRows(arena);
+    var warned: usize = 0;
+    for (rows) |row| if (std.mem.eql(u8, row.label, "Warning")) {
+        warned += 1;
+        try std.testing.expect(std.mem.startsWith(u8, row.value, "The rule "));
+    };
+    try std.testing.expectEqual(@as(usize, 6), warned);
+    try std.testing.expect(std.mem.find(u8, try snapshot.renderJson(arena), "arning") == null);
+}
+
 test "permissions snapshot text draws escapes in rules and grants as text" {
     // ESC, BEL, a C1 CSI, and a BiDi override in each field the text shows.
     const grants = [_]types.PermissionGrant{
@@ -5639,6 +6295,17 @@ test "permissions snapshot text draws escapes in rules and grants as text" {
         "[permissions] mode=auto\n[permissions] configured rules:\n - allow mcp_\\u{009b}x -> src/\\x1b[2J*\n[permissions] session grants:\n - mcp_\\x1b[1mwrite -> src/\\x1b]0;t\\x07.zig\n - run_command -> /tmp/workspace::make \\u{009b}31m\\u{202e}x\n",
         text,
     );
+}
+
+fn checkGrantTargetAllocationFailures(alloc: Allocator) !void {
+    const grant: types.PermissionGrant = .{ .tool_name = @constCast("edit"), .target_path = @constCast("/tmp/workspace/src/main.zig"), .shell_epoch = 0 };
+    const shown = try displayGrantTarget(alloc, "/tmp/workspace", grant);
+    defer alloc.free(shown);
+    try std.testing.expectEqualStrings("src/main.zig", shown);
+}
+
+test "out of memory while showing a grant relative to the workspace is returned, never the absolute path" {
+    try testing_allocator.expectEachAllocationFailureReturned(checkGrantTargetAllocationFailures, .{});
 }
 
 test "model list explains public-only and rejected-credential catalogs" {
@@ -5932,7 +6599,7 @@ test "core session list snapshot text and json stay stable" {
         .skipped_invalid = 2,
     }).renderText(std.testing.allocator);
     defer std.testing.allocator.free(warning_text);
-    try std.testing.expect(std.mem.endsWith(u8, warning_text, "\nSkipped 2 unreadable saved sessions; run `fx doctor` for recovery guidance\n"));
+    try std.testing.expect(std.mem.endsWith(u8, warning_text, "\nSkipped 2 unreadable saved sessions; run `fx doctor sessions` for recovery guidance\n"));
 
     const warning_json = try (SessionListSnapshot{
         .sessions = &.{},
@@ -6467,8 +7134,8 @@ test "session recovery and fork text draw escapes in session ids as text" {
 
 test "core doctor snapshot text and json stay stable" {
     const checks = [_]doctor_runtime.Check{
-        .{ .name = @constCast("auth"), .status = .ok, .detail = @constCast("AI_GATEWAY_API_KEY is configured") },
-        .{ .name = @constCast("gh"), .status = .warn, .detail = @constCast("GitHub CLI not found in PATH"), .fix = "install gh from https://cli.github.com" },
+        .{ .name = .auth, .status = .ok, .detail = @constCast("AI_GATEWAY_API_KEY is configured") },
+        .{ .name = .gh, .status = .warn, .detail = @constCast("GitHub CLI not found in PATH"), .fix = "install gh from https://cli.github.com" },
     };
     const snapshot = DoctorSnapshot{
         .version = "0.0.16",
@@ -6494,7 +7161,7 @@ test "core doctor snapshot text and json stay stable" {
             "Auth and model\n" ++
             "  \u{2713} auth       AI_GATEWAY_API_KEY is configured\n" ++
             "\n" ++
-            "Tools\n" ++
+            "Git\n" ++
             "  ! gh         GitHub CLI not found in PATH\n" ++
             "               fix: install gh from https://cli.github.com\n" ++
             "\n" ++
@@ -6511,14 +7178,43 @@ test "core doctor snapshot text and json stay stable" {
     const json = try snapshot.renderJson(std.testing.allocator);
     defer std.testing.allocator.free(json);
     try std.testing.expectEqualStrings(
-        "{\"kind\":\"doctor\",\"ok_count\":1,\"warn_count\":1,\"fail_count\":0,\"version\":\"0.0.16\",\"workspace\":\"/tmp/fx\",\"model\":\"alpha\",\"auth\":\"AI_GATEWAY_API_KEY\",\"auth_refreshable\":false,\"permission_mode\":\"ask\",\"agent_step_limit\":24,\"checks\":[{\"name\":\"auth\",\"status\":\"ok\",\"detail\":\"AI_GATEWAY_API_KEY is configured\"},{\"name\":\"gh\",\"status\":\"warn\",\"detail\":\"GitHub CLI not found in PATH\",\"fix\":\"install gh from https://cli.github.com\"}]}",
+        "{\"kind\":\"doctor\",\"ok_count\":1,\"warn_count\":1,\"fail_count\":0,\"version\":\"0.0.16\",\"workspace\":\"/tmp/fx\",\"model\":\"alpha\",\"auth\":\"AI_GATEWAY_API_KEY\",\"auth_refreshable\":false,\"permission_mode\":\"ask\",\"agent_step_limit\":24,\"areas\":[\"install\",\"config\",\"auth\",\"mcp\",\"sessions\",\"git\",\"skills\",\"themes\"],\"checks\":[{\"name\":\"auth\",\"area\":\"auth\",\"status\":\"ok\",\"detail\":\"AI_GATEWAY_API_KEY is configured\"},{\"name\":\"gh\",\"area\":\"git\",\"status\":\"warn\",\"detail\":\"GitHub CLI not found in PATH\",\"fix\":\"install gh from https://cli.github.com\"}]}",
         json,
+    );
+}
+
+test "doctor shows each check under its area's heading, in the areas' order" {
+    const checks = [_]doctor_runtime.Check{
+        .{ .name = .themes, .status = .warn, .detail = "theme t", .fix = "f" },
+        .{ .name = .skills, .status = .warn, .detail = "skill s", .fix = "f" },
+        .{ .name = .gh, .status = .ok, .detail = "gh g" },
+        .{ .name = .git, .status = .ok, .detail = "git g" },
+        .{ .name = .session, .status = .warn, .detail = "session s", .fix = "f" },
+        .{ .name = .mcp, .status = .ok, .detail = "mcp m" },
+        .{ .name = .model, .status = .ok, .detail = "model m" },
+        .{ .name = .profiles, .status = .warn, .detail = "profile p", .fix = "f" },
+        .{ .name = .install, .status = .ok, .detail = "install i" },
+    };
+    const snapshot = DoctorSnapshot{ .workspace_root = "/tmp/fx", .model = "alpha", .permission_mode = .ask, .agent_step_limit = 0, .checks = &checks };
+    const text = try snapshot.renderText(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    const body = text[std.mem.find(u8, text, "\nInstall\n").?..std.mem.find(u8, text, "\n5 ok").?];
+    try std.testing.expectEqualStrings(
+        "\nInstall\n  \u{2713} install    install i\n" ++
+            "\nConfig\n  ! profiles   profile p\n               fix: f\n" ++
+            "\nAuth and model\n  \u{2713} model      model m\n" ++
+            "\nMCP servers\n  \u{2713} mcp        mcp m\n" ++
+            "\nSessions\n  ! session    session s\n               fix: f\n" ++
+            "\nGit\n  \u{2713} gh         gh g\n  \u{2713} git        git g\n" ++
+            "\nSkills\n  ! skills     skill s\n               fix: f\n" ++
+            "\nThemes\n  ! themes     theme t\n               fix: f\n",
+        body,
     );
 }
 
 test "doctor text wraps long values, details, and fixes under their own columns on a narrow terminal" {
     const checks = [_]doctor_runtime.Check{.{
-        .name = "install",
+        .name = .install,
         .status = .warn,
         .detail = "another fx at /usr/local/bin/fx is on PATH; a shell may run it instead",
         .fix = "remove the copy you do not use, so one fx is on PATH",
@@ -6562,7 +7258,7 @@ test "doctor text wraps every header value, and breaks a long word between whole
     // 18 two-column emoji in one word: 36 columns, more than the 35 left
     // after the 15-column indent at a width of 50.
     const emoji_word = text_utils.repeat(smile, 18);
-    const checks = [_]doctor_runtime.Check{.{ .name = "skills", .status = .warn, .detail = emoji_word, .fix = "rename it" }};
+    const checks = [_]doctor_runtime.Check{.{ .name = .skills, .status = .warn, .detail = emoji_word, .fix = "rename it" }};
     const snapshot = DoctorSnapshot{
         .workspace_root = "/tmp/fx",
         .model = "example/a-model-with-a-long-name and-more-words-after-it",
@@ -6583,9 +7279,34 @@ test "doctor text wraps every header value, and breaks a long word between whole
     while (lines.next()) |line| try std.testing.expect(display_width.visibleWidth(line) <= 50);
 }
 
+// From #5544's deep review (FXC-3890): a mark that a break left alone, such
+// as one between two spaces, took a line of its own, which showed only the
+// indent.
+test "doctor text leaves no blank line for a mark that a break leaves alone" {
+    const alloc = std.testing.allocator;
+    const a20 = text_utils.repeat("a", 20);
+    const b20 = text_utils.repeat("b", 20);
+    const Case = struct { raw: []const u8, text: []const u8 };
+    const cases = [_]Case{
+        .{ .raw = a20 ++ " \u{301} " ++ b20, .text = a20 ++ "\n  " ++ b20 },
+        .{ .raw = a20 ++ " \u{301}", .text = a20 },
+        .{ .raw = "\u{301} " ++ b20 ++ " c", .text = b20 ++ "\n  c" },
+        // A text of only a mark keeps its line.
+        .{ .raw = "\u{301}", .text = "\u{301}" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("raw {f}\n", .{std.zig.fmtString(case.raw)});
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        // 20 columns of text after a 2-column indent.
+        try writeDoctorWrapped(&out.writer, alloc, case.raw, 2, 22);
+        try std.testing.expectEqualStrings(case.text, out.written());
+    }
+}
+
 test "doctor text escapes hostile check details while json preserves data" {
     const checks = [_]doctor_runtime.Check{.{
-        .name = "mcp_config",
+        .name = .mcp_config,
         .status = .warn,
         .detail = "warning key=bad\n\x1b]0;pwn\x07",
     }};
@@ -7092,10 +7813,114 @@ test "usage text and JSON render a Grok plan's allowance and credits" {
     const root = parsed.value.object;
     try std.testing.expectEqualStrings("grok", root.get("source").?.string);
     try std.testing.expect(root.get("codex").? == .null);
+    try std.testing.expect(root.get("google").? == .null);
     const grok = root.get("grok").?.object;
     try std.testing.expectEqual(@as(f64, 42.7), grok.get("used_percent").?.float);
     try std.testing.expectEqualStrings("weekly", grok.get("period").?.string);
     try std.testing.expectEqualStrings("SuperGrok", grok.get("settings").?.object.get("plan").?.string);
+}
+
+test "usage text and JSON render a Google AI Ultra plan's allowance and unavailable key mode" {
+    const alloc = std.testing.allocator;
+    var views: [usage.Period.all.len]usage.View = undefined;
+    for (&views, usage.Period.all) |*v, period| {
+        v.* = .{
+            .arena = std.heap.ArenaAllocator.init(alloc),
+            .period = period,
+            .models = &.{},
+            .totals = .{},
+            .today_current = false,
+            .finished_current = false,
+            .fetched_at_ms = null,
+            .budget = null,
+        };
+    }
+    const at = 20737 * std.time.ms_per_day + 8 * std.time.ms_per_hour + 14 * std.time.ms_per_min;
+    var snapshot: usage.Snapshot = .{
+        .arena = std.heap.ArenaAllocator.init(alloc),
+        .views = views,
+        .status = .ready,
+        .label = "Google AI Ultra plan",
+        .now_ms = at,
+        .scope = .google,
+        .google_usage = .{
+            .remaining_percent = 94.9,
+            .used_percent = 5.1,
+            .reset_time = "2027-01-01T08:00:00Z",
+            .models = &.{
+                .{ .model_id = "gemini-4-neon", .used_percent = 70.0 },
+                .{ .model_id = "gemini-4-hydrogen", .used_percent = 30.0 },
+            },
+        },
+        .google_at_ms = at,
+    };
+    defer snapshot.deinit();
+
+    const text = try (UsageSnapshot{ .snapshot = &snapshot }).render(alloc, .text);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings(
+        "Usage: Google AI Ultra plan, updated 08:14 UTC\n" ++
+            "5.1% used, 94.9% left this month, resets Jan 1, 2027 08:00 UTC\n" ++
+            "Share of usage by model\n" ++
+            "- gemini-4-neon  70%\n" ++
+            "- gemini-4-hydrogen  30%\n",
+        text,
+    );
+
+    const json = try (UsageSnapshot{ .snapshot = &snapshot }).render(alloc, .json);
+    defer alloc.free(json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqualStrings("google", root.get("source").?.string);
+    try std.testing.expectEqualStrings("ready", root.get("status").?.string);
+    try std.testing.expect(root.get("codex").? == .null);
+    try std.testing.expect(root.get("grok").? == .null);
+    const google = root.get("google").?.object;
+    try std.testing.expectEqual(@as(f64, 94.9), google.get("remaining_percent").?.float);
+    try std.testing.expectEqual(@as(f64, 5.1), google.get("used_percent").?.float);
+    try std.testing.expectEqualStrings("2027-01-01T08:00:00Z", google.get("reset_time").?.string);
+    const models = google.get("models").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), models.len);
+    try std.testing.expectEqualStrings("gemini-4-neon", models[0].object.get("model_id").?.string);
+    try std.testing.expectEqual(@as(i64, 70), models[0].object.get("used_percent").?.integer);
+
+    // Key mode is unavailable, reports source "google", never mentions AI Gateway, and sets google: null.
+    var key_snap = snapshot;
+    key_snap.scope = null;
+    key_snap.status = .{ .unavailable = .google_api_key };
+    key_snap.google_usage = null;
+    key_snap.google_at_ms = null;
+    const key_text = try (UsageSnapshot{ .snapshot = &key_snap }).render(alloc, .text);
+    defer alloc.free(key_text);
+    try std.testing.expect(std.mem.find(u8, key_text, "Gemini API key") != null);
+    try std.testing.expect(std.mem.find(u8, key_text, "AI Gateway") == null);
+    const key_json = try (UsageSnapshot{ .snapshot = &key_snap }).render(alloc, .json);
+    defer alloc.free(key_json);
+    const key_parsed = try std.json.parseFromSlice(std.json.Value, alloc, key_json, .{});
+    defer key_parsed.deinit();
+    try std.testing.expectEqualStrings("google", key_parsed.value.object.get("source").?.string);
+    try std.testing.expectEqualStrings("unavailable", key_parsed.value.object.get("status").?.string);
+    try std.testing.expectEqualStrings("google_api_key", key_parsed.value.object.get("reason").?.string);
+    try std.testing.expect(key_parsed.value.object.get("google").? == .null);
+
+    // Failed fetch with no cache keeps source "google" and emits no estimate.
+    var failed = snapshot;
+    failed.status = .{ .failed = .bad_response };
+    failed.google_usage = null;
+    failed.google_at_ms = null;
+    const failed_text = try (UsageSnapshot{ .snapshot = &failed }).render(alloc, .text);
+    defer alloc.free(failed_text);
+    try std.testing.expect(std.mem.find(u8, failed_text, "Refresh failed: unexpected Google response.\n") != null);
+    try std.testing.expect(std.mem.find(u8, failed_text, "% used") == null);
+    const failed_json = try (UsageSnapshot{ .snapshot = &failed }).render(alloc, .json);
+    defer alloc.free(failed_json);
+    const failed_parsed = try std.json.parseFromSlice(std.json.Value, alloc, failed_json, .{});
+    defer failed_parsed.deinit();
+    try std.testing.expectEqualStrings("google", failed_parsed.value.object.get("source").?.string);
+    try std.testing.expectEqualStrings("failed", failed_parsed.value.object.get("status").?.string);
+    try std.testing.expectEqualStrings("bad_response", failed_parsed.value.object.get("reason").?.string);
+    try std.testing.expect(failed_parsed.value.object.get("google").? == .null);
 }
 
 test "usage text and JSON render a Codex plan's limits" {

@@ -595,6 +595,7 @@ fn parse_definition(owned: Allocator, id: []const u8, value: std.json.Value, at:
         leave(at);
         break :blk ModelListing.fromName(raw.string) orelse return error.InvalidModelListing;
     } else .listed;
+    // check_alloc_literals: `owned` is the definitions' arena that `parse_definition`'s callers pass.
     return .{
         .id = try owned.dupe(u8, id),
         .protocol = protocol,
@@ -730,6 +731,7 @@ fn parse_headers(owned: Allocator, value: std.json.Value, at: ?*FailurePath) Par
         enter(at, "env");
         const env = try environment_name(try required(slot, "env"));
         leave(at);
+        // check_alloc_literals: `owned` is the definitions' arena that `parse_definition`'s callers pass.
         headers[index] = .{
             .name = try owned.dupe(u8, name),
             .env = try owned.dupe(u8, env),
@@ -807,6 +809,7 @@ fn parse_model(owned: Allocator, protocol: Protocol, id: []const u8, metadata: s
         efforts = try parse_efforts(owned, levels, fx_fields, at);
         leave(at);
     }
+    // check_alloc_literals: `owned` is the definitions' arena that `parse_definition`'s callers pass.
     return .{
         .id = try owned.dupe(u8, id),
         .context_window = context,
@@ -828,6 +831,7 @@ fn parse_efforts(owned: Allocator, value: std.json.Value, fx_fields: []const []c
     while (iterator.next()) |entry| : (index += 1) {
         enter(at, entry.key_ptr.*);
         try validate_effort_name(entry.key_ptr.*);
+        // check_alloc_literals: `owned` is the definitions' arena that `parse_definition`'s callers pass.
         levels[index] = .{
             .name = try owned.dupe(u8, entry.key_ptr.*),
             .fields = try parse_fragment(owned, entry.value_ptr.*, fx_fields, at),
@@ -1590,16 +1594,20 @@ test "configured provider settings parse or are refused on fuzzed bytes" {
     });
 }
 
-test "every saved input of the configured_provider_definition fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").configured_provider_definition);
+test "every saved input of the configured_provider_definition fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").configured_provider_definition, configured_provider_definition_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzDefinition` reads. A saved input past it
+/// reads as empty.
+const configured_provider_definition_buffer_bytes = 4096;
 
 /// Whatever bytes the settings hold, the parser refuses them or returns a
 /// registry that keeps its own limits: no fragment names a field fx writes
 /// for the connection's protocol, and no model offers more levels than fx can.
 fn fuzzDefinition(_: void, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
-    var buffer: [4096]u8 = undefined;
+    var buffer: [configured_provider_definition_buffer_bytes]u8 = undefined;
     const json = buffer[0..@intCast(smith.slice(&buffer))];
     try expectPathMatchesVerdict(alloc, json);
     var registry = Registry.parse_json(alloc, json) catch |err| switch (err) {
@@ -1712,9 +1720,13 @@ test "a model's request fields and effort levels reach the body as valid JSON on
     });
 }
 
-test "every saved input of the configured_request_fragments fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").configured_request_fragments);
+test "every saved input of the configured_request_fragments fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").configured_request_fragments, configured_request_fragments_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzFragments` reads. A saved input past it
+/// reads as empty.
+const configured_request_fragments_buffer_bytes = 2048;
 
 /// Two fragments from arbitrary bytes, the model's and a level's, split at
 /// the first NUL, written after fx's own fields: the body stays one valid
@@ -1726,7 +1738,7 @@ fn fuzzFragments(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var buffer: [2048]u8 = undefined;
+    var buffer: [configured_request_fragments_buffer_bytes]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
     const protocols = std.enums.values(Protocol);
     const owned = protocols[bytes.len % protocols.len].owned_request_fields();

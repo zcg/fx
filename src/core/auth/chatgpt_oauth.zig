@@ -59,7 +59,7 @@ pub const Access = struct {
 const TokenSet = oauth.BrowserTokenSet;
 
 const BrowserLoginContext = struct {
-    listener: std.Io.net.Server,
+    listener: ?std.Io.net.Server,
     redirect_uri: []u8,
     code_verifier: []u8,
     state: []u8,
@@ -67,11 +67,20 @@ const BrowserLoginContext = struct {
 
     fn deinit(self: *BrowserLoginContext, alloc: Allocator) void {
         self.finishCallback(alloc, false);
-        self.listener.deinit(io_mod.getIo());
+        self.closeListener();
         alloc.free(self.redirect_uri);
         secret.zeroAndFree(alloc, self.code_verifier);
         secret.zeroAndFree(alloc, self.state);
         self.* = undefined;
+    }
+
+    /// The callback ports are fixed, so a newer sign-in may listen on the same
+    /// one: a listener left open could take that sign-in's browser callback.
+    fn closeListener(self: *BrowserLoginContext) void {
+        if (self.listener) |*listener| {
+            listener.deinit(io_mod.getIo());
+            self.listener = null;
+        }
     }
 
     fn finishCallback(self: *BrowserLoginContext, alloc: Allocator, saved: bool) void {
@@ -209,12 +218,14 @@ fn pollBrowserToken(
     if (comptime host_target.is_wasm) return error.ChatGptOAuthUnavailable;
     if (cancel_flag.load(.seq_cst)) return error.Cancelled;
     const context: *BrowserLoginContext = @ptrCast(@alignCast(raw.?));
+    const listener = if (context.listener) |*server| server else return error.ChatGptOAuthCallbackListenerFailed;
     var accepted = (try awaitBrowserCallback(
         alloc,
-        &context.listener,
+        listener,
         context.state,
         cancel_flag,
     )) orelse return .pending;
+    context.closeListener();
     var callback_owned = true;
     defer if (callback_owned) {
         accepted.callback.deinit(alloc);
@@ -332,7 +343,7 @@ pub fn runLogin(
     transport: oauth_transport.Provider,
     url_opener: host.UrlOpener,
 ) !void {
-    // A hung-up terminal ends the sign-in before any request or address (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    // A hung-up terminal ends the sign-in before any request or address (`tests/tla/drivers/cli_hangup/cli_hangup.test.ts` "fx login codex with stdin hung up and stdout captured prints no address and makes no request").
     try login_flow.failIfTerminalHungUp(io_mod.stdinHandle(), io_mod.stdoutHandle());
     var runtime: login_flow.SignInRuntime = .{};
     defer {
@@ -550,9 +561,15 @@ fn requestRefreshToken(
         .outlives_cancel = true,
     });
     defer response.deinit(alloc);
+    // A redirect's body is not the token endpoint's answer, so its
+    // `invalid_grant` must not end the saved login (RULES.md R4.8).
+    if (response.redirected()) {
+        debug_trace.logf("auth", "Codex refresh request redirected status={d}", .{response.status});
+        return error.ChatGptOAuthRequestFailed;
+    }
     if (response.disposition != .accepted) {
-        debug_trace.logf("auth", "Codex refresh request rejected", .{});
-        if (chatGptRefreshRequiresSignIn(response.body)) {
+        debug_trace.logf("auth", "Codex refresh request rejected status={d}", .{response.status});
+        if (response.refusedByIssuer() and chatGptRefreshRequiresSignIn(response.body)) {
             return error.CredentialRefreshRejected;
         }
         return error.ChatGptOAuthRequestFailed;
@@ -909,6 +926,41 @@ test "Codex refresh uses JSON and accepts omitted token rotation and lifetime" {
     try std.testing.expect(response.expires_in == null);
 }
 
+/// A token endpoint that refuses every refresh with `status` and `body`, and
+/// counts the requests it gets.
+const RefusingTokenEndpoint = struct {
+    status: u16,
+    body: []const u8,
+    requests: usize = 0,
+
+    fn provider(self: *RefusingTokenEndpoint) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(raw: ?*anyopaque, alloc: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+        const self: *RefusingTokenEndpoint = @ptrCast(@alignCast(raw.?));
+        self.requests += 1;
+        return .{ .disposition = .rejected, .status = self.status, .body = try alloc.dupe(u8, self.body) };
+    }
+};
+
+test "a Codex refresh that gets a redirect fails as a request and keeps the login, whatever its body says" {
+    // From the token endpoint itself, each body ends the saved login.
+    const bodies = [_][]const u8{
+        "{\"error\":\"invalid_grant\"}",
+        "{\"error\":{\"code\":\"refresh_token_expired\"}}",
+    };
+    for (bodies) |body| {
+        for ([_]u16{ 302, 307 }) |status| {
+            var redirect: RefusingTokenEndpoint = .{ .status = status, .body = body };
+            try std.testing.expectError(error.ChatGptOAuthRequestFailed, requestRefreshToken(std.testing.allocator, redirect.provider(), "{}"));
+            try std.testing.expectEqual(@as(usize, 1), redirect.requests);
+        }
+        var refusal: RefusingTokenEndpoint = .{ .status = 400, .body = body };
+        try std.testing.expectError(error.CredentialRefreshRejected, requestRefreshToken(std.testing.allocator, refusal.provider(), "{}"));
+    }
+}
+
 /// The saved login a refresh in these tests starts from, owned by the caller.
 fn savedSession(alloc: Allocator) !chatgpt_session.Session {
     const access_token = try alloc.dupe(u8, "old-access");
@@ -1171,4 +1223,91 @@ test "a Codex refresh reply or code exchange gives back no block that still hold
         set.deinit(alloc);
         try scan.expectWiped();
     }
+}
+
+test "a Codex sign-in stops listening for the browser once it accepts the callback, before the code exchange" {
+    const alloc = std.testing.allocator;
+    const Issuer = struct {
+        callback_port: u16,
+        exchanges: usize = 0,
+        callback_port_open: bool = true,
+
+        fn execute(raw: ?*anyopaque, a: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.exchanges += 1;
+            const address = try std.Io.net.IpAddress.parse("127.0.0.1", self.callback_port);
+            if (address.connect(io_mod.getIo(), .{ .mode = .stream })) |stream| {
+                stream.close(io_mod.getIo());
+                self.callback_port_open = true;
+            } else |err| switch (err) {
+                error.ConnectionRefused => self.callback_port_open = false,
+                else => return err,
+            }
+            return .{
+                .disposition = .accepted,
+                .body = try a.dupe(u8, "{\"access_token\":\"new-access\",\"refresh_token\":\"new-refresh\",\"expires_in\":3600}"),
+            };
+        }
+    };
+
+    const listener = try bindBrowserCallback(true);
+    const redirect_uri = try alloc.dupe(u8, "http://localhost:1/auth/callback");
+    const code_verifier = try alloc.dupe(u8, "test-verifier");
+    const state = try alloc.dupe(u8, "test-state");
+    var context: BrowserLoginContext = .{
+        .listener = listener,
+        .redirect_uri = redirect_uri,
+        .code_verifier = code_verifier,
+        .state = state,
+    };
+    defer context.deinit(alloc);
+    const port = listener.socket.address.getPort();
+
+    // The browser's request waits in the listener's queue until the poll accepts it.
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    var browser = try address.connect(io_mod.getIo(), .{ .mode = .stream });
+    defer browser.close(io_mod.getIo());
+    var write_buffer: [256]u8 = undefined;
+    var writer = browser.writer(io_mod.getIo(), &write_buffer);
+    try writer.interface.writeAll("GET /auth/callback?code=test-code&state=test-state HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    try writer.interface.flush();
+
+    var issuer: Issuer = .{ .callback_port = port };
+    var issuer_url_buffer = "http://127.0.0.1:1".*;
+    var token_endpoint_buffer = "http://127.0.0.1:1/oauth/token".*;
+    const metadata: oauth.Metadata = .{
+        .issuer = &issuer_url_buffer,
+        .device_authorization_endpoint = &issuer_url_buffer,
+        .token_endpoint = &token_endpoint_buffer,
+    };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
+        .clock = .awake,
+        .raw = .fromSeconds(5),
+    });
+    var result: oauth.PollResult = .pending;
+    while (result == .pending) {
+        if (std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake).durationTo(deadline).raw.nanoseconds <= 0) {
+            return error.TimedOutWaitingForBrowserCallback;
+        }
+        result = try pollBrowserToken(
+            &context,
+            alloc,
+            .{ .context = &issuer, .execute_fn = Issuer.execute },
+            metadata,
+            client_id,
+            "",
+            &cancel_flag,
+            deadline,
+        );
+    }
+    switch (result) {
+        .success => |token| {
+            var owned = token;
+            owned.deinit(alloc);
+        },
+        else => return error.ExpectedTokens,
+    }
+    try std.testing.expectEqual(@as(usize, 1), issuer.exchanges);
+    try std.testing.expect(!issuer.callback_port_open);
 }

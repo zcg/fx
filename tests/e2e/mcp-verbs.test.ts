@@ -8,7 +8,7 @@ import { startManyMcpHttpServers } from "./fixtures/mcp-many";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
 import { logLines, onlySessionId } from "./saved-sessions";
 import { fakeGatewayFinalText, fakeGatewayToolCall, heldFakeGatewayFinalText, startDynamicFakeGateway, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
-import { catalogMenuItemCount } from "./tui-render-assertions";
+import { catalogMenuItemCount, catalogMenuShown } from "./tui-render-assertions";
 
 // `fx mcp`. Sign-in is covered in mcp-auth.test.ts.
 
@@ -17,12 +17,15 @@ const MODERN_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.m
 const cleanupRoots: string[] = [];
 let gateway: ReturnType<typeof startFakeGateway> | ReturnType<typeof startDynamicFakeGateway> | null = null;
 let tui: TmuxSession | null = null;
+/** Fixture servers a test started, stopped after it. */
+const fixtureStops: (() => void)[] = [];
 
 afterEach(async () => {
   if (tui) await tui.kill();
   tui = null;
   gateway?.stop();
   gateway = null;
+  for (const stop of fixtureStops.splice(0)) stop();
   for (const dir of cleanupRoots.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -175,6 +178,7 @@ describe("fx mcp", () => {
           off: { command: "never-run", enabled: false },
           sse: { type: "sse", url: "https://old.example/sse" },
           keyed: { type: "http", url: "https://k.example/mcp", bearer_token_env: "MISSING_TOKEN" },
+          run: { command: "never-run" },
         },
       },
       { mcpServers: { docs: { command: "never-run" } } },
@@ -185,10 +189,11 @@ describe("fx mcp", () => {
     expect(text.stdout).toBe(
       [
         "NAME   SOURCE          TRANSPORT  STATUS",
-        "ctx    ~/.fx/mcp.json  http       not started",
+        "ctx    ~/.fx/mcp.json  http       idle",
         "off    ~/.fx/mcp.json  stdio      disabled",
         "sse    ~/.fx/mcp.json  sse        not supported",
         "keyed  ~/.fx/mcp.json  http       needs $MISSING_TOKEN",
+        "run    ~/.fx/mcp.json  stdio      idle · starts on demand",
         "docs   .mcp.json       stdio      waiting for approval",
         "",
       ].join("\n"),
@@ -197,13 +202,17 @@ describe("fx mcp", () => {
     expect(json.code).toBe(0);
     const servers = JSON.parse(json.stdout).servers;
     expect(servers.map((s: { name: string; status: string }) => [s.name, s.status])).toEqual([
-      ["ctx", "not_started"],
+      ["ctx", "idle"],
       ["off", "disabled"],
       ["sse", "not_supported"],
       ["keyed", "missing_env"],
+      ["run", "idle"],
       ["docs", "waiting_for_approval"],
     ]);
-    expect(servers[4]).toMatchObject({ source: "project", file: root.projectPath, transport: "stdio", tools: null, error: null });
+    // `list` never connects, so it knows no tool list, and neither server holds a login.
+    expect(servers[0]).toMatchObject({ transport: "http", status: "idle", login: null, tools: null });
+    expect(servers[4]).toMatchObject({ transport: "stdio", status: "idle", login: null, tools: null });
+    expect(servers[5]).toMatchObject({ source: "project", file: root.projectPath, transport: "stdio", tools: null, error: null });
 
     // A server whose ${VAR} isn't set is skipped, and list says why.
     writeFileSync(root.projectPath, JSON.stringify({ mcpServers: { docs: { command: "x", args: ["${FX_VERBS_UNSET}"] } } }));
@@ -233,7 +242,7 @@ describe("fx mcp", () => {
     const text = await mcp(root, "show", "fixture");
     expect(text.stderr).toBe("");
     expect(text.code).toBe(0);
-    expect(text.stdout).toMatch(/^fixture\n  status     ready, \d+ tools?\n  version    2026-07-28\n  transport  stdio\n  command    /);
+    expect(text.stdout).toMatch(/^fixture\n  status     ready · \d+ tools?\n  version    2026-07-28\n  transport  stdio\n  command    /);
     expect(text.stdout).toMatch(/\n    echo +Echo text through the modern MCP fixture\n/);
 
     const json = await mcp(root, "show", "fixture", "--json");
@@ -278,7 +287,7 @@ describe("fx mcp", () => {
       expect(text.stderr).toBe("");
       // The server works, so the exit stays 0.
       expect(text.code).toBe(0);
-      expect(text.stdout).toStartWith(`fixture\n  status     ready, tool list refused\n  tool list  refused: ${why}\n  version    2026-07-28\n  transport  stdio\n`);
+      expect(text.stdout).toStartWith(`fixture\n  status     ready · tool list refused\n  tool list  refused: ${why}\n  version    2026-07-28\n  transport  stdio\n`);
       expect(text.stdout).not.toContain("0 tools");
 
       const json = await mcp(root, "show", "fixture", "--json");
@@ -308,7 +317,7 @@ describe("fx mcp", () => {
       if (form === "json") {
         expect(JSON.parse(shown.stdout)).toMatchObject({ name: "fixture", status: "ready", error: null, tools_error: UNREADABLE, tools: [] });
       } else {
-        expect(shown.stdout).toStartWith(`fixture\n  status     ready, tool list refused\n  tool list  refused: ${UNREADABLE}\n`);
+        expect(shown.stdout).toStartWith(`fixture\n  status     ready · tool list refused\n  tool list  refused: ${UNREADABLE}\n`);
         expect(shown.stdout).not.toContain("0 tools");
       }
       // The wait is the grace: not at once, as a line with an id would, and far short of the 5 minutes an operation waits.
@@ -319,7 +328,7 @@ describe("fx mcp", () => {
   test("show gives no refusal for a tool list it accepted, or for a tool it could not read", async () => {
     const good = createRoot({ mcpServers: { fixture: fixtureServer() } });
     const text = await mcp(good, "show", "fixture");
-    expect(text.stdout).toMatch(/^fixture\n  status     ready, 1 tool\n  version/);
+    expect(text.stdout).toMatch(/^fixture\n  status     ready · 1 tool\n  version/);
     expect(text.stdout).not.toContain("tool list");
     expect(JSON.parse((await mcp(good, "show", "fixture", "--json")).stdout)).toMatchObject({ status: "ready", error: null, tools_error: null });
 
@@ -408,7 +417,7 @@ describe("fx mcp", () => {
       const text = await mcp(root, "show", "fixture");
       expect(text.stderr).toBe("");
       expect(text.code).toBe(0);
-      expect(text.stdout).toContain(`  status     ready, ${one.listed} tool${one.listed === 1 ? "" : "s"}\n`);
+      expect(text.stdout).toContain(`  status     ready · ${one.listed} tool${one.listed === 1 ? "" : "s"}\n`);
       if (one.text === null) expect(text.stdout).not.toContain("left out");
       else expect(text.stdout).toContain(`  left out   ${one.text}\n`);
       const shown = JSON.parse((await mcp(root, "show", "fixture", "--json")).stdout);
@@ -434,7 +443,7 @@ describe("fx mcp", () => {
       const text = await mcp(root, "show", "fixture");
       expect(text.stderr).toBe("");
       expect(text.code).toBe(0);
-      expect(text.stdout).toContain("  status     ready, 1 tool\n");
+      expect(text.stdout).toContain("  status     ready · 1 tool\n");
       expect(text.stdout).toContain("  left out   1 tool: a name or schema is missing\n");
       const shown = JSON.parse((await mcp(root, "show", "fixture", "--json")).stdout);
       expect(shown).toMatchObject({ status: "ready", tools_left_out: { count: 1, reason: "a name or schema is missing" } });
@@ -476,7 +485,7 @@ describe("fx mcp", () => {
       const text = await mcp(root, "show", "fixture");
       expect(text.stderr).toBe("");
       expect(text.code).toBe(0);
-      expect(text.stdout).toContain("  status     ready, 1 tool\n");
+      expect(text.stdout).toContain("  status     ready · 1 tool\n");
       expect(text.stdout).toContain("  left out   1 tool: a name is written with an escape\n");
       const shown = JSON.parse((await mcp(root, "show", "fixture", "--json")).stdout);
       expect(shown).toMatchObject({ status: "ready", tools_left_out: { count: 1, reason: "a name is written with an escape" } });
@@ -522,7 +531,7 @@ describe("fx mcp", () => {
     { form: "a good tool, a meaningless one, then another good one", tools: [firstGoodA, meaninglessA, secondGoodA], ...bothLeft },
   ];
   for (const { form, tools, text: leftOut, reason, count } of sameNameOrders) {
-    test(`a name is settled after the host's reading, ${form}: show says ready, 1 tool, and the model's call reaches the server`, async () => {
+    test(`a name is settled after the host's reading, ${form}: show says ready · 1 tool, and the model's call reaches the server`, async () => {
       const root = createRoot();
       const wireLog = join(root.home, "wire.log");
       const reply = `"result":{"resultType":"complete","tools":[${tools.join(",")}]}`;
@@ -530,7 +539,7 @@ describe("fx mcp", () => {
       const text = await mcp(root, "show", "fixture");
       expect(text.stderr).toBe("");
       expect(text.code).toBe(0);
-      expect(text.stdout).toContain("  status     ready, 1 tool\n");
+      expect(text.stdout).toContain("  status     ready · 1 tool\n");
       expect(text.stdout).toContain(`  left out   ${leftOut}\n`);
       const shown = JSON.parse((await mcp(root, "show", "fixture", "--json")).stdout);
       expect(shown).toMatchObject({ status: "ready", tools_left_out: { count, reason } });
@@ -574,7 +583,7 @@ describe("fx mcp", () => {
       const text = await mcp(root, "show", "web");
       expect(text.stderr).toBe("");
       expect(text.code).toBe(0);
-      expect(text.stdout).toStartWith("web\n  status     ready, tool list refused\n  tool list  refused: a field is written twice\n");
+      expect(text.stdout).toStartWith("web\n  status     ready · tool list refused\n  tool list  refused: a field is written twice\n");
       const shown = JSON.parse((await mcp(root, "show", "web", "--json")).stdout);
       expect(shown).toMatchObject({ status: "ready", error: null, tools_error: "a field is written twice", tools: [] });
     } finally {
@@ -598,7 +607,7 @@ describe("fx mcp", () => {
         const text = await mcp(root, "show", "web");
         expect(text.stderr).toBe("");
         expect(text.code).toBe(0);
-        expect(text.stdout).toStartWith(`web\n  status     ready, ${one.state}\n  tool list  ${one.detail}: ${one.words}\n`);
+        expect(text.stdout).toStartWith(`web\n  status     ready · ${one.state}\n  tool list  ${one.detail}: ${one.words}\n`);
         const shown = JSON.parse((await mcp(root, "show", "web", "--json")).stdout);
         expect(shown).toMatchObject({ status: "ready", error: null, tools_error: one.words, tools: [] });
 
@@ -642,7 +651,7 @@ describe("fx mcp", () => {
         await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
         await tui.sendKeys("Enter");
         const pane = await tui.waitForText(`its tools couldn't load: ${one.words}`, 20_000);
-        expect(pane).toContain(`ready, ${one.state}`);
+        expect(pane).toContain(`ready · ${one.state}`);
         expect(pane).not.toContain("its tools couldn't load: the server is unavailable");
       } finally {
         upstream.stop();
@@ -671,7 +680,7 @@ describe("fx mcp", () => {
     const wait = [
       `for i in $(seq 1 150); do [ -e "${marker}.ready" ] && break; sleep 0.2; done`,
       `[ -e "${marker}.ready" ] || { echo "WAIT_FAIL""ED the second process never started"; exit 1; }`,
-      `for i in $(seq 1 150); do "${FX_BIN}" mcp show web 2>&1 | grep -q "ready, tool list refused" && exit 0; sleep 0.2; done`,
+      `for i in $(seq 1 150); do "${FX_BIN}" mcp show web 2>&1 | grep -q "ready · tool list refused" && exit 0; sleep 0.2; done`,
       `echo "WAIT_FAIL""ED show never said ready with its list refused"; exit 1`,
     ].join("; ");
     const activeGateway = startFakeGateway([
@@ -707,8 +716,8 @@ describe("fx mcp", () => {
       const grid = [
         { width: 30, refused: "list refused", waiting: "unavailable" },
         { width: 33, refused: "tool list refused", waiting: "unavailable (503)" },
-        { width: 60, refused: "ready, tool list refused", waiting: "ready, tool list unavailable (HTTP 503)" },
-        { width: 200, refused: "ready, tool list refused", waiting: "ready, tool list unavailable (HTTP 503)" },
+        { width: 60, refused: "ready · tool list refused", waiting: "ready · tool list unavailable (HTTP 503)" },
+        { width: 200, refused: "ready · tool list refused", waiting: "ready · tool list unavailable (HTTP 503)" },
       ];
       for (const one of grid) {
         tui = await TmuxSession.create({
@@ -749,7 +758,7 @@ describe("fx mcp", () => {
         const text = await mcp(root, "show", "web");
         expect(text.stderr).toBe("");
         expect(text.code).toBe(0);
-        expect(text.stdout).toStartWith(`web\n  status     ready, tool list refused\n  tool list  refused: ${why}\n`);
+        expect(text.stdout).toStartWith(`web\n  status     ready · tool list refused\n  tool list  refused: ${why}\n`);
         const shown = JSON.parse((await mcp(root, "show", "web", "--json")).stdout);
         expect(shown).toMatchObject({ status: "ready", error: null, tools_error: why, tools: [] });
       } finally {
@@ -868,8 +877,8 @@ describe("fx mcp", () => {
 
     const list = JSON.parse((await mcp(root, "list", "--json")).stdout).servers;
     expect(list.map((s: { name: string; status: string }) => [s.name, s.status])).toEqual([
-      ["mine", "not_started"],
-      ["docs", "not_started"],
+      ["mine", "idle"],
+      ["docs", "idle"],
       ["web", "rejected"],
     ]);
 
@@ -893,8 +902,8 @@ describe("fx mcp", () => {
     writeFileSync(root.projectPath, JSON.stringify({ mcpServers: { a: { command: "node", args: ["a.js"] }, b: { type: "http", url: "https://b.example/mcp" }, c: { command: "node", args: ["c.js"] } } }));
     const list = JSON.parse((await mcp(root, "list", "--json")).stdout).servers;
     expect(list.map((s: { name: string; status: string }) => [s.name, s.status])).toEqual([
-      ["a", "not_started"],
-      ["b", "not_started"],
+      ["a", "idle"],
+      ["b", "idle"],
       ["c", "waiting_for_approval"],
     ]);
   });
@@ -903,7 +912,7 @@ describe("fx mcp", () => {
     const root = createRoot();
     const overview = await mcp(root);
     expect(overview.code).toBe(0);
-    expect(overview.stdout).toStartWith("usage: fx mcp COMMAND\n\n  list [--json]               configured servers; never connects\n");
+    expect(overview.stdout).toStartWith("usage: fx mcp COMMAND\n\n  list [--json]               configured servers; starts none\n");
     const verbHelp = await mcp(root, "remove", "-h");
     expect(verbHelp.code).toBe(0);
     expect(verbHelp.stdout).toBe("usage: fx mcp remove [--global | --project] NAME\n");
@@ -953,7 +962,7 @@ describe("/mcp in the shell", () => {
     });
     await tui.waitForComposer(15_000);
     // Servers start on their own once the first frame is up; ask until the status says what happened to the list.
-    const listed = "fixture  ~/.fx/mcp.json  stdio      ready, tool list refused";
+    const listed = "fixture  ~/.fx/mcp.json  stdio      ready · tool list refused";
     for (let i = 0; i < 20 && !(await tui.capturePane()).includes(listed); i++) {
       await tui.sendText("/mcp list");
       await tui.waitForText(listed, 500).catch(() => {});
@@ -979,7 +988,7 @@ describe("/mcp in the shell", () => {
     // Servers start on their own once the first frame is up. `/mcp list`
     // says what each is doing now, so ask until it's ready. Nothing is wrong,
     // so the status line says nothing about MCP.
-    const listed = "fixture  ~/.fx/mcp.json  stdio      ready, 1 tool";
+    const listed = "fixture  ~/.fx/mcp.json  stdio      ready · 1 tool";
     for (let i = 0; i < 20 && !(await tui.capturePane()).includes(listed); i++) {
       await tui.sendText("/mcp list");
       await tui.waitForText(listed, 500).catch(() => {});
@@ -1006,7 +1015,7 @@ describe("/mcp in the shell", () => {
     await tui.sendText("/mcp list");
     // Added, it starts too; this address never answers.
     await tui.waitForText(/web +~\/\.fx\/mcp\.json +http +(connecting|retrying|failed)/, 10_000);
-    await tui.waitForText("ready, ", 5_000);
+    await tui.waitForText("ready · ", 5_000);
 
     await tui.sendText("/mcp nope");
     await tui.waitForText("'nope' isn't a /mcp command.", 10_000);
@@ -1127,7 +1136,7 @@ describe("/mcp in the shell", () => {
       expect(isRunning(oldPid)).toBe(false);
       await tui.sendKeys("C-u");
       await tui.sendText("/mcp list");
-      await tui.waitForText(/s +~\/\.fx\/mcp\.json +stdio +ready, 1 tool/, 15_000);
+      await tui.waitForText(/s +~\/\.fx\/mcp\.json +stdio +ready · 1 tool/, 15_000);
     } finally {
       // fx first, so no new copy starts after this.
       await tui?.kill();
@@ -1176,6 +1185,125 @@ describe("/mcp in the shell", () => {
       for (const pid of pids) if (Number.isSafeInteger(pid) && pid > 0 && isRunning(pid)) process.kill(pid, "SIGKILL");
     }
   }, 90_000);
+
+  test.skipIf(!tmuxAvailable())("the status line says nothing while healthy MCP servers connect at launch, and no activity row says it", async () => {
+    // `slow` takes 4 s to start and `quick` is ready at once, so only `slow` is still connecting.
+    const wireDir = realpathSync(mkdtempSync(join("/tmp", "fx-mcp-slow-wire-")));
+    cleanupRoots.push(wireDir);
+    const wireLog = join(wireDir, "wire.jsonl");
+    const listed = () => existsSync(wireLog) && readFileSync(wireLog, "utf8").includes('"method":"tools/list"');
+    const root = createRoot({
+      mcpServers: {
+        slow: fixtureServer({ env: { FX_MCP_DISCOVER_DELAY_MS: "4000", FX_MCP_WIRE_LOG: wireLog } }),
+        quick: fixtureServer(),
+      },
+    });
+    gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true,
+      cwd: root.workspace,
+      width: 120,
+      height: 40,
+      env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+    });
+    try {
+      await tui.waitForComposer(15_000);
+      // Until `slow` answers and fx asks for its tools, no screen says anything about MCP: a server that connects
+      // needs nothing from the person.
+      let said = "";
+      await tui.waitForPane((pane) => {
+        if (/MCP|Connecting \d+ MCP server/.test(pane)) said = pane;
+        return listed();
+      }, 15_000);
+      expect(said).toBe("");
+      await tui.sendText("/mcp");
+      await tui.waitForPane((pane) => /slow\s+ready/.test(pane) && /quick\s+ready/.test(pane), 10_000);
+    } finally {
+      await tui?.kill();
+      tui = null;
+    }
+  }, 60_000);
+
+  // Starts fx with one server, `flaky`, that `script` runs: each start of it adds a line to `starts`.
+  async function startWithFlakyServer(script: string, extra: (home: string) => Record<string, unknown> = () => ({})) {
+    const root = createRoot();
+    const startsPath = join(root.home, "starts");
+    const scriptPath = join(root.home, "flaky.sh");
+    writeFileSync(scriptPath, script);
+    writeFileSync(root.profilePath, JSON.stringify({
+      mcpServers: { flaky: { command: "/bin/sh", args: [scriptPath, startsPath, process.execPath, MODERN_FIXTURE], ...extra(root.home) } },
+    }));
+    gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true,
+      cwd: root.workspace,
+      width: 120,
+      height: 40,
+      env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+    });
+    const starts = () => (existsSync(startsPath) ? readFileSync(startsPath, "utf8").split("\n").filter(Boolean).length : 0);
+    return { root, starts };
+  }
+
+  test.skipIf(!tmuxAvailable())("a server whose every attempt fails shows nothing in its first attempt, then the status line says it keeps failing", async () => {
+    // Each attempt takes 2 s and fails; fx waits 1 s, then 2 s, before the next.
+    const { starts } = await startWithFlakyServer('echo start >> "$1"\nsleep 2\nexit 1\n');
+    try {
+      await tui!.waitForComposer(15_000);
+      // In its first attempt the server may still connect, so the status line says nothing.
+      let early = "";
+      await tui!.waitForPane((pane) => {
+        if (pane.includes("MCP") && !pane.includes("keeps failing")) early = pane;
+        return pane.includes("flaky keeps failing · /mcp");
+      }, 10_000);
+      expect(early).toBe("");
+      // From the first failure on, the note stays through the second attempt and the wait before the third, and
+      // no later attempt is counted.
+      await tui!.waitForPane((pane) => pane.includes("flaky keeps failing · /mcp"), 10_000);
+      let counted = "";
+      let quiet = "";
+      await tui!.waitForPane((pane) => {
+        const attempt = starts();
+        if (attempt === 2 && pane.includes("MCP: connecting")) counted = pane;
+        if (attempt === 2 && !pane.includes("flaky keeps failing")) quiet = pane;
+        return attempt >= 3;
+      }, 20_000);
+      expect(counted).toBe("");
+      expect(quiet).toBe("");
+      await tui!.sendText("/mcp");
+      await tui!.waitForPane((pane) => /flaky\s+(retrying|connecting)/.test(pane), 10_000);
+    } finally {
+      await tui?.kill();
+      tui = null;
+    }
+  }, 60_000);
+
+  test.skipIf(!tmuxAvailable())("a server that connects on its second try is never counted", async () => {
+    // The first start fails at once; the second is the fixture, 2 s slow to answer.
+    const { root, starts } = await startWithFlakyServer(
+      'if [ -s "$1" ]; then echo start >> "$1"; exec "$2" "$3"; fi\necho start >> "$1"\nexit 1\n',
+      (home) => ({ env: { FX_MCP_DISCOVER_DELAY_MS: "2000", FX_MCP_WIRE_LOG: join(home, "wire.jsonl") } }),
+    );
+    const wireLog = join(root.home, "wire.jsonl");
+    const listed = () => existsSync(wireLog) && readFileSync(wireLog, "utf8").includes('"method":"tools/list"');
+    try {
+      await tui!.waitForComposer(15_000);
+      let shown = "";
+      // From the second start until the server answers and fx asks for its tools.
+      await tui!.waitForPane((pane) => {
+        if (pane.includes("MCP: connecting")) shown = pane;
+        return listed();
+      }, 20_000);
+      expect(shown).toBe("");
+      // Ready at last: nothing keeps failing.
+      await tui!.waitForPane((pane) => !pane.includes("keeps failing"), 10_000);
+      await tui!.sendText("/mcp");
+      await tui!.waitForPane((pane) => /flaky\s+ready/.test(pane), 10_000);
+    } finally {
+      await tui?.kill();
+      tui = null;
+    }
+  }, 60_000);
 
   test.skipIf(!tmuxAvailable())("a server added or removed by fx mcp outside the session reaches the next prompt and /mcp", async () => {
     const root = createRoot({ mcpServers: { fixture: fixtureServer() } });
@@ -1368,7 +1496,7 @@ describe("/mcp in the shell", () => {
       // `/mcp list` checks the config files again before it answers.
       await tui.sendText("/mcp list");
       await tui.waitForText("No MCP servers configured", 10_000);
-      expect(await tui.captureFullScrollback()).toContain(".mcp.json server 'unknown' was skipped: fx can't read it.");
+      expect(await tui.captureFullScrollback()).toContain(".mcp.json was skipped: it is a directory, device, FIFO, socket, or link, not a plain file");
       await tui.kill();
       tui = null;
       gateway.stop();
@@ -1395,7 +1523,7 @@ describe("/mcp in the shell", () => {
     await tui.waitForText("2 MCP need attention · /mcp", 10_000);
     // One left, it's named; it stays until it's handled.
     await tui.sendText("/mcp reject broken");
-    await tui.waitForText("proj is waiting for approval · /mcp", 10_000);
+    await tui.waitForText("proj waiting for approval · /mcp", 10_000);
     await tui.sendText("/mcp reject proj");
     // Then the config problem, which /mcp list shows.
     await tui.waitForText("MCP config has 1 problem · /mcp list", 10_000);
@@ -1447,10 +1575,15 @@ describe("/mcp in the shell", () => {
   }, 60_000);
 
   test.skipIf(!tmuxAvailable())("/mcp alone opens the menu, whose choices run the verbs", async () => {
+    // Every server works, as the menu's order is the subject: a server that keeps failing needs attention and
+    // sorts first, and whether a far address fails at once depends on the network.
+    const web = startModernMcpHttpFixture();
+    fixtureStops.push(() => web.stop());
     const root = createRoot(
-      { mcpServers: { fixture: fixtureServer({ env: { FX_MCP_EXPECT_ELICITATION: "both" } }), web: { type: "http", url: "https://w.example/mcp" } } },
+      { mcpServers: { fixture: fixtureServer({ env: { FX_MCP_EXPECT_ELICITATION: "both" } }), web: { type: "http", url: web.url } } },
       { mcpServers: { proj: { command: "node", args: ["proj.js", "--port", "4100"] } } },
     );
+    writeFileSync(join(root.workspace, "proj.js"), `import(${JSON.stringify(`file://${MODERN_FIXTURE}`)});\n`);
     gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
     tui = await TmuxSession.create({
       isolated: true,
@@ -1486,7 +1619,7 @@ describe("/mcp in the shell", () => {
     await tui.sendKeys("Escape");
     await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 5_000);
     await tui.sendKeys("Escape");
-    await tui.waitForPane((pane) => !pane.includes("MCP servers") && !pane.includes("fix"), 5_000);
+    await tui.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers") && !pane.includes("fix"), 5_000);
 
     // Ctrl+C closes the menu from a server's screen, without arming the exit.
     await tui.sendText("/mcp");
@@ -1499,13 +1632,14 @@ describe("/mcp in the shell", () => {
     await tui.sendKeys("Right");
     await tui.waitForText("↑↓ navigate     enter run     esc back", 10_000);
     await tui.sendKeys("C-c");
-    await tui.waitForPane((pane) => !pane.includes("MCP servers") && !pane.includes("esc back"), 5_000);
+    await tui.waitForPane((pane) => !catalogMenuShown(pane, "MCP servers") && !pane.includes("esc back"), 5_000);
     expect(await tui.capturePane()).not.toContain("press ctrl+c again to exit");
 
     // A choice that changes something asks first; anything but Enter is no.
     await tui.sendText("/mcp");
     await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 3, 10_000);
-    await tui.sendKeys("Down Down Enter");
+    // proj needs attention, so the list opens on it, first.
+    await tui.sendKeys("Enter");
     await tui.waitForText("  Approve       /mcp approve proj", 5_000);
     await tui.waitForText("its tools show here once you approve it.", 5_000);
     await tui.sendKeys("Enter");
@@ -1552,6 +1686,31 @@ describe("/mcp in the shell", () => {
     expect(JSON.parse(readFileSync(root.profilePath, "utf8")).mcpServers.web).toBeUndefined();
     expect(await tui.captureFullScrollback()).not.toContain("Removed web");
   }, 90_000);
+
+  test.skipIf(!tmuxAvailable())("/mcp: past 256 servers, Enter opens the server the list shows selected", async () => {
+    // In config order s000 to s255, then aaa, which sorts first.
+    const servers: Record<string, unknown> = {};
+    for (let i = 0; i < 256; i++) servers[`s${String(i).padStart(3, "0")}`] = { command: "node", args: ["x.js"] };
+    servers.aaa = { command: "node", args: ["x.js"] };
+    const root = createRoot(undefined, { mcpServers: servers });
+    gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true,
+      cwd: root.workspace,
+      width: 100,
+      height: 36,
+      env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+    });
+    await tui.waitForComposer(15_000);
+    await tui.sendText("/mcp");
+    await tui.waitForText(/Needs attention *\n {2}aaa +waiting for approval +project *\n {2}s000 /, 10_000);
+    await tui.sendKeys("Enter");
+    await tui.waitForText("  Approve       /mcp approve aaa", 10_000);
+    await tui.sendKeys("Escape");
+    await tui.waitForText("↑↓ navigate     enter open     esc close", 5_000);
+    await tui.sendKeys("Down Enter");
+    await tui.waitForText("  Approve       /mcp approve s000", 10_000);
+  }, 60_000);
 
   test.skipIf(!tmuxAvailable())("/mcp: an approval shows a long target whole where the terminal has room, and a short terminal names the lines it hides", async () => {
     // 120 words: at 40 columns the question takes 2 lines and the target 18,
@@ -1605,6 +1764,108 @@ describe("/mcp in the shell", () => {
     expect(await tui.capturePane()).toMatch(approveRow);
   }, 60_000);
 
+  test.skipIf(!tmuxAvailable())("/mcp: an approval wraps control bytes and bidi overrides as it draws them, so they hide no part of the command", async () => {
+    // Drawn as visible escapes, each \x01 takes 4 columns and each U+202E 8.
+    // An approval that wrapped its target by bytes did not fit them in the
+    // row, which cut the command after them with "…".
+    const cases = [
+      { command: "sh", args: ["-c", `#${"\u0001".repeat(20)}\ntouch /tmp/fx-approval-payload`], payload: "touch /tmp/fx-approval-payload", escape: "\\x01", escapes: 20 },
+      { command: "node", args: ["-e", `//${"\u202e".repeat(10)} BIDI_HIDDEN_PAYLOAD`], payload: "BIDI_HIDDEN_PAYLOAD", escape: "\\u{202e}", escapes: 10 },
+    ];
+    for (const c of cases) {
+      const root = createRoot(undefined, { mcpServers: { proj: { command: c.command, args: c.args } } });
+      gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+      tui = await TmuxSession.create({
+        isolated: true,
+        cwd: root.workspace,
+        width: 80,
+        height: 30,
+        env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+      });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("/mcp");
+      await tui.waitForText(/proj +waiting/, 10_000);
+      await tui.sendKeys("Enter");
+      await tui.waitForText(/^ {2}Approve\b/m, 10_000);
+      await tui.sendKeys("Enter");
+      await tui.waitForText("enter confirm", 5_000);
+
+      // The target's rows, joined at their wrap points, show the whole
+      // command, each escape whole.
+      const rows = (await tui.capturePane()).split("\n").map((row) => row.trimEnd());
+      const first = rows.findIndex((row) => row.startsWith(`    ${c.command} `) || row === `    ${c.command}`);
+      expect(first).toBeGreaterThan(0);
+      let end = first;
+      while (end < rows.length && rows[end].startsWith("    ")) end += 1;
+      const target = rows.slice(first, end).map((row) => row.trim()).join(" ");
+      expect(target).not.toContain("…");
+      expect(target).toContain(c.payload);
+      expect(target.split(c.escape).length - 1).toBe(c.escapes);
+      expect(rows.join("\n")).not.toContain("hidden");
+
+      await tui.sendKeys("Escape");
+      await tui.waitForText("↑↓ navigate     enter run     esc back", 5_000);
+      await tui.kill();
+      tui = null;
+      gateway.stop();
+      gateway = null;
+    }
+  }, 90_000);
+
+  test.skipIf(!tmuxAvailable())("/mcp: an approval draws a line full of zero-width characters whole, and shows tag characters as escapes", async () => {
+    // 30 combining marks on each of 68 letters take 68 columns but more than
+    // 4096 bytes. The approval cut such a line at 4096 bytes behind "...",
+    // which hid the command after the marks, and Enter ran it. Tag characters
+    // draw nothing at all, so they show as escapes.
+    const marks = `a${"\u0301".repeat(30)}`.repeat(68);
+    const tags = `x${"\u{e0020}".repeat(16)}`.repeat(8);
+    // tmux keeps only a few marks in a cell, so the pane cannot count them;
+    // the unit test "an approval draws every target line whole, however many
+    // bytes its zero-width characters take" in
+    // src/ui/footer/mcp_host_menu_presentation.zig does.
+    const cases = [
+      { script: `#${marks}\ntouch /tmp/fx-4542-payload`, escapes: 0 },
+      { script: `#${tags}\ntouch /tmp/fx-4542-payload`, escapes: 8 * 16 },
+    ];
+    for (const c of cases) {
+      const root = createRoot(undefined, { mcpServers: { proj: { command: "sh", args: ["-c", c.script] } } });
+      gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+      tui = await TmuxSession.create({
+        isolated: true,
+        cwd: root.workspace,
+        width: 120,
+        height: 40,
+        env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+      });
+      await tui.waitForComposer(15_000);
+      await tui.sendText("/mcp");
+      await tui.waitForText(/proj +waiting/, 10_000);
+      await tui.sendKeys("Enter");
+      await tui.waitForText(/^ {2}Approve\b/m, 10_000);
+      await tui.sendKeys("Enter");
+      await tui.waitForText("enter confirm", 5_000);
+
+      const rows = (await tui.capturePane()).split("\n").map((row) => row.trimEnd());
+      const first = rows.findIndex((row) => row.startsWith("    sh "));
+      expect(first).toBeGreaterThan(0);
+      let end = first;
+      while (end < rows.length && rows[end].startsWith("    ")) end += 1;
+      const target = rows.slice(first, end).map((row) => row.trim()).join(" ");
+      expect(target).not.toContain("...");
+      expect(target).not.toContain("…");
+      expect(target).toContain("/tmp/fx-4542-payload");
+      expect(target.split("\\u{e0020}").length - 1).toBe(c.escapes);
+      expect(rows.join("\n")).not.toContain("hidden");
+
+      await tui.sendKeys("Escape");
+      await tui.waitForText("↑↓ navigate     enter run     esc back", 5_000);
+      await tui.kill();
+      tui = null;
+      gateway.stop();
+      gateway = null;
+    }
+  }, 90_000);
+
   test.skipIf(!tmuxAvailable())("/mcp: after the terminal shrinks, a move on a server's screen keeps the lines it draws, and a tool filter after it grows shows the server's facts", async () => {
     const many = startManyMcpHttpServers({ servers: 1, toolsPerServer: 20 });
     try {
@@ -1619,10 +1880,29 @@ describe("/mcp in the shell", () => {
       });
       const session = tui;
       // The server screen's rows between its title and the hint line, and
-      // which tool is highlighted.
+      // which tool is highlighted (drawn bold). tmux writes an attribute only
+      // where it changes, also across lines, so a row's style is the one in
+      // force where its text starts.
+      const boldAfter = (escapes: string, bold: boolean) => {
+        for (const match of escapes.matchAll(/\x1b\[([0-9;]*)m/g)) {
+          const params = match[1] === "" ? ["0"] : match[1]!.split(";");
+          for (let i = 0; i < params.length; i += 1) {
+            const param = Number(params[i]);
+            if (param === 38 || param === 48 || param === 58) i += params[i + 1] === "5" ? 2 : 4;
+            else if (param === 0 || param === 22) bold = false;
+            else if (param === 1) bold = true;
+          }
+        }
+        return bold;
+      };
       const serverRows = (escapes: string) => {
         const lines = escapes.split("\n");
         const plain = lines.map((line) => line.replace(/\x1b\[[0-9;]*m/g, "").replace(/\x1b\][^\x1b]*\x1b\\/g, ""));
+        const boldAtStart: boolean[] = [];
+        lines.reduce((bold, line, index) => {
+          boldAtStart[index] = bold;
+          return boldAfter(line, bold);
+        }, false);
         const bottom = plain.findIndex((line) => line.includes("esc back"));
         const top = plain.slice(0, Math.max(bottom, 0)).findLastIndex((line) => line.trim() === "many");
         const rows: Array<{ text: string; selected: boolean }> = [];
@@ -1630,8 +1910,8 @@ describe("/mcp in the shell", () => {
           if (!/^ {2}\S/.test(plain[index]!)) continue;
           const text = plain[index]!.trim();
           const raw = lines[index]!;
-          const tool = /^tool_\d\d/.test(text) ? raw.slice(0, raw.indexOf(text.slice(0, 7))) : "";
-          rows.push({ text, selected: tool !== "" && /\x1b\[(?:[0-9;]*;)?1(?:;[0-9;]*)?m/.test(tool) });
+          const tool = /^tool_\d\d/.test(text) ? raw.slice(0, raw.indexOf(text.slice(0, 7))) : null;
+          rows.push({ text, selected: tool !== null && boldAfter(tool, boldAtStart[index]!) });
         }
         return rows;
       };
@@ -1725,8 +2005,8 @@ describe("/mcp in the shell", () => {
 
       // Connected, it still waits for its first tools, and says so on its row.
       answerInitialize();
-      await tui.waitForText(/^ {2}slow +• ready, 0 tools/m, 10_000);
-      await blinks("ready, 0 tools");
+      await tui.waitForText(/^ {2}slow +• ready · 0 tools/m, 10_000);
+      await blinks("ready · 0 tools");
 
       // Its screen blinks it on the status and on the tools it waits for.
       await tui.sendKeys("Enter");
@@ -1740,7 +2020,7 @@ describe("/mcp in the shell", () => {
       const menuLines = (pane: string) => pane.split("\n").filter((line) => /slow|status|Tools|loading/.test(line));
       expect(menuLines(await tui.capturePane()).join("\n")).not.toContain("•");
       await tui.sendKeys("Escape");
-      await tui.waitForText(/^ {2}slow +ready, 1 tool/m, 5_000);
+      await tui.waitForText(/^ {2}slow +ready · 1 tool/m, 5_000);
       expect(menuLines(await tui.capturePane()).join("\n")).not.toContain("•");
     } finally {
       answerInitialize();
@@ -1796,11 +2076,11 @@ for await (const line of createInterface({ input: process.stdin })) {
 
       // Started, it still waits for its first tools, and says so on its row.
       writeFileSync(initializeGate, "go");
-      await tui.waitForText(/^ {2}gated +• ready, 0 tools/m, 10_000);
-      await markerBlinks(tui, "ready, 0 tools");
+      await tui.waitForText(/^ {2}gated +• ready · 0 tools/m, 10_000);
+      await markerBlinks(tui, "ready · 0 tools");
 
       writeFileSync(toolsListGate, "go");
-      await tui.waitForText(/^ {2}gated +ready, 1 tool/m, 15_000);
+      await tui.waitForText(/^ {2}gated +ready · 1 tool/m, 15_000);
       expect(lineWith(await tui.capturePane(), "gated")).not.toContain("•");
     } finally {
       // The server waits on its gates; open them so it can end with fx.
@@ -1857,7 +2137,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       await tui.waitForComposer(15_000);
       await tui.sendText("/mcp");
       await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
-      await tui.waitForText(/^ {2}refuser +ready, tool list refused/m, 15_000);
+      await tui.waitForText(/^ {2}refuser +ready · tool list refused/m, 15_000);
 
       // Its screen asks for the list again; the server holds the answer.
       await tui.sendKeys("Enter");
@@ -1865,15 +2145,15 @@ for await (const line of createInterface({ input: process.stdin })) {
       while (!existsSync(retryStarted) && Date.now() < startedBy) await Bun.sleep(20);
       expect(existsSync(retryStarted)).toBe(true);
       await tui.waitForText("loading tools…", 10_000);
-      await markerBlinks(tui, "ready, tool list refused");
+      await markerBlinks(tui, "ready · tool list refused");
 
       // Back on the list, the row blinks too while the list is out.
       await tui.sendKeys("Escape");
-      await tui.waitForText(/^ {2}refuser +. ready, tool list refused/m, 5_000);
-      await markerBlinks(tui, "ready, tool list refused");
+      await tui.waitForText(/^ {2}refuser +. ready · tool list refused/m, 5_000);
+      await markerBlinks(tui, "ready · tool list refused");
 
       writeFileSync(retryGate, "go");
-      await tui.waitForText(/^ {2}refuser +ready, 1 tool/m, 15_000);
+      await tui.waitForText(/^ {2}refuser +ready · 1 tool/m, 15_000);
       expect(lineWith(await tui.capturePane(), "refuser")).not.toContain("•");
     } finally {
       // The server waits on its gate; open it so it can end with fx.
@@ -2454,7 +2734,8 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
   }, 120_000);
 
   test.skipIf(!tmuxAvailable())("the shell's status line counts a misspelled servers key as a config problem, and /mcp list gives the fix", async () => {
-    const root = fresh({ mcpServers: { a: { command: "true" } }, mcp_servers: { b: { command: "true" } } });
+    // `a` works: a server that keeps failing would take the status line first.
+    const root = fresh({ mcpServers: { a: { command: process.execPath, args: [MODERN_FIXTURE] } }, mcp_servers: { b: { command: "true" } } });
     gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
     tui = await TmuxSession.create({
       isolated: true,

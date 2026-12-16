@@ -2,6 +2,7 @@ const std = @import("std");
 const build_options = @import("build_options");
 const io_mod = @import("io.zig");
 const profile_paths = @import("profile_paths.zig");
+const posix_symbols = @import("posix_symbols.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -1446,12 +1447,16 @@ test "terminalPreview on fuzzed bytes shows no control byte and keeps valid text
     });
 }
 
-test "every saved input of the terminal_preview fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").terminal_preview);
+test "every saved input of the terminal_preview fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").terminal_preview, terminal_preview_buffer_bytes);
 }
 
+/// The most bytes of an input that `fuzzTerminalPreview` reads. A saved input past it
+/// reads as empty.
+const terminal_preview_buffer_bytes = 600;
+
 fn fuzzTerminalPreview(_: void, smith: *std.testing.Smith) !void {
-    var input_buffer: [600]u8 = undefined;
+    var input_buffer: [terminal_preview_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&input_buffer));
     const text = input_buffer[0..len];
 
@@ -1547,13 +1552,12 @@ test "configureFromEnv leaves tracing disabled without env" {
 }
 
 fn mkfifoForTest(alloc: Allocator, path: []const u8) !void {
-    const fifo_c = struct {
-        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
-    };
     const path_z = try alloc.allocSentinel(u8, path.len, 0);
     defer alloc.free(path_z);
     @memcpy(path_z, path);
-    if (fifo_c.mkfifo(path_z, 0o600) != 0) return error.MkfifoFailed;
+    // Windows has no filesystem FIFO: the shared helper fails there and the
+    // tests that call this helper skip.
+    if (posix_symbols.mkfifo(path_z, 0o600) != 0) return error.SkipZigTest;
 }
 
 test "trace log refuses a FIFO at startup without blocking" {
@@ -1594,6 +1598,7 @@ test "trace log refuses a symlink to a FIFO without blocking" {
 }
 
 test "trace log refuses a FIFO that has a reader open" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

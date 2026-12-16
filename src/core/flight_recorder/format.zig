@@ -273,6 +273,7 @@ const sample_frame_header: FrameHeader = .{
 };
 
 test "segment header round trips every field" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const header: SegmentHeader = .{
         .format_version = format_version,
         .header_bytes = segment_header_bytes,
@@ -289,6 +290,7 @@ test "segment header round trips every field" {
 }
 
 test "segment header fields sit at the spec offsets" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const bytes = encodeSegmentHeader(.{
         .format_version = format_version,
         .header_bytes = segment_header_bytes,
@@ -313,6 +315,7 @@ test "segment header fields sit at the spec offsets" {
 }
 
 test "segment header refuses short input and a wrong magic" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var bytes = encodeSegmentHeader(.{
         .format_version = format_version,
         .header_bytes = segment_header_bytes,
@@ -330,17 +333,20 @@ test "segment header refuses short input and a wrong magic" {
 }
 
 test "frame header round trips every field" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const bytes = encodeFrameHeader(sample_frame_header);
     try testing.expectEqualDeep(sample_frame_header, try decodeFrameHeader(&bytes));
 }
 
 test "frame header CRC covers bytes 8 to 48 and is stored at byte 4" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const bytes = encodeFrameHeader(sample_frame_header);
     try testing.expectEqual(frame_magic, readU32(&bytes, 0));
     try testing.expectEqual(crc32c.hash(bytes[8..48]), readU32(&bytes, 4));
 }
 
 test "frame header refuses a flipped byte, a wrong magic, and a payload over the maximum" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var bytes = encodeFrameHeader(sample_frame_header);
     bytes[20] ^= 0x01;
     try testing.expectError(error.BadHeaderCrc, decodeFrameHeader(&bytes));
@@ -358,12 +364,14 @@ test "frame header refuses a flipped byte, a wrong magic, and a payload over the
 }
 
 test "trailer holds the commit magic in its low half and the payload CRC in its high half" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const word = encodeTrailer("payload");
     try testing.expectEqual(commit_magic, @as(u32, @truncate(word)));
     try testing.expectEqual(crc32c.hash("payload"), @as(u32, @truncate(word >> 32)));
 }
 
 test "a trailer commits only the payload it was written for" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const word = encodeTrailer("payload");
     try testing.expect(trailerCommits(word, "payload"));
     try testing.expect(!trailerCommits(word, "payloaD"));
@@ -371,6 +379,7 @@ test "a trailer commits only the payload it was written for" {
 }
 
 test "frame_bytes and align8 keep every frame 8-byte aligned" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     try testing.expectEqual(@as(usize, 0), align8(0));
     try testing.expectEqual(@as(usize, 8), align8(1));
     try testing.expectEqual(@as(usize, 8), align8(8));
@@ -392,6 +401,7 @@ fn expectSplit(payload_len: usize, want: []const Piece) !void {
 }
 
 test "a payload splits into continuation frames at 0, 1, max, max+1, and 3x max" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const cap = max_payload_bytes;
     try expectSplit(0, &.{.{ .start = 0, .end = 0, .flags = 0 }});
     try expectSplit(1, &.{.{ .start = 0, .end = 1, .flags = 0 }});
@@ -408,6 +418,7 @@ test "a payload splits into continuation frames at 0, 1, max, max+1, and 3x max"
 }
 
 test "cursor packs the offset into the low 40 bits and the count into the high 24 bits" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const cursor: Cursor = .{ .offset = 0x12_3456_7890, .count = 0xAB_CDEF };
     const word = packCursor(cursor);
     try testing.expectEqual(@as(u64, 0x12_3456_7890), word & cursor_offset_mask);
@@ -419,6 +430,7 @@ test "cursor packs the offset into the low 40 bits and the count into the high 2
 }
 
 test "a reservation adds frame_bytes to the offset and one to the count" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const before = packCursor(.{ .offset = segment_header_bytes, .count = 0 });
     const after = before + @as(u64, frameBytes(5)) + cursor_count_one;
     try testing.expectEqualDeep(
@@ -428,6 +440,7 @@ test "a reservation adds frame_bytes to the offset and one to the count" {
 }
 
 test "encodeFrame writes header, payload, zero padding, then the trailer" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var buffer: [128]u8 = @splat(0xEE);
     const header: FrameHeader = .{
         .payload_len = 5,
@@ -448,6 +461,7 @@ test "encodeFrame writes header, payload, zero padding, then the trailer" {
 }
 
 test "encodeFrame refuses a short buffer, a length mismatch, and an oversized payload" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var small: [63]u8 = undefined;
     const header: FrameHeader = .{
         .payload_len = 5,

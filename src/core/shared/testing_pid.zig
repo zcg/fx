@@ -5,27 +5,41 @@
 //! for its group, it would be `kill(-1, sig)`.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const io_mod = @import("io.zig");
 
 /// The process id in `text`, without the whitespace around it, when it names one process.
 pub fn parse(text: []const u8) error{NotOneProcess}!std.posix.pid_t {
-    const pid = std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, text, " \t\r\n"), 10) catch return error.NotOneProcess;
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (comptime builtin.target.os.tag == .windows) {
+        const number = std.fmt.parseInt(io_mod.ProcessId, trimmed, 10) catch return error.NotOneProcess;
+        if (number <= 1) return error.NotOneProcess;
+        return io_mod.pidFromNumber(number);
+    }
+    const pid = std.fmt.parseInt(std.posix.pid_t, trimmed, 10) catch return error.NotOneProcess;
     return check(pid);
 }
 
 /// `pid` itself, when it names one process: above 1. Zero and negative numbers name groups, and 1 is the system's
 /// first process.
 pub fn check(pid: std.posix.pid_t) error{NotOneProcess}!std.posix.pid_t {
+    if (comptime builtin.target.os.tag == .windows) {
+        if (io_mod.pidNumber(pid) <= 1) return error.NotOneProcess;
+        return pid;
+    }
     if (pid <= 1) return error.NotOneProcess;
     return pid;
 }
 
 /// The `kill` target for the process group that `leader` leads: `-leader`, when that names one group.
 pub fn group(leader: std.posix.pid_t) error{NotOneProcess}!std.posix.pid_t {
+    if (comptime builtin.target.os.tag == .windows) return error.NotOneProcess;
     _ = try check(leader);
     return -leader;
 }
 
 test "a reported pid counts only when it names one process" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(@as(std.posix.pid_t, 2), try parse("2"));
     try std.testing.expectEqual(@as(std.posix.pid_t, 4242), try parse("4242"));
     try std.testing.expectEqual(@as(std.posix.pid_t, 4242), try parse(" 4242\r\n"));
@@ -38,6 +52,7 @@ test "a reported pid counts only when it names one process" {
 }
 
 test "a group target is the negated leader, only for a leader that names one group" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(@as(std.posix.pid_t, -2), try group(2));
     try std.testing.expectEqual(@as(std.posix.pid_t, -4242), try group(4242));
     const max = std.math.maxInt(std.posix.pid_t);
@@ -48,6 +63,7 @@ test "a group target is the negated leader, only for a leader that names one gro
 }
 
 test "check passes a pid only when it is above 1" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expectEqual(@as(std.posix.pid_t, 2), try check(2));
     const max = std.math.maxInt(std.posix.pid_t);
     try std.testing.expectEqual(@as(std.posix.pid_t, max), try check(max));

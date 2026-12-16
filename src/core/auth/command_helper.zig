@@ -11,6 +11,7 @@ const bounded_process = @import("../shared/bounded_process.zig");
 const secret = @import("secret.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
+const process_tree = @import("../execution/process_tree.zig");
 
 pub const max_output_bytes: usize = 16 * 1024;
 pub const max_stderr_bytes: usize = 4 * 1024;
@@ -213,16 +214,11 @@ fn decodeStdout(alloc: std.mem.Allocator, stdout: []const u8) std.mem.Allocator.
     return .{ .ok = output };
 }
 
+/// The message names only the status: the helper's stderr can echo its token,
+/// which has no shape a mask can know, so none of it is shown or traced.
 fn exitFailure(alloc: std.mem.Allocator, status: u8, stderr: []const u8) std.mem.Allocator.Error!Result {
-    debug_trace.logf("command_helper", "helper exited status={d}", .{status});
-    const line = firstLine(stderr);
-    if (line.len == 0) return failedWith(alloc, .exited, "the helper exited with status {d}", .{status});
-    return failedWith(alloc, .exited, "the helper exited with status {d}: {f}", .{ status, text_utils.terminalSafe(line) });
-}
-
-fn firstLine(stderr: []const u8) []const u8 {
-    const end = std.mem.findScalar(u8, stderr, '\n') orelse stderr.len;
-    return std.mem.trim(u8, stderr[0..end], " \t\r");
+    debug_trace.logf("command_helper", "helper exited status={d} stderr_bytes={d}", .{ status, stderr.len });
+    return failedWith(alloc, .exited, "the helper exited with status {d}", .{status});
 }
 
 /// `std.process.run` returns spawn and pipe-read errors in one set, and some
@@ -390,11 +386,24 @@ test "run returns the token a helper prints" {
     }
 }
 
-test "run reports a non-zero exit with the helper's first stderr line" {
+test "run reports a non-zero exit with the helper's status" {
     var result = try run(std.testing.allocator, &.{ "/bin/sh", "-c", "printf 'no session\\n' >&2; exit 3" }, null, null, test_timeout_ms);
     defer result.deinit(std.testing.allocator);
     const message = try expectFailure(&result, .exited);
-    try std.testing.expect(std.mem.find(u8, message, "status 3: no session") != null);
+    try std.testing.expectEqualStrings("the helper exited with status 3", message);
+}
+
+test "run names only the exit status of a failed helper, never a token its stderr echoes" {
+    // A custom connection's token has no shape a mask can know, so no byte of
+    // the helper's stderr reaches the message.
+    for ([_][]const u8{ "fxsentinel-d7-cmderr-001", "vck_fxsentinel0d7cmderr0002" }) |token| {
+        const script = try std.testing.allocator.print("printf 'auth failed for Bearer {s}\\n' >&2; exit 1", .{token});
+        defer std.testing.allocator.free(script);
+        var result = try run(std.testing.allocator, &.{ "/bin/sh", "-c", script }, null, null, test_timeout_ms);
+        defer result.deinit(std.testing.allocator);
+        const message = try expectFailure(&result, .exited);
+        try std.testing.expectEqualStrings("the helper exited with status 1", message);
+    }
 }
 
 test "run keeps escape sequences out of a failure message" {
@@ -507,6 +516,7 @@ test "cancel stops a running helper" {
 }
 
 test "run stops what a helper started when the helper outlives its timeout" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -519,6 +529,7 @@ test "run stops what a helper started when the helper outlives its timeout" {
 }
 
 test "cancel stops what a running helper started" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const Canceller = struct {
         flag: *std.atomic.Value(bool),
         tmp: *std.testing.TmpDir,
@@ -561,7 +572,8 @@ fn backgroundChildScript(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]
 }
 
 /// Fails unless the helper's background child is gone within 2 seconds. A
-/// child that was killed but that no parent has reaped yet counts as gone.
+/// child that was killed but that no parent has reaped yet, or that its
+/// parent is reaping now, counts as gone (`process_tree.linuxStateHasExited`).
 fn expectBackgroundChildGone(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir) !void {
     const io = std.testing.io;
     const text = try tmp.dir.readFileAlloc(io, "bg.pid", alloc, .limited(64));
@@ -570,14 +582,14 @@ fn expectBackgroundChildGone(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir)
     const pid = try testing_pid.parse(text);
     // `ps` gets the number, not the file's text: procps cannot parse `0123` and lists nothing, as for a pid that is gone.
     var pid_buf: [16]u8 = undefined;
-    const pid_text = try std.mem.print(&pid_buf, "{d}", .{pid});
+    const pid_text = try std.mem.print(&pid_buf, "{d}", .{io_mod.pidNumber(pid)});
     const deadline_ms = io_mod.milliTimestamp() + 2_000;
     while (true) {
         const ps = try std.process.run(alloc, io, .{ .argv = &.{ "ps", "-o", "stat=", "-p", pid_text } });
         defer alloc.free(ps.stdout);
         defer alloc.free(ps.stderr);
         const stat = std.mem.trim(u8, ps.stdout, " \n");
-        if (stat.len == 0 or stat[0] == 'Z') return;
+        if (stat.len == 0 or process_tree.linuxStateHasExited(stat[0])) return;
         if (io_mod.milliTimestamp() >= deadline_ms) return error.TestUnexpectedResult;
         // A killed process gives no signal to a process that is not its
         // parent, so this polls `ps` until it is gone.
@@ -586,6 +598,7 @@ fn expectBackgroundChildGone(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir)
 }
 
 test "the background child check refuses a pid file that names no one process" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     for ([_][]const u8{ "1\n", "0\n", "-1\n", "\n" }) |text| {
@@ -595,6 +608,7 @@ test "the background child check refuses a pid file that names no one process" {
 }
 
 test "the background child check asks ps about the pid it read, so leading zeros do not make a live process look gone" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     // This test's own process stays alive for the whole check.
@@ -618,13 +632,17 @@ test "command helper output decodes or is refused on fuzzed bytes" {
     });
 }
 
-test "every saved input of the command_auth_output fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").command_auth_output);
+test "every saved input of the command_auth_output fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").command_auth_output, command_auth_output_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzDecode` reads. A saved input past it
+/// reads as empty.
+const command_auth_output_buffer_bytes = 4096;
 
 fn fuzzDecode(_: void, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
-    var buffer: [4096]u8 = undefined;
+    var buffer: [command_auth_output_buffer_bytes]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
     var output = decode(alloc, bytes) catch |err| switch (err) {
         error.OutOfMemory => return err,

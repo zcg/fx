@@ -366,7 +366,7 @@ test "snapshot round trips, rejects tampering, other scopes and v1 files, and an
         Sha256.hash(payload.written(), &digest, .{});
         const old = try std.mem.concat(alloc, u8, &.{ "fx-file-index-v3\n", &digest, payload.written() });
         defer alloc.free(old);
-        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = old, .flags = .{ .permissions = .fromMode(0o600) } });
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = old, .flags = .{ .permissions = io_mod.permissionsForMode(0o600) } });
         try std.testing.expect((try load(alloc, path, &roots)) == null);
     }
 

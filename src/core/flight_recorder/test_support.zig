@@ -1,6 +1,7 @@
 //! Test helpers for the flight recorder tests. Only test blocks import this file.
 
 const std = @import("std");
+const io_mod = @import("../shared/io.zig");
 const builtin = @import("builtin");
 const testing = std.testing;
 
@@ -58,7 +59,7 @@ pub fn writeFile(dir: std.Io.Dir, io: std.Io, name: []const u8, bytes: []const u
         .read = true,
         .truncate = true,
         .exclusive = false,
-        .permissions = .fromMode(0o600),
+        .permissions = io_mod.permissionsForMode(0o600),
     });
     defer file.close(io);
     try file.writeStreamingAll(io, bytes);
@@ -80,7 +81,7 @@ pub fn fileModeRefuses(dir: std.Io.Dir, io: std.Io, name: []const u8) !bool {
 /// True when the mode bits of `dir` refuse this process: creating a file in it fails with AccessDenied or
 /// PermissionDenied. Root and CAP_DAC_OVERRIDE ignore the bits, so a test that needs a refusal skips when this is false.
 pub fn dirModeRefuses(dir: std.Io.Dir, io: std.Io) !bool {
-    var file = dir.createFile(io, probe_file_name, .{ .exclusive = true, .permissions = .fromMode(0o600) }) catch |err| switch (err) {
+    var file = dir.createFile(io, probe_file_name, .{ .exclusive = true, .permissions = io_mod.permissionsForMode(0o600) }) catch |err| switch (err) {
         error.AccessDenied, error.PermissionDenied => return true,
         else => |e| return e,
     };

@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const io_mod = @import("../shared/io.zig");
 const term_mode = @import("../shared/term_mode.zig");
+const mcp_call_client = @import("../mcp_host/mcp_call_client.zig");
 const terminal_env = @import("../shared/terminal_env.zig");
 const app_lifecycle = @import("../app/app_lifecycle.zig");
 const startup_state = @import("../config/startup_state.zig");
@@ -22,6 +23,7 @@ const experiments = @import("../config/experiments.zig");
 const agent_run_flags = @import("agent_run_flags.zig");
 const flag_placement = @import("flag_placement.zig");
 const cli_config = @import("cli_config.zig");
+const cli_theme = @import("cli_theme.zig");
 const settings_messages = @import("settings_messages.zig");
 const settings_entries = @import("../config/settings_entries.zig");
 const settings_keys = @import("../config/settings_keys.zig");
@@ -29,8 +31,10 @@ const settings_schema = @import("../config/settings_schema.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const collections = @import("../shared/collections.zig");
+const provider_order = @import("../shared/provider_order.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
+const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const model_provider = @import("../config/model_provider.zig");
 const team_readiness = @import("../team_readiness/team_readiness.zig");
 const configured_provider = @import("../config/configured_provider.zig");
@@ -38,8 +42,12 @@ const profiles = @import("../profiles/profiles.zig");
 const app_profile_runtime = @import("../app/app_profile_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const doctor_runtime = @import("doctor_runtime.zig");
+const error_words = @import("../shared/error_words.zig");
+const doctor_areas = @import("doctor_areas.zig");
 const doctor_probes = @import("doctor_probes.zig");
+const doctor_test_controls = @import("doctor_test_controls.zig");
 const mcp_runtime = @import("../mcp_host/runtime.zig");
+const mcp_tool_names = @import("../mcp/tool_names.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const gateway_provider = @import("../gateway/gateway_provider.zig");
 const model_catalog = @import("../gateway/model_catalog.zig");
@@ -125,6 +133,7 @@ pub const Command = union(enum) {
     replay: []const [:0]const u8,
     workspace: []const [:0]const u8,
     config: []const [:0]const u8,
+    theme: []const [:0]const u8,
     completion: []const [:0]const u8,
     unknown: []const u8,
 };
@@ -177,7 +186,7 @@ pub const ResumeTarget = union(enum) {
 
 pub const LaunchModifiers = struct {
     context_limit_overrides: []config_runtime.context_limits.Override = &.{},
-    /// `--tool-placement <tool>=<toolbox|direct>`, in order; never saved.
+    /// `--tool-placement <tool>=<always|on_demand>`, in order; never saved.
     tool_placement_overrides: []config_runtime.tool_placement.Override = &.{},
     additional_directories: [][]u8 = &.{},
     saved_directories_suppressed: bool = false,
@@ -196,15 +205,37 @@ pub const LaunchModifiers = struct {
     /// `--instances <n>`: how many fx instances the host opens at startup,
     /// each with its own session.
     instances: ?usize = null,
+    /// `--control-dir <path>`: opt-in external control directory for an
+    /// interactive session. Owned.
+    control_dir: ?[]u8 = null,
+    /// `--control-key-fd <n>`: the inherited file descriptor fx reads the
+    /// control dir's signing key from, once, at startup.
+    control_key_fd: ?i32 = null,
+    /// What fx read from `control_key_fd`, read once before the app starts,
+    /// since an app start can run twice and the fd is closed after the read.
+    /// Owned; zeroed when freed.
+    control_key_input: ?[]u8 = null,
+    /// The launch flags again, as argv words (`--ask`, `--model=x`) in the
+    /// order given, for the restart in a session's folder (D112), which must
+    /// keep every choice of this launch. A relative `--add-dir` is made
+    /// absolute against the launch folder. `--instances` is left out: the
+    /// restart runs only when every other instance is closed. Owned.
+    relaunch_args: [][]u8 = &.{},
 
     pub fn deinit(self: *LaunchModifiers, alloc: Allocator) void {
+        freeArgs(alloc, self.relaunch_args);
         if (self.context_limit_overrides.len > 0) alloc.free(self.context_limit_overrides);
         if (self.tool_placement_overrides.len > 0) alloc.free(self.tool_placement_overrides);
         for (self.additional_directories) |path| alloc.free(path);
         if (self.additional_directories.len > 0) alloc.free(self.additional_directories);
         if (self.model_override) |model| alloc.free(model);
-        if (self.provider_order_override) |order| freeProviderOrderOverride(alloc, order);
+        if (self.provider_order_override) |order| provider_order.free(alloc, order);
         if (self.profile_name) |name| alloc.free(name);
+        if (self.control_dir) |dir| alloc.free(dir);
+        if (self.control_key_input) |input| {
+            std.crypto.secureZero(u8, input);
+            alloc.free(input);
+        }
         self.* = .{};
     }
 
@@ -227,20 +258,50 @@ pub const LaunchModifiers = struct {
     }
 };
 
-fn freeProviderOrderOverride(alloc: Allocator, order: []const []const u8) void {
-    for (order) |slug| alloc.free(@constCast(slug));
-    if (order.len > 0) alloc.free(order);
-}
-
 /// Parses one `--provider-order` value, replacing any earlier occurrence.
 /// The returned slice is owned by `alloc`.
 fn parseProviderOrderFlag(alloc: Allocator, raw: []const u8, previous: ?[][]const u8) ![][]const u8 {
-    const parsed: [][]const u8 = switch (config_runtime.parseProviderOrderList(alloc, raw)) {
-        .ok => |maybe| maybe orelse return error.InvalidProviderOrderValue,
-        .invalid => return error.InvalidProviderOrderValue,
+    const parsed = switch (try provider_order.parse(alloc, raw)) {
+        .list => |list| list,
+        .unset, .invalid => return error.InvalidProviderOrderValue,
     };
-    if (previous) |old| freeProviderOrderOverride(alloc, old);
+    if (previous) |old| provider_order.free(alloc, old);
     return parsed;
+}
+
+/// Frees argv words that `LaunchModifiers.relaunch_args` owns.
+pub fn freeArgs(alloc: Allocator, args: []const []u8) void {
+    for (args) |arg| alloc.free(arg);
+    if (args.len > 0) alloc.free(args);
+}
+
+/// A copy of `args` that `freeArgs` frees. Caller owns it.
+pub fn dupeArgs(alloc: Allocator, args: []const []const u8) ![][]u8 {
+    if (args.len == 0) return &.{};
+    const copy = try alloc.alloc([]u8, args.len);
+    var filled: usize = 0;
+    errdefer {
+        for (copy[0..filled]) |arg| alloc.free(arg);
+        alloc.free(copy);
+    }
+    for (args) |arg| {
+        copy[filled] = try alloc.dupe(u8, arg);
+        filled += 1;
+    }
+    return copy;
+}
+
+/// One launch flag as one argv word: `--ask`, or `--model=x`, which keeps a
+/// value that starts with `-` from reading as a flag. A relative `--add-dir`
+/// joins `launch_folder`, when known. Caller owns the word.
+fn relaunchWord(alloc: Allocator, name: []const u8, value: ?[]const u8, add_dir: bool, launch_folder: ?[]const u8) ![]u8 {
+    const text = value orelse return alloc.dupe(u8, name);
+    if (add_dir and !std.Io.Dir.path.isAbsolute(text)) if (launch_folder) |folder| {
+        const absolute = try std.Io.Dir.path.join(alloc, &.{ folder, text });
+        defer alloc.free(absolute);
+        return std.mem.concat(alloc, u8, &.{ name, "=", absolute });
+    };
+    return std.mem.concat(alloc, u8, &.{ name, "=", text });
 }
 
 pub const InteractiveLaunch = struct {
@@ -312,6 +373,8 @@ pub const Config = struct {
     inspect_mcp_local_config: mcp_health.InspectLocalConfigFn =
         mcp_health.inspectLocalConfigUnavailable,
     load_mcp_host: ?mcp_host.LoadFn = null,
+    /// For the warnings `fx permissions` gives about rules that name MCP tools.
+    mcp_server_names: ?mcp_host.ServerNamesFn = null,
     acp_runner: acp_runner.Runner,
 };
 
@@ -419,9 +482,7 @@ fn selectCatalogModel(
     saved: ?[]const u8,
 ) ?[]const u8 {
     if (saved) |candidate| {
-        for (entries) |entry| {
-            if (std.mem.eql(u8, entry.id, candidate)) return entry.id;
-        }
+        if (model_catalog.findEntry(entries, candidate) != null) return candidate;
     }
     return if (entries.len > 0) entries[0].id else null;
 }
@@ -535,7 +596,12 @@ const WorkflowOptions = struct {
 };
 
 /// An agent-run flag given a value it can't take, such as `--effort lots`.
-const BadAgentValue = struct { flag: []const u8, value: []const u8 };
+const BadAgentValue = struct {
+    flag: []const u8,
+    value: []const u8,
+    /// `agent_run_flags.valueRule` of the flag.
+    rule: ?[]const u8,
+};
 
 /// Applies one agent-run flag `match` from `docs`, noting a value the flag
 /// can't take in `bad`.
@@ -550,7 +616,7 @@ fn applyAgentFlag(
     const value = match.value orelse "";
     agent.apply(alloc, flag, value) catch |err| switch (err) {
         error.InvalidAgentRunValue => {
-            bad.* = .{ .flag = cli_flags.flagName(docs.flag(match.index)), .value = value };
+            bad.* = .{ .flag = cli_flags.flagName(docs.flag(match.index)), .value = value, .rule = agent_run_flags.valueRule(flag) };
             return err;
         },
         else => |other| return other,
@@ -558,7 +624,10 @@ fn applyAgentFlag(
 }
 
 fn writeBadAgentValue(alloc: Allocator, deps: RunDeps, command: []const u8, bad: BadAgentValue) !void {
-    const message = try alloc.print("fx {s}: invalid value for {s}: {f}\n", .{ command, bad.flag, text_utils.terminalSafe(bad.value) });
+    const message = if (bad.rule) |rule|
+        try alloc.print("fx {s}: {s}\n", .{ command, rule })
+    else
+        try alloc.print("fx {s}: invalid value for {s}: {f}\n", .{ command, bad.flag, text_utils.terminalSafe(bad.value) });
     defer alloc.free(message);
     try writeStderr(deps, message);
 }
@@ -575,6 +644,7 @@ const LoadStartupStatusWithAuthModeFn = *const fn (Allocator, host.SecretStore, 
 const EnvironMapFn = *const fn (?*anyopaque) ?*const std.process.Environ.Map;
 const ReadMaskedKeyFn = *const fn (?*anyopaque, Allocator, WriteFn, ?*anyopaque) anyerror![]u8;
 const SetupTerminalAvailableFn = *const fn (?*anyopaque) error{TerminalHungUp}!bool;
+const StdioHungUpFn = *const fn () bool;
 const LoginProviderChoice = union(enum) {
     no_terminal,
     cancelled,
@@ -582,6 +652,7 @@ const LoginProviderChoice = union(enum) {
 };
 const PickLoginProviderFn = *const fn (?*anyopaque, Allocator) anyerror!LoginProviderChoice;
 const StoreGeminiInteractiveFn = *const fn (?*anyopaque) host.SecretStoreWriteError!bool;
+const StoreGeminiKeyFn = *const fn (?*anyopaque, Allocator, []const u8) host.SecretStoreWriteError!void;
 const RunDeps = struct {
     stdout_ctx: ?*anyopaque = null,
     stderr_ctx: ?*anyopaque = null,
@@ -602,8 +673,11 @@ const RunDeps = struct {
     environ_map: EnvironMapFn = environMapDefault,
     read_masked_key: ReadMaskedKeyFn = readMaskedKeyDefault,
     setup_terminal_available: SetupTerminalAvailableFn = setupTerminalAvailableDefault,
+    /// Whether the terminal that stdout or stderr writes to hung up, asked before each `fx mod` change. Tests stand in for it.
+    stdio_hung_up: StdioHungUpFn = stdioHungUpDefault,
     pick_login_provider: PickLoginProviderFn = pickLoginProviderDefault,
     store_gemini_interactive: StoreGeminiInteractiveFn = storeGeminiInteractiveDefault,
+    store_gemini_key: StoreGeminiKeyFn = storeGeminiKeyDefault,
     stdout_is_tty: ?bool = null,
 };
 
@@ -652,6 +726,8 @@ const LaunchFlag = enum {
     yolo,
     profile,
     instances,
+    control_dir,
+    control_key_fd,
 };
 
 const launch_flag_ids = cli_flags.idTable(LaunchFlag, builtin_commands.launch_options);
@@ -687,9 +763,18 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, comptime mode:
     var modifiers: LaunchModifiers = .{};
     errdefer {
         if (modifiers.model_override) |model| alloc.free(model);
-        if (modifiers.provider_order_override) |order| freeProviderOrderOverride(alloc, order);
+        if (modifiers.provider_order_override) |order| provider_order.free(alloc, order);
         if (modifiers.profile_name) |name| alloc.free(name);
+        if (modifiers.control_dir) |dir| alloc.free(dir);
     }
+
+    var relaunch_words: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (relaunch_words.items) |word| alloc.free(word);
+        relaunch_words.deinit(alloc);
+    }
+    var launch_folder: ?[]u8 = null;
+    defer if (launch_folder) |folder| alloc.free(folder);
 
     var prompt: ?[]const u8 = null;
     var parser: cli_flags.Parser = switch (mode) {
@@ -707,7 +792,21 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, comptime mode:
             },
         };
         const value = match.value orelse "";
-        switch (launch_flag_ids[match.index].?) {
+        const flag_id = launch_flag_ids[match.index].?;
+        // The control flags are not kept for a restart in a session's folder:
+        // its key fd is read and closed at startup. An upgrade relaunch hands
+        // the control dir over itself (`app_control_runtime.prepareHandoff`).
+        if (flag_id != .instances and flag_id != .control_dir and flag_id != .control_key_fd) {
+            const path_flag = flag_id == .add_dir;
+            if (path_flag and launch_folder == null and !std.Io.Dir.path.isAbsolute(value)) {
+                launch_folder = io_mod.realpathAlloc(alloc, ".") catch null;
+            }
+            const name = cli_flags.flagName(builtin_commands.launch_options.flag(match.index));
+            const word = try relaunchWord(alloc, name, match.value, path_flag, launch_folder);
+            errdefer alloc.free(word);
+            try relaunch_words.append(alloc, word);
+        }
+        switch (flag_id) {
             .context_limit => try overrides.append(alloc, try config_runtime.context_limits.parseOverride(value)),
             .tool_placement => try placements.append(alloc, try config_runtime.tool_placement.parseOverride(value)),
             .add_dir => {
@@ -756,8 +855,26 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, comptime mode:
                 if (count == 0) return error.InvalidInstancesValue;
                 modifiers.instances = count;
             },
+            .control_dir => {
+                const trimmed = std.mem.trim(u8, value, " \t\r\n");
+                if (trimmed.len == 0) return error.MissingControlDirValue;
+                const owned = try alloc.dupe(u8, trimmed);
+                if (modifiers.control_dir) |old| alloc.free(old);
+                modifiers.control_dir = owned;
+            },
+            .control_key_fd => {
+                const fd = std.fmt.parseInt(i32, value, 10) catch return error.InvalidControlKeyFdValue;
+                // 0, 1, and 2 are the terminal.
+                if (fd < 3) return error.InvalidControlKeyFdValue;
+                modifiers.control_key_fd = fd;
+            },
         }
     }
+
+    // The control dir accepts only commands signed with the key, so one never
+    // goes without the other.
+    if (modifiers.control_dir != null and modifiers.control_key_fd == null) return error.MissingControlKeyFd;
+    if (modifiers.control_key_fd != null and modifiers.control_dir == null) return error.MissingControlDirForKey;
 
     const override_slice = try overrides.toOwnedSlice(alloc);
     errdefer if (override_slice.len > 0) alloc.free(override_slice);
@@ -765,6 +882,9 @@ fn parseLaunchFlags(alloc: Allocator, args: []const [:0]const u8, comptime mode:
     const placement_slice = try placements.toOwnedSlice(alloc);
     errdefer if (placement_slice.len > 0) alloc.free(placement_slice);
     modifiers.tool_placement_overrides = placement_slice;
+    const relaunch_slice = try relaunch_words.toOwnedSlice(alloc);
+    errdefer freeArgs(alloc, relaunch_slice);
+    modifiers.relaunch_args = relaunch_slice;
     modifiers.additional_directories = try directories.toOwnedSlice(alloc);
     return .{ .remaining = args[parser.index..], .modifiers = modifiers, .prompt = prompt };
 }
@@ -952,6 +1072,7 @@ pub fn parse(command_catalog: CommandCatalog, args: []const [:0]const u8) Comman
         },
         't' => {
             if (command_specs.matchesTopLevel(command_catalog, command, .teams)) return .{ .teams = args[1..] };
+            if (command_specs.matchesTopLevel(command_catalog, command, .theme)) return .{ .theme = args[1..] };
         },
         'u' => {
             if (command_specs.matchesTopLevel(command_catalog, command, .usage)) return .{ .usage = args[1..] };
@@ -1212,15 +1333,28 @@ fn launchWordSuggestion(command_catalog: CommandCatalog, word: []const u8) ?[]co
 /// (docs/audit/2026-11-06-full-review.md section 2.2).
 fn topLevelHelpRequest(command_catalog: CommandCatalog, args: []const [:0]const u8) ?TopLevelKind {
     if (args.len < 2) return null;
+    var help_requested = false;
+    for (args[1..]) |arg| {
+        if (std.mem.eql(u8, arg, "--")) break;
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            help_requested = true;
+            break;
+        }
+    }
+    if (!help_requested) return null;
     const kind = command_specs.topLevelKindFromToken(command_catalog, args[0]) orelse return null;
     if (kind == .help) return null;
     // `fx resume` was removed, so its help request gets the removal hint.
     if (kind == .@"resume" and std.mem.eql(u8, args[0], "resume")) return null;
-    for (args[1..]) |arg| {
-        if (std.mem.eql(u8, arg, "--")) break;
-        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return kind;
-    }
-    return null;
+    return kind;
+}
+
+/// Only a command and its help flag. Launch modifiers need validation first,
+/// and MCP handles its own help and arguments after `--`.
+pub fn plainCommandHelp(command_catalog: CommandCatalog, args: []const [:0]const u8) ?TopLevelKind {
+    if (args.len != 2 or std.mem.startsWith(u8, args[0], "-")) return null;
+    const kind = topLevelHelpRequest(command_catalog, args) orelse return null;
+    return if (kind == .mcp) null else kind;
 }
 
 /// Runs the command `args` name. A command that ends because fx couldn't
@@ -1263,82 +1397,6 @@ const OwnOutput = struct {
     }
 };
 
-/// Ends a command that keeps a terminal busy, such as the sign-in wait of
-/// `fx login`, the sign-in refresh and the list or lookup of `fx models`,
-/// `fx credits`, and `fx usage`, the team list and checks of `fx teams`, and
-/// the checks of `fx doctor`. When the terminal hangs up, it sets `cancel`,
-/// which the requests watch, so the command exits 129 quietly instead of
-/// waiting out a request that hangs (`tests/tla/cli_hangup/CliHangup.tla`
-/// `GoneIsQuiet`). It checks stdout, as a sign-in wait does: a stdin that
-/// hung up while the output still works keeps the command going, as before.
-/// Its task holds a pointer to it, so it stays in place from `start` to
-/// `stop`.
-const StdoutHangupWatch = struct {
-    cancel: std.atomic.Value(bool) = .init(false),
-    hung_up: std.atomic.Value(bool) = .init(false),
-    done: std.Io.Event = .unset,
-    task: ?std.Io.Future(void) = null,
-
-    const check_interval_ms = 50;
-
-    /// Starts the watch on its own task. Without a thread to spare, such as in
-    /// a single-threaded build, nothing watches and the request waits as it
-    /// did before. A terminal that hung up before the start counts at once,
-    /// so the caller sees it before its first request or change.
-    fn start(self: *StdoutHangupWatch) void {
-        if (comptime builtin.single_threaded) return;
-        if (self.sawHangUp()) return;
-        self.task = io_mod.getIo().concurrent(watchStdout, .{self}) catch |err| {
-            debug_trace.logf("core", "stdout hang-up watch not started err={s}", .{@errorName(err)});
-            return;
-        };
-    }
-
-    /// `inner` with `cancel` on each request, for one sign-in refresh. A
-    /// hang-up stops the refresh only until it starts to send: a sent refresh
-    /// has already retired the stored token, so it runs to its end
-    /// (`oauth_transport.Cancellable` `cancel_until_sent`).
-    fn signInTransport(self: *StdoutHangupWatch, inner: oauth_transport.Provider) oauth_transport.Cancellable {
-        return .{ .inner = inner, .cancel_flag = &self.cancel, .cancel_until_sent = true };
-    }
-
-    /// Ends the watch once its request has returned. It does nothing when the
-    /// watch never started.
-    fn stop(self: *StdoutHangupWatch) void {
-        if (self.task) |*task| {
-            self.done.set(io_mod.getIo());
-            task.await(io_mod.getIo());
-            self.task = null;
-        }
-    }
-
-    /// Looks at stdout once. A terminal that hung up is recorded and cancels
-    /// the request; the caller then exits quietly.
-    fn sawHangUp(self: *StdoutHangupWatch) bool {
-        login_flow.failIfTerminalHungUp(null, io_mod.stdoutHandle()) catch {
-            self.hung_up.store(true, .seq_cst);
-            self.cancel.store(true, .seq_cst);
-            return true;
-        };
-        return false;
-    }
-
-    fn watchStdout(self: *StdoutHangupWatch) void {
-        const io = io_mod.getIo();
-        while (true) {
-            if (self.sawHangUp()) return;
-            self.done.waitTimeout(io, .{ .duration = .{
-                .clock = .awake,
-                .raw = .fromMilliseconds(check_interval_ms),
-            } }) catch |err| switch (err) {
-                error.Timeout => continue,
-                error.Canceled => return,
-            };
-            return;
-        }
-    }
-};
-
 /// `auth_runtime.prepareCredential` over `sign_in_transport`, which stops a
 /// refresh that has not started to send when the terminal hangs up. Then fx
 /// exits quietly before any other request (`tests/tla/cli_hangup/CliHangup.tla`
@@ -1347,26 +1405,29 @@ fn prepareCredentialUnlessHungUp(
     alloc: Allocator,
     cfg: Config,
     sign_in_transport: *oauth_transport.Cancellable,
-    hangup_watch: *const StdoutHangupWatch,
+    hangup_watch: *StdoutHangupWatch,
     target: model_provider.ProviderId,
     preferred_source: ?credentials.Source,
 ) !?credentials.Credential {
     var prepared = auth_runtime.prepareCredential(alloc, sign_in_transport.provider(), cfg.secret_store, target, preferred_source) catch |err| {
-        if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
+        if (hangup_watch.hungUp()) return error.TerminalHungUp;
         return err;
     };
-    if (hangup_watch.hung_up.load(.seq_cst)) {
+    if (hangup_watch.hungUp()) {
         if (prepared) |*credential| credential.deinit(alloc);
         return error.TerminalHungUp;
     }
     return prepared;
 }
-
 test "the stdout hang-up watch ends as soon as its request returns, and leaves a live request alone" {
     if (comptime builtin.single_threaded) return error.SkipZigTest;
-    // The test runner's stdout is a pipe, never a terminal that hung up.
-    var watch: StdoutHangupWatch = .{};
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    var watch: StdoutHangupWatch = .{ .stdout = pty.slave };
     watch.start();
+    defer watch.stop();
     try std.testing.expect(watch.task != null);
     watch.stop();
     try std.testing.expect(watch.task == null);
@@ -1397,6 +1458,7 @@ test "a command whose output reader went away reports that, however the write fa
 }
 
 test "writeFdAll reports WriteFailed rather than BrokenPipe on a non-tty unwritable fd" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     defer _ = std.c.close(fds[0]);
     _ = std.c.close(fds[1]);
@@ -1432,6 +1494,51 @@ test "writeFdAll preserves InputOutput on a closed TestPty while open files keep
     try std.testing.expect(terminal_hangup.terminalGone(slave.handle, error.InputOutput));
 }
 
+/// Reads `expected.len` bytes from the non-blocking `fd`, waiting for each chunk, and checks they are `expected` in order.
+const PipeDrain = struct {
+    fd: std.posix.fd_t,
+    expected: []const u8,
+    matched: bool = false,
+
+    fn run(self: *PipeDrain) void {
+        var buf: [4096]u8 = undefined;
+        var got: usize = 0;
+        while (got < self.expected.len) {
+            const n = std.c.read(self.fd, &buf, buf.len);
+            if (n < 0) {
+                if (std.posix.errno(n) != .AGAIN) return;
+                var ready = [_]std.posix.pollfd{.{ .fd = self.fd, .events = std.posix.POLL.IN, .revents = 0 }};
+                _ = std.posix.poll(&ready, -1) catch return;
+                continue;
+            }
+            if (n == 0) return;
+            const len: usize = @intCast(n);
+            if (len > self.expected.len - got) return;
+            if (!std.mem.eql(u8, buf[0..len], self.expected[got..][0..len])) return;
+            got += len;
+        }
+        self.matched = true;
+    }
+};
+
+test "writeFdAll sends 1 MiB through a non-blocking pipe that a reader drains, every byte in order" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
+    defer _ = std.c.close(fds[0]);
+    const payload = try alloc.alloc(u8, 1 << 20);
+    defer alloc.free(payload);
+    for (payload, 0..) |*byte, i| byte.* = @truncate(i);
+
+    var drain: PipeDrain = .{ .fd = fds[0], .expected = payload };
+    const reader = try std.Thread.spawn(.{}, PipeDrain.run, .{&drain});
+    const wrote = writeFdAll(fds[1], payload);
+    _ = std.c.close(fds[1]);
+    reader.join();
+    try wrote;
+    try std.testing.expect(drain.matched);
+}
+
 fn runNoConfigIfRequestedWithDeps(
     alloc: Allocator,
     args: []const [:0]const u8,
@@ -1439,10 +1546,12 @@ fn runNoConfigIfRequestedWithDeps(
     command_catalog: CommandCatalog,
     deps: RunDeps,
 ) !bool {
-    if (args.len == 0 or !command_specs.matchesTopLevel(command_catalog, args[0], .help)) {
-        return false;
+    if (args.len == 1 and command_specs.matchesTopLevel(command_catalog, args[0], .help)) {
+        try writeTopLevelHelp(alloc, command_catalog, deps, version, .stdout);
+        return true;
     }
-    try writeTopLevelHelp(alloc, command_catalog, deps, version, .stdout);
+    const kind = plainCommandHelp(command_catalog, args) orelse return false;
+    try writeCommandHelp(alloc, command_catalog, deps, kind);
     return true;
 }
 
@@ -1478,6 +1587,12 @@ fn runHelpVerb(
 
 const help_usage = "usage: fx help [command]\n";
 
+fn writeCommandHelp(alloc: Allocator, catalog: CommandCatalog, deps: RunDeps, kind: TopLevelKind) !void {
+    const text = try command_specs.renderTopLevelCommandHelp(alloc, catalog, kind);
+    defer alloc.free(text);
+    try writeStdout(deps, text);
+}
+
 const ProviderActivationCaller = enum {
     provider_command,
     provider_login,
@@ -1503,6 +1618,51 @@ const CliTeamValidationContext = struct {
     }
 };
 
+/// Says why the gateway endpoint setting cannot be used, when the Gateway
+/// credential failed to load for that reason; it has no stand-in, so the
+/// command ends there. True when it wrote.
+fn writeGatewayEndpointFailure(
+    alloc: Allocator,
+    deps: RunDeps,
+    comptime command: []const u8,
+    format: output_contracts.OutputFormat,
+    startup: *const startup_state.StartupState,
+) !bool {
+    if (startup.provider != .gateway) return false;
+    const failure = startup.credential_load_failure orelse return false;
+    const text = gateway_endpoint.failureText(failure.err) orelse return false;
+    if (format == .json) {
+        try writeJsonCommandFailureCode(alloc, deps, command, @errorName(failure.err), text);
+    } else {
+        try writeStderr(deps, "fx " ++ command ++ ": ");
+        try writeStderr(deps, text);
+        try writeStderr(deps, "\n");
+    }
+    return true;
+}
+
+/// Writes `note` and a newline to stdout, when there is one.
+fn writeNoteLine(deps: RunDeps, note: ?[]const u8) !void {
+    const text = note orelse return;
+    try writeStdout(deps, text);
+    try writeStdout(deps, "\n");
+}
+
+/// Saves the fx login as the credential choice after `fx teams` changed the
+/// team. False, after it says so, when the save failed.
+fn saveTeamsLoginChoice(alloc: Allocator, deps: RunDeps) !bool {
+    var attempt = config_runtime.attemptUserPreferences(alloc, .{ .credential_source = .fx_login });
+    defer attempt.deinit(alloc);
+    switch (attempt) {
+        .failure => |failure| {
+            debug_trace.logf("config", "teams credential source save failed err={t}", .{failure.err});
+            try writeStderr(deps, "fx teams: changed the team, but failed to save the fx login as the credential\n");
+            return false;
+        },
+        .outcome => return true,
+    }
+}
+
 /// Whether AI Gateway is the saved provider with a model for it.
 fn gatewayReadyForTeams(alloc: Allocator, cfg: Config) bool {
     const workspace_root = io_mod.realpathAlloc(alloc, ".") catch return false;
@@ -1519,6 +1679,9 @@ fn validateCliTeamCredential(
     candidate: credentials.Credential,
 ) std.mem.Allocator.Error!login_flow.TeamValidationResult {
     const context: *CliTeamValidationContext = @ptrCast(@alignCast(raw.?));
+    // While the gateway endpoint is set, the login goes to no Gateway
+    // address, so the team is kept unchecked for when the setting is removed.
+    if (credentials.gatewayEndpointRefuses(candidate.source)) return .accepted;
     const access = credentials.catalogAccessAt(candidate, io_mod.milliTimestamp());
     if (access.authorizationCredential() == null) return .rejected;
     const provider = context.cfg.provider_set.gateway.model_catalog orelse return .rejected;
@@ -1536,7 +1699,7 @@ fn validateCliTeamCredential(
             debug_trace.logf("auth", "team catalog failed category={t} http_status={d}", .{ failure.category, if (failure.http_status) |code| @backingInt(code) else 0 });
             // The terminal hung up while the check waited: a refused pick
             // saves nothing, and `fx teams` then exits quietly.
-            if (context.hangup_watch.hung_up.load(.seq_cst)) break :failed .rejected;
+            if (context.hangup_watch.hungUp()) break :failed .rejected;
             // The pick's request is the team's last try: only a lasting answer
             // refuses it (`tests/tla/team_readiness/TeamPick.tla` PassingNeverRefused).
             break :failed switch (team_readiness.afterAnswer(team_readiness.max_tries_per_team - 1, auth_runtime.answerOfCatalogFailure(failure))) {
@@ -1555,9 +1718,25 @@ fn validateCliTeamCredential(
         .catalog => |catalog_value| result: {
             var catalog = catalog_value;
             defer model_catalog.freeModelCatalog(context.alloc, &catalog);
+            // The terminal hung up while the check waited, even though it
+            // answered: the pick is refused, so no team is saved.
+            if (context.hangup_watch.hungUp()) break :result .rejected;
             break :result if (catalog.items.len > 0) .accepted else .rejected;
         },
     };
+}
+
+/// The `fx provider` error for a custom connection whose credential is missing.
+/// Caller owns the text.
+fn configuredCredentialDetail(alloc: Allocator, definition: ?*const configured_provider.Definition) ![]u8 {
+    const where = try config_runtime.connectionAuthHome(alloc, definition);
+    defer alloc.free(where);
+    return alloc.print("configure the connection's auth in {s} first", .{where});
+}
+
+/// What `fx login` says after it signs in a custom connection.
+fn configuredLoginNotice() []const u8 {
+    return profile_paths.displayText("Custom connections configure auth in ~/.fx/settings.json or in their mod.\n");
 }
 
 fn writeProviderActivationError(
@@ -1747,14 +1926,42 @@ fn configureCommandTrace(alloc: Allocator) void {
 }
 
 /// Its callers, `fx login` and `fx provider`, start the command trace first.
-fn runProviderLogin(alloc: Allocator, cfg: Config, provider: model_provider.ProviderId) !void {
-    switch (provider) {
-        .gateway => try login_flow.runLogin(alloc, cfg.gateway_provider.oauth_transport, cfg.url_opener),
-        .codex => try chatgpt_oauth.runLogin(alloc, cfg.gateway_provider.oauth_transport, cfg.url_opener),
-        .grok => try grok_oauth.runLogin(alloc, cfg.gateway_provider.oauth_transport, cfg.url_opener),
+/// `hangup_watch` covers the sign-in's waits. The Vercel sign-in sends each
+/// request, its device code, its polls, and its team list, through the
+/// watch's transport, so a hang-up stops the one in flight at once. The
+/// browser sign-ins run on a `login_flow.SignInRuntime`, which stops its own
+/// callback wait and requests when its loop sees the hang-up; the watch's
+/// transport would replace the runtime's cancel flag on each request
+/// (`oauth_transport.Cancellable`), so they keep the plain one. A granted
+/// login that the sign-in did not save stays kept to revoke.
+fn runProviderLogin(alloc: Allocator, cfg: Config, provider: model_provider.ProviderId, hangup_watch: *StdoutHangupWatch) !void {
+    var sign_in_transport = hangup_watch.signInTransport(cfg.gateway_provider.oauth_transport);
+    const signed_in = switch (provider) {
+        .gateway => login_flow.runLogin(alloc, sign_in_transport.provider(), cfg.url_opener),
+        .codex => chatgpt_oauth.runLogin(alloc, cfg.gateway_provider.oauth_transport, cfg.url_opener),
+        .grok => grok_oauth.runLogin(alloc, cfg.gateway_provider.oauth_transport, cfg.url_opener),
         .google => return error.GoogleLoginUsesDedicatedRunner,
         .configured => return error.ConfiguredProviderUsesEnvironmentAuth,
-    }
+    };
+    signed_in catch |err| return signInFailure(hangup_watch, err);
+}
+
+/// `runProviderLogin` for `fx login`, which runs no watch of its own: stdout
+/// is watched only while the sign-in waits.
+fn runProviderLoginWatched(alloc: Allocator, cfg: Config, provider: model_provider.ProviderId) !void {
+    var hangup_watch: StdoutHangupWatch = .{};
+    hangup_watch.start();
+    defer hangup_watch.stop();
+    try runProviderLogin(alloc, cfg, provider, &hangup_watch);
+}
+
+/// The error a sign-in that failed with `err` ends with. Once the terminal
+/// hung up, any failure, such as a request the watch cancelled or one that
+/// failed in the watch's poll interval, ends quietly
+/// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+fn signInFailure(hangup_watch: *StdoutHangupWatch, err: anyerror) anyerror {
+    if (!isTerminalOrOutputGone(err) and hangup_watch.hungUp()) return error.TerminalHungUp;
+    return err;
 }
 
 fn writeProviderLoginFailure(alloc: Allocator, deps: RunDeps, provider: model_provider.ProviderId, caller: ProviderActivationCaller, err: anyerror) !void {
@@ -1774,6 +1981,110 @@ fn writeProviderLoginFailure(alloc: Allocator, deps: RunDeps, provider: model_pr
         else => "failed to sign in",
     });
 }
+
+/// Watches stdout while a CLI command waits on requests: the sign-in refresh,
+/// the model list, and the team's credits of `fx login` and `fx provider`,
+/// the sign-in refresh and the list or lookup of `fx models`, `fx credits`,
+/// and `fx usage`, the team list and checks of `fx teams`, the checks of
+/// `fx doctor`, the requests of `fx slack`, the revocations of `fx logout`,
+/// the sign-ins of `fx login` and `fx provider`, the waits of `fx mcp` on
+/// a server's sign-out, and the kept sign-outs that `fx login`,
+/// `fx logout`, `fx provider`, and `fx mcp` send again. When the terminal
+/// hangs up, it sets `cancel`,
+/// which the requests watch, so the command exits 129 quietly instead of
+/// waiting out a request that hangs (`tests/tla/cli_hangup/CliHangup.tla`
+/// `GoneIsQuiet`). It checks stdout, as a sign-in wait does: a stdin that
+/// hung up while the output still works keeps the command going, as before.
+/// Its task holds a pointer to it, so it stays in place from `start` to
+/// `stop`.
+const StdoutHangupWatch = struct {
+    cancel: std.atomic.Value(bool) = .init(false),
+    hung_up: std.atomic.Value(bool) = .init(false),
+    done: std.Io.Event = .unset,
+    task: ?std.Io.Future(void) = null,
+    /// The terminal it watches. Null: the process's stdout. A test gives it a
+    /// pty of its own.
+    stdout: ?std.posix.fd_t = null,
+
+    const check_interval_ms = 50;
+
+    const StdoutState = enum {
+        watchable,
+        not_watchable,
+        hung_up,
+    };
+
+    /// Starts the watch on its own task. Without a thread to spare, such as in
+    /// a single-threaded build, nothing watches and the request waits as it
+    /// did before. A terminal that hung up before the start counts at once,
+    /// so the caller sees it before its first request or change.
+    fn start(self: *StdoutHangupWatch) void {
+        if (comptime builtin.single_threaded) return;
+        if (self.sawHangUp() != .watchable) return;
+        self.task = io_mod.getIo().concurrent(watchStdout, .{self}) catch |err| {
+            debug_trace.logf("core", "stdout hang-up watch not started err={s}", .{@errorName(err)});
+            return;
+        };
+    }
+
+    /// `inner` with `cancel` on each request, for one sign-in refresh or one
+    /// wait's other requests. A hang-up stops a refresh, or another request
+    /// that `outlives_cancel`, only until it starts to send: a sent refresh
+    /// has already retired the stored token, so it runs to its end
+    /// (`oauth_transport.Cancellable` `cancel_until_sent`). It stops any other
+    /// request, such as a revocation, at once.
+    fn signInTransport(self: *StdoutHangupWatch, inner: oauth_transport.Provider) oauth_transport.Cancellable {
+        return .{ .inner = inner, .cancel_flag = &self.cancel, .cancel_until_sent = true };
+    }
+
+    /// Ends the watch once its request has returned. It does nothing when the
+    /// watch never started.
+    fn stop(self: *StdoutHangupWatch) void {
+        if (self.task) |*task| {
+            self.done.set(io_mod.getIo());
+            task.await(io_mod.getIo());
+            self.task = null;
+        }
+    }
+
+    /// Whether the terminal hung up, as the watch saw it or as stdout shows
+    /// now. The watch looks only every `check_interval_ms`, so each check that
+    /// chooses between the quiet exit and the normal path asks this: a request
+    /// that returns right after a hang-up must not take the normal path
+    /// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    fn hungUp(self: *StdoutHangupWatch) bool {
+        return self.hung_up.load(.seq_cst) or self.sawHangUp() == .hung_up;
+    }
+
+    /// Looks at stdout once. A terminal that hung up is recorded and cancels
+    /// the request; the caller then exits quietly. A pipe, regular file, or
+    /// /dev/null reports `not_watchable` so `start` skips spawning a watcher.
+    fn sawHangUp(self: *StdoutHangupWatch) StdoutState {
+        const fd = self.stdout orelse io_mod.stdoutHandle();
+        if (!terminal_hangup.canHangUp(fd)) return .not_watchable;
+        login_flow.failIfTerminalHungUp(null, fd) catch {
+            self.hung_up.store(true, .seq_cst);
+            self.cancel.store(true, .seq_cst);
+            return .hung_up;
+        };
+        return .watchable;
+    }
+
+    fn watchStdout(self: *StdoutHangupWatch) void {
+        const io = io_mod.getIo();
+        while (true) {
+            if (self.sawHangUp() != .watchable) return;
+            self.done.waitTimeout(io, .{ .duration = .{
+                .clock = .awake,
+                .raw = .fromMilliseconds(check_interval_ms),
+            } }) catch |err| switch (err) {
+                error.Timeout => continue,
+                error.Canceled => return,
+            };
+            return;
+        }
+    }
+};
 
 /// Deletes a configured connection, its saved model, and its stored key. The
 /// built-in providers are refused: `gateway`, `codex`, and `grok` are not
@@ -1958,12 +2269,14 @@ fn activateProviderSelectionFallible(
 
     var performed_login: ?model_provider.ProviderId = null;
     if (cfg.auth_mode == .local and prepared_credential == null and provider_catalog.find(target).subscription and caller == .provider_command) {
-        // As in `fx login`: a hung-up terminal ends the sign-in before any
-        // request (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`), and
-        // the sign-outs that earlier stopped logins kept are sent first.
+        // As in `fx login`, `failIfLoginTerminalHungUp` ends the sign-in on a
+        // hung-up terminal before any request (for `fx login`,
+        // `tests/e2e/cli.test.ts` "fx login vercel on a hung-up terminal exits
+        // 129 before it sends the sign-outs earlier logins kept"), and the
+        // sign-outs that earlier stopped logins kept are sent first.
         try failIfLoginTerminalHungUp();
-        retryKeptSignOuts(alloc, cfg, deps, target);
-        runProviderLogin(alloc, cfg, target) catch |err| {
+        try retryKeptSignOuts(alloc, cfg, deps, &hangup_watch, target);
+        runProviderLogin(alloc, cfg, target, &hangup_watch) catch |err| {
             if (isTerminalOrOutputGone(err)) return err;
             try writeProviderLoginFailure(alloc, deps, target, caller, err);
             return false;
@@ -1977,6 +2290,9 @@ fn activateProviderSelectionFallible(
     else if (prepared_credential) |*value|
         value
     else {
+        var configured_detail: ?[]u8 = null;
+        defer if (configured_detail) |text| alloc.free(text);
+        const definition = if (settings.providers) |*registry| registry.get(target.label()) else null;
         try writeProviderActivationError(
             alloc,
             deps,
@@ -1986,7 +2302,10 @@ fn activateProviderSelectionFallible(
                 .grok => "Grok credential is unavailable",
                 .google => "configure a Google credential first: run fx login google to use your Google AI Ultra plan, or, for a Gemini API key, run fx login google --api-key or set GEMINI_API_KEY",
                 .gateway => "configure a Gateway credential first",
-                .configured => "set the provider API key in settings.json first",
+                .configured => blk: {
+                    configured_detail = try configuredCredentialDetail(alloc, definition);
+                    break :blk configured_detail.?;
+                },
             },
         );
         return false;
@@ -2035,6 +2354,19 @@ fn activateProviderSelectionFallible(
         .cancel_flag = &hangup_watch.cancel,
         .view = .picker,
     });
+    // The terminal hung up while the list loaded: whatever the list returned,
+    // also one fx would refuse or an empty one, the login stays saved, the
+    // provider stays unchanged, and fx exits quietly.
+    if (hangup_watch.hungUp()) {
+        switch (fetch_result) {
+            .loaded => |loaded| {
+                var catalog = loaded.catalog;
+                model_catalog.freeModelCatalog(alloc, &catalog);
+            },
+            .failed => {},
+        }
+        return error.TerminalHungUp;
+    }
     var loaded = switch (fetch_result) {
         .loaded => |loaded| blk: {
             if (loaded.provenance.access.level != .authenticated or
@@ -2055,9 +2387,6 @@ fn activateProviderSelectionFallible(
         .failed => |failure| {
             const http_status: u16 = if (failure.failure.http_status) |code| @backingInt(code) else 0;
             debug_trace.logf("catalog", "provider selection catalog failed provider={s} category={s} http_status={d}", .{ @tagName(target), @tagName(failure.failure.category), http_status });
-            // The terminal hung up while the list loaded: the login stays
-            // saved, the provider stays unchanged, and fx exits quietly.
-            if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
             // A lost connection keeps its own words, which scripts may match.
             const detail = if (failure.failure.category == .transport)
                 try alloc.print(
@@ -2116,7 +2445,7 @@ fn activateProviderSelectionFallible(
             }
             // The terminal hung up while the credits waited: fx saves no
             // Token Pass answer and exits quietly.
-            if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
+            if (hangup_watch.hungUp()) return error.TerminalHungUp;
             const catalog_has_marks = catalogHasTokenPassMarks(loaded.catalog.items);
             const credits_answer = if (credits_snapshot) |snapshot| token_pass_check.answerOf(snapshot) else null;
             const remaining = if (credits_snapshot) |snapshot|
@@ -2135,7 +2464,7 @@ fn activateProviderSelectionFallible(
     }
     // As `fx login` does once it signed in: the sign-outs a refused retry
     // before the sign-in left kept go again.
-    if (performed_login) |provider| retryKeptSignOuts(alloc, cfg, deps, provider);
+    if (performed_login) |provider| try retryKeptSignOuts(alloc, cfg, deps, &hangup_watch, provider);
     if (performed_login) |provider| switch (provider) {
         .codex => try writeStdout(deps, "Signed in with Codex.\n"),
         .grok => try writeStdout(deps, "Signed in with Grok.\n"),
@@ -2154,6 +2483,7 @@ fn activateProviderSelectionFallible(
 }
 
 fn runIfRequestedWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Config, deps: RunDeps) !RunResult {
+    if (try runNoConfigIfRequestedWithDeps(alloc, args, cfg.version, cfg.command_catalog, deps)) return .handled_success;
     var parsed_launch = parseInteractiveLaunch(alloc, args, cfg.command_catalog) catch |err| {
         if (err == error.InvalidResumeArgs) {
             try writeTopLevelUsage(cfg.command_catalog, deps, .@"resume");
@@ -2181,12 +2511,16 @@ fn runIfRequestedWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Con
         } else if (globalLaunchErrorMessage(err)) |message| {
             try writer.writer.print("fx: {s}\n", .{message});
         } else {
-            try writer.writer.print("fx: invalid global launch option: {s}\n", .{@errorName(err)});
+            try writer.writer.print("fx: could not read the launch options: {f}\n", .{error_words.of(err)});
         }
         try writer.writer.writeAll(builtin_commands.launch_usage);
         try writeStderr(deps, writer.written());
         return usage_failure;
     };
+    try writeOlderPlacementWarning(alloc, deps, switch (parsed_launch) {
+        .interactive => |launch| launch.modifiers.tool_placement_overrides,
+        .noninteractive => |launch| launch.global_args.modifiers.tool_placement_overrides,
+    });
     switch (parsed_launch) {
         .interactive => |*launch| {
             if (launch.requested_resume) |*target| {
@@ -2217,6 +2551,38 @@ fn runIfRequestedWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Con
             return runNonInteractiveWithDeps(alloc, &noninteractive, cfg, deps);
         },
     }
+}
+
+/// One warning for the older words, such as `toolbox`, that a run's
+/// `--tool-placement` values used: what each is now, and the release that
+/// stops taking them.
+fn writeOlderPlacementWarning(alloc: Allocator, deps: RunDeps, overrides: []const config_runtime.tool_placement.Override) !void {
+    const words = config_runtime.tool_placement.olderWordsOf(overrides);
+    if (words.count() == 0) return;
+    var line: std.Io.Writer.Allocating = .init(alloc);
+    defer line.deinit();
+    try line.writer.writeAll("fx: --tool-placement: ");
+    try config_runtime.tool_placement.writeCommandLineWarning(&line.writer, words, command_specs.old_spelling_removal);
+    try line.writer.writeByte('\n');
+    try writeStderr(deps, line.written());
+}
+
+fn googleUsageReport(alloc: Allocator, account: []const u8, stop: *const std.atomic.Value(bool)) ![]u8 {
+    const home = io_mod.homeDir() orelse return error.HomeNotSet;
+    var credential = (try auth_runtime.readStoredCredential(alloc, .{ .source = .google_subscription, .account_id = account })) orelse return error.GoogleSignInRequired;
+    defer credential.deinit(alloc);
+    if (credential.needsRefreshAt(io_mod.milliTimestamp())) return error.GoogleSignInRequired;
+    var label: usage_host.LabelBuffer = undefined;
+    const plan = usage_host.fromCredential(credential, &label) orelse return error.UsageUnavailable;
+    var dashboard = usage.Dashboard.init(alloc, usage_host.host(home));
+    defer dashboard.deinit();
+    if (stop.load(.seq_cst)) return error.Cancelled;
+    dashboard.open(plan);
+    dashboard.waitForFetchUnless(stop);
+    if (stop.load(.seq_cst)) return error.Cancelled;
+    var snapshot = try dashboard.snapshot(alloc);
+    defer snapshot.deinit();
+    return (output_contracts.UsageSnapshot{ .snapshot = &snapshot }).renderJson(alloc);
 }
 
 fn runNonInteractiveWithDeps(
@@ -2252,6 +2618,10 @@ fn runNonInteractiveWithDeps(
         try writeStderr(deps, "fx: --instances applies to interactive sessions\n");
         return usage_failure;
     }
+    if (global_args.modifiers.control_dir != null) {
+        try writeStderr(deps, "fx: --control-dir applies to interactive sessions\n");
+        return usage_failure;
+    }
 
     if (isVersionFlag(effective_args[0])) {
         if (effective_args.len != 1) {
@@ -2272,9 +2642,7 @@ fn runNonInteractiveWithDeps(
 
     // The MCP verbs print their own help, and pass `-h` after `--` to the server.
     if (topLevelHelpRequest(cfg.command_catalog, effective_args)) |kind| if (kind != .mcp) {
-        const text = try command_specs.renderTopLevelCommandHelp(alloc, cfg.command_catalog, kind);
-        defer alloc.free(text);
-        try writeStdout(deps, text);
+        try writeCommandHelp(alloc, cfg.command_catalog, deps, kind);
         return .handled_success;
     };
 
@@ -2293,6 +2661,7 @@ fn runNonInteractiveWithDeps(
             var acp_opts = parseAcpArgs(alloc, rest, &bad) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => {
+                    if (try acpLoginArgs(alloc, rest)) |login_rest| return runLoginCommand(alloc, cfg, deps, login_rest);
                     if (bad) |value| {
                         try writeBadAgentValue(alloc, deps, "acp", value);
                     } else {
@@ -2307,6 +2676,7 @@ fn runNonInteractiveWithDeps(
             // the server opens it, and the trace can be set up only once.
             if (acp_opts.log_file == null) configureCommandTrace(alloc);
             try cfg.acp_runner.run(alloc, .{
+                .google_usage = googleUsageReport,
                 .auth_mode = cfg.auth_mode,
                 .default_model = cfg.default_model,
                 .default_agent_step_limit = cfg.default_agent_step_limit,
@@ -2345,85 +2715,7 @@ fn runNonInteractiveWithDeps(
         },
         .pr => |rest| return runGithubWorkflow(alloc, rest, cfg, global_args.modifiers, deps, .pull_request),
         .issue => |rest| return runGithubWorkflow(alloc, rest, cfg, global_args.modifiers, deps, .issue),
-        .login => |rest| {
-            const login_args = parseLoginArgs(rest) catch |err| {
-                switch (err) {
-                    error.ApiKeyNeedsVercelOrGoogle => try writeStderr(deps, "fx login: --api-key works only with vercel or google\n"),
-                    error.InvalidLoginProviderArgs => {
-                        try writeFlagFailure(alloc, deps, .login, rest);
-                        try writeStderr(deps, "usage: fx " ++ builtin_commands.login_usage ++ "\n");
-                    },
-                }
-                return usage_failure;
-            };
-            if (cfg.auth_mode == .host_managed) {
-                try writeHostManagedAuthResult(deps);
-                return .handled_success;
-            }
-            const login_provider = try loginProvider(alloc, deps, login_args) orelse {
-                try writeStderr(deps, "fx login: no provider selected\n");
-                return .handled_failure;
-            };
-            if (login_args.api_key) {
-                const saved = if (login_provider == .google)
-                    try runGeminiPasteSetup(alloc, deps, "fx login google")
-                else
-                    try runPasteSetup(alloc, cfg.secret_store, deps, "fx login");
-                return if (saved) .handled_success else .handled_failure;
-            }
-            // A hung-up terminal still ends the login before any request
-            // (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`). Then the
-            // sign-outs that earlier stopped logins or failed logouts kept are
-            // sent first, so logins stopped one after another do not fill the
-            // record past `pending_revocation.max_entries`, which drops the
-            // oldest unrevoked. The trace starts before them, so it keeps
-            // their failures.
-            try failIfLoginTerminalHungUp();
-            configureCommandTrace(alloc);
-            retryKeptSignOuts(alloc, cfg, deps, login_provider);
-            if (login_provider == .google) {
-                return runGooglePlanLogin(alloc, cfg, deps);
-            }
-            // Preserve the original `fx login` behavior for scripts and users.
-            runProviderLogin(alloc, cfg, login_provider) catch |err| {
-                if (isTerminalOrOutputGone(err)) return err;
-                try writeProviderLoginFailure(alloc, deps, login_provider, .provider_login, err);
-                return .handled_failure;
-            };
-            var token_pass_notice: TokenPassLoginNotice = .{};
-            defer token_pass_notice.deinit(alloc);
-            var switch_notice: ProviderSwitchLoginNotice = .{};
-            defer switch_notice.deinit(alloc);
-            if (!try activateProviderSelection(
-                alloc,
-                cfg,
-                deps,
-                login_provider,
-                .provider_login,
-                if (login_provider == .gateway) .fx_login else null,
-                if (login_provider == .gateway) &token_pass_notice else null,
-                &switch_notice,
-            )) return .handled_failure;
-            retryKeptSignOuts(alloc, cfg, deps, login_provider);
-            switch (login_provider) {
-                .gateway => {
-                    try writeStdout(deps, "Signed in to Vercel.\n");
-                    if (!token_pass_notice.active) {
-                        try writeStdout(deps, "AI Gateway access may still require billing or API setup for the selected account.\n");
-                    }
-                    if (token_pass_notice.line) |line| {
-                        try writeStdout(deps, line);
-                        try writeStdout(deps, "\n");
-                    }
-                },
-                .codex => try writeStdout(deps, "Signed in with Codex.\n"),
-                .grok => try writeStdout(deps, "Signed in with Grok.\n"),
-                .google => unreachable,
-                .configured => try writeStdout(deps, "Custom connections configure auth in ~/.fx/settings.json.\n"),
-            }
-            try switch_notice.write(deps);
-            return .handled_success;
-        },
+        .login => |rest| return runLoginCommand(alloc, cfg, deps, rest),
         .logout => |rest| {
             const logout_args = parseLogoutArgs(rest) catch |err| {
                 switch (err) {
@@ -2440,21 +2732,30 @@ fn runNonInteractiveWithDeps(
                 return .handled_success;
             }
             configureCommandTrace(alloc);
+            // The watch covers the revocation and the kept sign-outs sent
+            // after it. The login is removed before the revocation, so a
+            // hang-up leaves it removed, keeps the sign-out for a later retry,
+            // and ends fx quietly.
+            var hangup_watch: StdoutHangupWatch = .{};
+            hangup_watch.start();
+            defer hangup_watch.stop();
+            var revocation_transport = hangup_watch.signInTransport(cfg.gateway_provider.oauth_transport);
             // Preserve the original `fx logout` behavior for scripts and users.
             const login_provider = logout_args.provider orelse .gateway;
             if (login_provider == .codex) {
                 const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.codex };
-                const outcome = chatgpt_oauth.logout(alloc, cfg.gateway_provider.oauth_transport, wait_line.notice()) catch {
+                const outcome = chatgpt_oauth.logout(alloc, revocation_transport.provider(), wait_line.notice()) catch {
                     try writeStderr(deps, "fx logout: failed to durably remove saved Codex login\n");
                     return .handled_failure;
                 };
+                if (hangup_watch.hungUp()) return error.TerminalHungUp;
                 if (outcome.revocation_failed) {
                     try writeStderr(deps, if (outcome.retry_kept)
                         "fx logout: local Codex session removed, but remote revocation could not be confirmed; " ++ pending_revocation.retry_later ++ "\n"
                     else
                         "fx logout: local Codex session removed, but remote revocation could not be confirmed\n");
                 } else {
-                    retryKeptSignOuts(alloc, cfg, deps, .codex);
+                    try retryKeptSignOuts(alloc, cfg, deps, &hangup_watch, .codex);
                 }
                 return switch (outcome.deletion) {
                     .deleted => result: {
@@ -2473,17 +2774,18 @@ fn runNonInteractiveWithDeps(
             }
             if (login_provider == .grok) {
                 const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.grok };
-                const outcome = grok_oauth.logout(alloc, cfg.gateway_provider.oauth_transport, wait_line.notice()) catch {
+                const outcome = grok_oauth.logout(alloc, revocation_transport.provider(), wait_line.notice()) catch {
                     try writeStderr(deps, "fx logout: failed to durably remove saved Grok login\n");
                     return .handled_failure;
                 };
+                if (hangup_watch.hungUp()) return error.TerminalHungUp;
                 if (outcome.revocation_failed) {
                     try writeStderr(deps, if (outcome.retry_kept)
                         "fx logout: local Grok session removed, but remote revocation could not be confirmed; " ++ pending_revocation.retry_later ++ "\n"
                     else
                         "fx logout: local Grok session removed, but remote revocation could not be confirmed\n");
                 } else {
-                    retryKeptSignOuts(alloc, cfg, deps, .grok);
+                    try retryKeptSignOuts(alloc, cfg, deps, &hangup_watch, .grok);
                 }
                 return switch (outcome.deletion) {
                     .deleted => result: {
@@ -2500,9 +2802,9 @@ fn runNonInteractiveWithDeps(
                     },
                 };
             }
-            if (login_provider == .google) return runGoogleLogout(alloc, cfg, deps, logout_args.disconnect);
+            if (login_provider == .google) return runGoogleLogout(alloc, cfg, deps, &hangup_watch, &revocation_transport, logout_args.disconnect);
             const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.fx_login };
-            const result = login_flow.logout(alloc, cfg.gateway_provider.oauth_transport, wait_line.notice()) catch |err| switch (err) {
+            const result = login_flow.logout(alloc, revocation_transport.provider(), wait_line.notice()) catch |err| switch (err) {
                 error.SessionDeleteFailed => {
                     try writeStderr(deps, "fx logout: failed to durably remove saved fx login\n");
                     return .handled_failure;
@@ -2522,11 +2824,15 @@ fn runNonInteractiveWithDeps(
                             "logout credential preference clear failed err={t}",
                             .{failure.err},
                         );
+                        if (hangup_watch.hungUp()) return error.TerminalHungUp;
                         try writeStderr(deps, "fx logout: signed out, but failed to clear the saved fx login selection\n");
                         return .handled_failure;
                     },
                 }
             }
+            // A hang-up during the revocation still lets the local sign-out
+            // finish above: the login is gone, so its selection goes too.
+            if (hangup_watch.hungUp()) return error.TerminalHungUp;
             if (result.local_durability_failed) {
                 try writeStderr(deps, "fx logout: failed to durably remove saved fx login\n");
             } else {
@@ -2534,12 +2840,13 @@ fn runNonInteractiveWithDeps(
                     deps,
                     if (result.session_deleted) "Signed out of fx.\n" else "No fx login session found.\n",
                 );
+                try writeNoteLine(deps, gateway_endpoint.logoutNote());
             }
             if (result.remote_revocation_failed) {
                 try writeStderr(deps, if (result.retry_kept) login_flow.remote_revocation_retry_warning else login_flow.remote_revocation_warning);
                 try writeStderr(deps, "\n");
             } else {
-                retryKeptSignOuts(alloc, cfg, deps, .gateway);
+                try retryKeptSignOuts(alloc, cfg, deps, &hangup_watch, .gateway);
             }
             return if (result.local_durability_failed) .handled_failure else .handled_success;
         },
@@ -2561,7 +2868,11 @@ fn runNonInteractiveWithDeps(
                 .hangup_watch = &hangup_watch,
             };
             defer validation_context.deinit();
-            const team_check: ?auth_runtime.GatewayTeamCheck = if (cfg.provider_set.gateway.model_catalog) |provider|
+            // While the gateway endpoint is set, the login goes to no Gateway
+            // address, so no team is checked.
+            const team_check: ?auth_runtime.GatewayTeamCheck = if (credentials.gatewayEndpointRefuses(.fx_login))
+                null
+            else if (cfg.provider_set.gateway.model_catalog) |provider|
                 .{ .catalog_provider = provider, .models_path = cfg.models_path }
             else
                 null;
@@ -2581,7 +2892,7 @@ fn runNonInteractiveWithDeps(
                 // The terminal hung up while the team list, a team's check,
                 // or the pick's check waited: fx saves no team and exits
                 // quietly.
-                if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
+                if (hangup_watch.hungUp()) return error.TerminalHungUp;
                 if (isTerminalOrOutputGone(err)) return err;
                 const message = switch (err) {
                     error.NoSession => "fx teams: run fx login first\n",
@@ -2605,20 +2916,18 @@ fn runNonInteractiveWithDeps(
                 try writeStderr(deps, message);
                 return .handled_failure;
             };
+            // While the gateway endpoint is set, the team and its login apply
+            // once the setting is removed: the provider stays as it is.
+            if (gateway_endpoint.isSet()) {
+                if (!try saveTeamsLoginChoice(alloc, deps)) return .handled_failure;
+                try writeNoteLine(deps, gateway_endpoint.inUseNote());
+                return .handled_success;
+            }
             // AI Gateway did not answer for the team, but it is already the
             // provider with a model: keep both, use the login, and warn. Its
             // model list is not needed until the next prompt.
             if (validation_context.unanswered) |unanswered| {
-                var attempt = config_runtime.attemptUserPreferences(alloc, .{ .credential_source = .fx_login });
-                defer attempt.deinit(alloc);
-                switch (attempt) {
-                    .failure => |failure| {
-                        debug_trace.logf("config", "teams credential source save failed err={t}", .{failure.err});
-                        try writeStderr(deps, "fx teams: changed the team, but failed to save the fx login as the credential\n");
-                        return .handled_failure;
-                    },
-                    .outcome => {},
-                }
+                if (!try saveTeamsLoginChoice(alloc, deps)) return .handled_failure;
                 const reason = try login_flow.teamUnansweredText(alloc, unanswered.slug, unanswered.status);
                 defer alloc.free(reason);
                 const warning = try alloc.print("{s}\n", .{reason});
@@ -2733,6 +3042,24 @@ fn runNonInteractiveWithDeps(
             try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
             const rules = try permissionRulesForSnapshot(alloc, startup.permission_rules);
             defer if (rules.rules.len > 0) alloc.free(rules.rules);
+            // An exact allow of an MCP tool is checked against the trusted configured servers; an MCP config fx
+            // can't read costs only that warning.
+            const mcp_servers: [][]u8 = if (cfg.mcp_server_names) |names| names(alloc, startup.workspace_root) catch |err| blk: {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                debug_trace.logf("permission", "MCP servers unread for rule warnings err={s}", .{@errorName(err)});
+                break :blk &.{};
+            } else &.{};
+            defer {
+                for (mcp_servers) |name| alloc.free(name);
+                if (mcp_servers.len > 0) alloc.free(mcp_servers);
+            }
+            const exact_allows = try mcp_tool_names.exactAllowNames(alloc, rules);
+            defer alloc.free(exact_allows);
+            var permission_only_names: std.ArrayList([]const u8) = .empty;
+            defer permission_only_names.deinit(alloc);
+            for (exact_allows) |name| {
+                if (mcp_tool_names.namesNoAlias(name, mcp_servers)) try permission_only_names.append(alloc, name);
+            }
 
             const text = try (output_contracts.PermissionsSnapshot{
                 .workspace_root = startup.workspace_root,
@@ -2740,6 +3067,9 @@ fn runNonInteractiveWithDeps(
                 .grants = &.{},
                 .rules = rules,
                 .runtime_grants_available = false,
+                .mcp_permission_only_names = permission_only_names.items,
+                .tools = cfg.tool_set.registry,
+                .mcp_servers = mcp_servers,
             }).render(alloc, opts.format);
             defer alloc.free(text);
             try writeFormattedOutput(deps, text, opts.format);
@@ -2758,11 +3088,19 @@ fn runNonInteractiveWithDeps(
             };
             var arena: std.heap.ArenaAllocator = .init(alloc);
             defer arena.deinit();
-            const snapshot = slack_install.run(arena.allocator(), opts.action, cfg.gateway_provider.oauth_transport, cfg.url_opener) catch |err| {
+            var hangup_watch: StdoutHangupWatch = .{};
+            hangup_watch.start();
+            defer hangup_watch.stop();
+            var slack_transport = hangup_watch.signInTransport(cfg.gateway_provider.oauth_transport);
+            const snapshot = slack_install.run(arena.allocator(), opts.action, slack_transport.provider(), cfg.url_opener) catch |err| {
+                // The terminal hung up while a request waited: an exchange
+                // that was sent ran to its end, and fx exits quietly.
+                if (hangup_watch.hungUp()) return error.TerminalHungUp;
                 if (isTerminalOrOutputGone(err)) return err;
                 try writeCommandFailure(alloc, deps, "slack", err, opts.format);
                 return .handled_failure;
             };
+            if (hangup_watch.hungUp()) return error.TerminalHungUp;
             const text = try snapshot.render(alloc, opts.format);
             defer alloc.free(text);
             try writeFormattedOutput(deps, text, opts.format);
@@ -2807,14 +3145,15 @@ fn runNonInteractiveWithDeps(
                     cfg.default_agent_step_limit,
                 );
             var startup = startup_result catch |err| {
-                if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
+                if (hangup_watch.hungUp()) return error.TerminalHungUp;
                 return err;
             };
             defer startup.deinit(alloc);
             // The terminal hung up while a sign-in refresh waited: fx exits
             // quietly before it asks for the list.
-            if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
+            if (hangup_watch.hungUp()) return error.TerminalHungUp;
             try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
+            if (try writeGatewayEndpointFailure(alloc, deps, "models", opts.format, &startup)) return .handled_failure;
 
             const catalog_access = startup.modelCatalogAccess();
             var available_providers = cfg.provider_set;
@@ -2839,7 +3178,7 @@ fn runNonInteractiveWithDeps(
                 .loaded => |loaded| loaded,
                 .failure => |failure| {
                     // The terminal hung up while the list loaded: fx exits quietly.
-                    if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
+                    if (hangup_watch.hungUp()) return error.TerminalHungUp;
                     const error_name = @errorName(failure.failure.asError());
                     const message = try modelListFailureMessage(alloc, failure.failure, startup.provider);
                     defer alloc.free(message);
@@ -2864,6 +3203,9 @@ fn runNonInteractiveWithDeps(
             var entries = loaded.entries;
             defer model_catalog.freeModelCatalog(alloc, &entries);
             defer if (loaded.notice) |notice| alloc.free(notice);
+            // A custom connection whose list failed falls back to its models
+            // in settings with a notice; after a hang-up fx writes neither.
+            if (hangup_watch.hungUp()) return error.TerminalHungUp;
             if (loaded.notice) |notice| {
                 try writeStderr(deps, "fx models: ");
                 try writeStderr(deps, notice);
@@ -2904,13 +3246,34 @@ fn runNonInteractiveWithDeps(
             return .handled_success;
         },
         .doctor => |rest| {
-            const opts = parseDoctorArgs(rest) catch |err| {
+            const parsed = parseDoctorArgs(rest) catch |err| {
                 try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .doctor, "doctor", err, rest);
                 return usage_failure;
             };
-            return runDoctor(alloc, cfg, deps, opts);
+            switch (parsed) {
+                .run => |opts| return runDoctor(alloc, cfg, deps, opts),
+                .area_problem => |problem| {
+                    try writeDoctorAreaProblem(alloc, deps, problem, argsContainJson(.doctor, rest));
+                    return usage_failure;
+                },
+            }
         },
         .session => |rest| {
+            // While the experiment is off, `info` and `status` are session ids, as `current` is.
+            if (rest.len > 0 and std.mem.eql(u8, rest[0], "info") and experiments.on(.child_cooperation)) {
+                const json = parseSessionInfoArgs(rest[1..]) catch |err| {
+                    try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .session, "session", err, rest[1..]);
+                    return usage_failure;
+                };
+                return runSessionInfo(alloc, deps, json);
+            }
+            if (rest.len > 0 and std.mem.eql(u8, rest[0], "status") and experiments.on(.child_cooperation)) {
+                const text = parseSessionStatusArgs(rest[1..]) catch |err| {
+                    try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .session, "session", err, rest[1..]);
+                    return usage_failure;
+                };
+                return runSessionStatus(alloc, deps, text);
+            }
             if (rest.len > 0 and std.mem.eql(u8, rest[0], "fork")) {
                 var fork = parseSessionForkArgs(alloc, rest[1..]) catch |err| {
                     try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .session, "session", err, rest[1..]);
@@ -3054,14 +3417,15 @@ fn runNonInteractiveWithDeps(
                     cfg.default_agent_step_limit,
                 );
             var startup = startup_result catch |err| {
-                if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
+                if (hangup_watch.hungUp()) return error.TerminalHungUp;
                 return err;
             };
             defer startup.deinit(alloc);
             // The terminal hung up while a sign-in refresh waited: fx exits
             // quietly before it asks for the credits.
-            if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
+            if (hangup_watch.hungUp()) return error.TerminalHungUp;
             try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
+            if (try writeGatewayEndpointFailure(alloc, deps, "credits", opts.format, &startup)) return .handled_failure;
 
             const credits = cfg.provider_set.select(startup.provider).credits orelse
                 gateway_provider.unavailable_credits_provider;
@@ -3079,7 +3443,7 @@ fn runNonInteractiveWithDeps(
             hangup_watch.stop();
             defer snapshot.deinit(alloc);
             // The terminal hung up while the lookup waited: fx exits quietly.
-            if (snapshot.err_message != null and hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
+            if (snapshot.err_message != null and hangup_watch.hungUp()) return error.TerminalHungUp;
             const text = try snapshot.render(alloc, opts.format);
             defer alloc.free(text);
             if (snapshot.err_message != null) {
@@ -3123,14 +3487,15 @@ fn runNonInteractiveWithDeps(
                     cfg.default_model,
                     cfg.default_agent_step_limit,
                 )) catch |err| {
-                if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
+                if (hangup_watch.hungUp()) return error.TerminalHungUp;
                 try writeUsageCommandFailure(alloc, deps, err, opts.format);
                 return .handled_failure;
             };
             defer startup.deinit(alloc);
             // The terminal hung up while a sign-in refresh waited: fx exits
             // quietly before it asks for the usage.
-            if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
+            if (hangup_watch.hungUp()) return error.TerminalHungUp;
+            if (try writeGatewayEndpointFailure(alloc, deps, "usage", opts.format, &startup)) return .handled_failure;
 
             var dashboard = usage.Dashboard.init(alloc, usage_host.host(home));
             defer dashboard.deinit();
@@ -3139,7 +3504,7 @@ fn runNonInteractiveWithDeps(
                 if (usage_host.fromCredential(c, &label_buf)) |credential| {
                     dashboard.open(credential);
                 } else {
-                    dashboard.openUnavailable(.unsupported_provider);
+                    dashboard.openUnavailable(usage_host.unavailableFor(c.source));
                 }
             } else {
                 dashboard.openUnavailable(.no_gateway_sign_in);
@@ -3147,7 +3512,7 @@ fn runNonInteractiveWithDeps(
             dashboard.waitForFetchUnless(&hangup_watch.hung_up);
             // The terminal hung up while the usage loaded: fx cancelled the
             // fetch and exits quietly.
-            if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
+            if (hangup_watch.hungUp()) return error.TerminalHungUp;
             hangup_watch.stop();
             var snapshot = try dashboard.snapshot(alloc);
             defer snapshot.deinit();
@@ -3270,9 +3635,17 @@ fn runNonInteractiveWithDeps(
             };
             return switch (opts.action) {
                 .list, .get => runConfig(alloc, cfg, deps, opts),
-                .set, .unset => runConfigWrite(alloc, deps, opts),
+                .set, .unset => runConfigWrite(alloc, deps, opts, "config"),
                 .schema => runConfigSchema(alloc, deps, opts),
             };
+        },
+        .theme => |rest| {
+            const opts = cli_theme.parseArgs(rest) catch |err| {
+                try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .theme, "theme", err, rest);
+                return usage_failure;
+            };
+            if (opts.verb == .set) return runConfigWrite(alloc, deps, cli_theme.configSetOptions(opts), "theme");
+            return runTheme(alloc, cfg, deps, opts);
         },
         .replay => |rest| {
             const exit_code = try cli_replay.run(alloc, rest);
@@ -3409,10 +3782,6 @@ fn runPasteSetup(
     deps: RunDeps,
     command: []const u8,
 ) !bool {
-    if (secret_store.isDisabled()) {
-        try writePasteFailure(alloc, deps, command, "stored API keys are disabled by FX_DISABLE_KEYCHAIN");
-        return false;
-    }
     if (!try deps.setup_terminal_available(deps.setup_ctx)) {
         try writePasteFailure(alloc, deps, command, "an interactive terminal is required to paste an API key");
         return false;
@@ -3441,14 +3810,22 @@ fn runPasteSetup(
         try writeStderr(deps, "\n");
         secret_store.store(alloc, key) catch |err| {
             if (isTerminalOrOutputGone(err)) return err;
-            try writePasteFailure(alloc, deps, command, "API key was not saved");
+            try writePasteFailure(
+                alloc,
+                deps,
+                command,
+                if (err == error.StoredKeyUnsupportedForKeychain)
+                    credentials.keychain_gateway_key_unsupported_message
+                else
+                    "API key was not saved",
+            );
             return false;
         };
     }
 
     const message = try alloc.print(
         "Saved API key to {s}.\n",
-        .{secret_store.backend_label},
+        .{secret_store.backendLabel()},
     );
     defer alloc.free(message);
     try writeStdout(deps, message);
@@ -3461,53 +3838,141 @@ fn writePasteFailure(alloc: Allocator, deps: RunDeps, command: []const u8, probl
     try writeStderr(deps, message);
 }
 
-fn storeGeminiInteractiveDefault(_: ?*anyopaque) host.SecretStoreWriteError!bool {
-    return gemini_api_key.storeInteractive();
-}
-
-/// Reads a Gemini API key with the same choice as the AI Gateway paste: the
-/// Keychain prompt when it stores the key, otherwise the hidden input here.
-fn runGeminiPasteSetup(alloc: Allocator, deps: RunDeps, command: []const u8) !bool {
-    if (!try deps.setup_terminal_available(deps.setup_ctx)) {
-        try writePasteFailure(alloc, deps, command, "an interactive terminal is required to paste an API key");
-        return false;
-    }
-
-    try writeStderr(deps, "Paste Gemini API key (input hidden): ");
-    const stored_interactively = deps.store_gemini_interactive(deps.setup_ctx) catch |err| {
-        if (isTerminalOrOutputGone(err)) return err;
-        try writeStderr(deps, "\n");
-        try writePasteFailure(alloc, deps, command, "API key was not saved");
-        return false;
+/// Whether `fx acp`'s args, which the server refused, are the login a
+/// client's terminal auth method starts: the client appends the method's
+/// args (`login`, `login google`, or `login google --api-key`) to the command
+/// its editor starts fx with, flags and all, so the args before `login` must
+/// be flags the server takes. Called only after the server refused the args,
+/// so `--log-file login` still serves.
+fn acpLoginArgs(alloc: Allocator, rest: []const [:0]const u8) Allocator.Error!?[]const [:0]const u8 {
+    var prefix: cli_flags.Parser = .initPrefix(builtin_commands.acp_options, rest);
+    while (prefix.next() catch return null) |_| {}
+    const start = prefix.index;
+    if (start == rest.len or !std.mem.eql(u8, rest[start], "login")) return null;
+    const login_rest = rest[start + 1 ..];
+    const is_google_method = if (login_rest.len == 0)
+        false
+    else blk: {
+        const login = parseLoginArgs(login_rest) catch return null;
+        if ((login.provider orelse return null) != .google) return null;
+        break :blk true;
     };
-    if (!stored_interactively) {
-        const key = deps.read_masked_key(
-            deps.setup_ctx,
-            alloc,
-            deps.write_stderr,
-            deps.stderr_ctx,
-        ) catch |err| {
-            if (isTerminalOrOutputGone(err)) return err;
-            try writeStderr(deps, "\n");
-            try writePasteFailure(alloc, deps, command, "API key was not saved");
-            return false;
-        };
-        defer secret.zeroAndFree(alloc, key);
-        try writeStderr(deps, "\n");
-        gemini_api_key.save(alloc, key) catch |err| {
-            if (isTerminalOrOutputGone(err)) return err;
-            try writePasteFailure(alloc, deps, command, "API key was not saved");
-            return false;
-        };
-    }
-
-    const label = if (stored_interactively) gemini_api_key.keychain_label else gemini_api_key.backendLabel();
-    const message = try alloc.print("Saved Gemini API key to {s}.\n", .{label});
-    defer alloc.free(message);
-    try writeStdout(deps, message);
-    return true;
+    var bad: ?BadAgentValue = null;
+    var acp_opts = parseAcpArgs(alloc, rest[0..start], &bad) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer acp_opts.deinit(alloc);
+    if (is_google_method) if (acp_opts.agent.provider) |provider| if (provider != .google) return null;
+    return login_rest;
 }
 
+test "fx acp runs the login a client's terminal auth method appends to the editor's command" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqual(@as(usize, 0), (try acpLoginArgs(alloc, &.{"login"})).?.len);
+    try std.testing.expectEqual(@as(usize, 0), (try acpLoginArgs(alloc, &.{ "--full-access", "login" })).?.len);
+    try std.testing.expectEqual(@as(usize, 0), (try acpLoginArgs(alloc, &.{ "--model", "provider/astra", "--effort", "high", "login" })).?.len);
+    const google_plan = (try acpLoginArgs(alloc, &.{ "--provider", "google", "login", "google" })).?;
+    try std.testing.expectEqual(@as(usize, 1), google_plan.len);
+    try std.testing.expectEqualStrings("google", google_plan[0]);
+    const google_key = (try acpLoginArgs(alloc, &.{ "--provider", "google", "login", "google", "--api-key" })).?;
+    try std.testing.expectEqual(@as(usize, 2), google_key.len);
+    try std.testing.expectEqualStrings("google", google_key[0]);
+    try std.testing.expectEqualStrings("--api-key", google_key[1]);
+    try std.testing.expect((try acpLoginArgs(alloc, &.{ "login", "google" })) != null);
+    try std.testing.expect((try acpLoginArgs(alloc, &.{})) == null);
+    try std.testing.expect((try acpLoginArgs(alloc, &.{ "login", "--model", "provider/astra" })) == null);
+    try std.testing.expect((try acpLoginArgs(alloc, &.{ "--provider", "vercel", "login", "google" })) == null);
+    try std.testing.expect((try acpLoginArgs(alloc, &.{ "--bogus", "login" })) == null);
+    try std.testing.expect((try acpLoginArgs(alloc, &.{"--model"})) == null);
+}
+
+/// `fx login`. A client's terminal auth method runs it as `fx acp login`
+/// when the client appends the method's args to the agent invocation.
+fn runLoginCommand(alloc: Allocator, cfg: Config, deps: RunDeps, rest: []const [:0]const u8) !RunResult {
+    const login_args = parseLoginArgs(rest) catch |err| {
+        switch (err) {
+            error.ApiKeyNeedsVercelOrGoogle => try writeStderr(deps, "fx login: --api-key works only with vercel or google\n"),
+            error.InvalidLoginProviderArgs => {
+                try writeFlagFailure(alloc, deps, .login, rest);
+                try writeStderr(deps, "usage: fx " ++ builtin_commands.login_usage ++ "\n");
+            },
+        }
+        return usage_failure;
+    };
+    if (cfg.auth_mode == .host_managed) {
+        try writeHostManagedAuthResult(deps);
+        return .handled_success;
+    }
+    const login_provider = try loginProvider(alloc, deps, login_args) orelse {
+        try writeStderr(deps, "fx login: no provider selected\n");
+        return .handled_failure;
+    };
+    if (login_args.api_key) {
+        const saved = if (login_provider == .google)
+            try runGeminiPasteSetup(alloc, deps, "fx login google")
+        else
+            try runPasteSetup(alloc, cfg.secret_store, deps, "fx login");
+        if (saved and login_provider != .google) try writeNoteLine(deps, gateway_endpoint.inUseNote());
+        return if (saved) .handled_success else .handled_failure;
+    }
+    // A hung-up terminal still ends the login before any request
+    // (`tests/e2e/cli.test.ts` "fx login vercel on a hung-up terminal
+    // exits 129 before it sends the sign-outs earlier logins kept").
+    // Then the sign-outs that earlier stopped logins or failed logouts kept are
+    // sent first, so logins stopped one after another do not fill the
+    // record past `pending_revocation.max_entries`, which drops the
+    // oldest unrevoked. The trace starts before them, so it keeps
+    // their failures.
+    try failIfLoginTerminalHungUp();
+    configureCommandTrace(alloc);
+    try retryKeptSignOutsWatched(alloc, cfg, deps, login_provider);
+    if (login_provider == .google) {
+        return runGooglePlanLogin(alloc, cfg, deps);
+    }
+    // Preserve the original `fx login` behavior for scripts and users.
+    runProviderLoginWatched(alloc, cfg, login_provider) catch |err| {
+        if (isTerminalOrOutputGone(err)) return err;
+        try writeProviderLoginFailure(alloc, deps, login_provider, .provider_login, err);
+        return .handled_failure;
+    };
+    var token_pass_notice: TokenPassLoginNotice = .{};
+    defer token_pass_notice.deinit(alloc);
+    var switch_notice: ProviderSwitchLoginNotice = .{};
+    defer switch_notice.deinit(alloc);
+    if (!try activateProviderSelection(
+        alloc,
+        cfg,
+        deps,
+        login_provider,
+        .provider_login,
+        if (login_provider == .gateway) .fx_login else null,
+        if (login_provider == .gateway) &token_pass_notice else null,
+        &switch_notice,
+    )) return .handled_failure;
+    try retryKeptSignOutsWatched(alloc, cfg, deps, login_provider);
+    switch (login_provider) {
+        .gateway => {
+            try writeStdout(deps, "Signed in to Vercel.\n");
+            if (!token_pass_notice.active) {
+                try writeStdout(deps, "AI Gateway access may still require billing or API setup for the selected account.\n");
+            }
+            if (token_pass_notice.line) |line| {
+                try writeStdout(deps, line);
+                try writeStdout(deps, "\n");
+            }
+            try writeNoteLine(deps, gateway_endpoint.inUseNote());
+        },
+        .codex => try writeStdout(deps, "Signed in with Codex.\n"),
+        .grok => try writeStdout(deps, "Signed in with Grok.\n"),
+        .google => unreachable,
+        .configured => try writeStdout(deps, configuredLoginNotice()),
+    }
+    try switch_notice.write(deps);
+    return .handled_success;
+}
+
+/// `fx login google`, which starts the command trace first.
 fn runGooglePlanLogin(alloc: Allocator, cfg: Config, deps: RunDeps) !RunResult {
     const email = runGoogleLoginAttempt(alloc, cfg, deps, false) catch |err| switch (err) {
         error.GoogleScopeMissing => blk: {
@@ -3539,7 +4004,7 @@ fn runGooglePlanLogin(alloc: Allocator, cfg: Config, deps: RunDeps) !RunResult {
         null,
         &switch_notice,
     )) return .handled_failure;
-    retryKeptSignOuts(alloc, cfg, deps, .google);
+    try retryKeptSignOutsWatched(alloc, cfg, deps, .google);
 
     const line = try alloc.print("Google AI Ultra plan connected ({f}).\n", .{text_utils.terminalSafe(email)});
     defer alloc.free(line);
@@ -3552,13 +4017,17 @@ fn runGooglePlanLogin(alloc: Allocator, cfg: Config, deps: RunDeps) !RunResult {
     return .handled_success;
 }
 
+/// As `runProviderLogin`'s browser sign-ins, the sign-in's runtime stops its
+/// own requests when its loop sees the hang-up, so no watch task runs here:
+/// one look at stdout decides whether a failure ends quietly.
 fn runGoogleLoginAttempt(alloc: Allocator, cfg: Config, _: RunDeps, force_consent: bool) ![]u8 {
+    var look: StdoutHangupWatch = .{};
     return google_oauth.runLoginWithOptions(
         alloc,
         cfg.gateway_provider.oauth_transport,
         cfg.url_opener,
         .{ .force_consent = force_consent },
-    );
+    ) catch |err| return signInFailure(&look, err);
 }
 
 fn handleGoogleLoginError(alloc: Allocator, deps: RunDeps, err: anyerror) !RunResult {
@@ -3630,11 +4099,79 @@ fn promptYesNoConsentRetryFromFd(deps: RunDeps, fd: std.posix.fd_t) !bool {
     return std.ascii.eqlIgnoreCase(trimmed, "y") or std.ascii.eqlIgnoreCase(trimmed, "yes");
 }
 
-fn runGoogleLogout(alloc: Allocator, cfg: Config, deps: RunDeps, disconnect: bool) !RunResult {
+fn storeGeminiInteractiveDefault(_: ?*anyopaque) host.SecretStoreWriteError!bool {
+    return gemini_api_key.storeInteractive();
+}
+
+fn storeGeminiKeyDefault(_: ?*anyopaque, alloc: Allocator, value: []const u8) host.SecretStoreWriteError!void {
+    return gemini_api_key.save(alloc, value);
+}
+
+/// Reads a Gemini API key with the same choice as the AI Gateway paste: the
+/// Keychain prompt when it stores the key, otherwise the hidden input here.
+fn runGeminiPasteSetup(alloc: Allocator, deps: RunDeps, command: []const u8) !bool {
+    if (!try deps.setup_terminal_available(deps.setup_ctx)) {
+        try writePasteFailure(alloc, deps, command, "an interactive terminal is required to paste an API key");
+        return false;
+    }
+
+    try writeStderr(deps, "Paste Gemini API key (input hidden): ");
+    const stored_interactively = deps.store_gemini_interactive(deps.setup_ctx) catch |err| {
+        if (isTerminalOrOutputGone(err)) return err;
+        try writeStderr(deps, "\n");
+        try writePasteFailure(alloc, deps, command, "API key was not saved");
+        return false;
+    };
+    if (!stored_interactively) {
+        const key = deps.read_masked_key(
+            deps.setup_ctx,
+            alloc,
+            deps.write_stderr,
+            deps.stderr_ctx,
+        ) catch |err| {
+            if (isTerminalOrOutputGone(err)) return err;
+            try writeStderr(deps, "\n");
+            try writePasteFailure(alloc, deps, command, "API key was not saved");
+            return false;
+        };
+        defer secret.zeroAndFree(alloc, key);
+        try writeStderr(deps, "\n");
+        deps.store_gemini_key(deps.setup_ctx, alloc, key) catch |err| {
+            if (isTerminalOrOutputGone(err)) return err;
+            try writePasteFailure(
+                alloc,
+                deps,
+                command,
+                if (err == error.StoredKeyUnsupportedForKeychain)
+                    credentials.keychain_gemini_key_unsupported_message
+                else
+                    "API key was not saved",
+            );
+            return false;
+        };
+    }
+
+    const label = if (stored_interactively) gemini_api_key.keychain_label else gemini_api_key.backendLabel();
+    const message = try alloc.print("Saved Gemini API key to {s}.\n", .{label});
+    defer alloc.free(message);
+    try writeStdout(deps, message);
+    return true;
+}
+
+/// `fx logout google`. `revocation_transport` carries `hangup_watch`'s cancel,
+/// so a hang-up stops the disconnect's revocation, which stays kept.
+fn runGoogleLogout(
+    alloc: Allocator,
+    cfg: Config,
+    deps: RunDeps,
+    hangup_watch: *StdoutHangupWatch,
+    revocation_transport: *oauth_transport.Cancellable,
+    disconnect: bool,
+) !RunResult {
     if (disconnect) {
         const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.google };
         _ = wait_line;
-        const disconnect_res = google_oauth.disconnectAccount(alloc, cfg.gateway_provider.oauth_transport, null) catch {
+        const disconnect_res = google_oauth.disconnectAccount(alloc, revocation_transport.provider(), null) catch {
             try writeStderr(deps, "fx logout: failed to durably remove saved Google session\n");
             return .handled_failure;
         };
@@ -3642,10 +4179,11 @@ fn runGoogleLogout(alloc: Allocator, cfg: Config, deps: RunDeps, disconnect: boo
             try writeStderr(deps, "fx logout: failed to durably remove saved Gemini API key\n");
             return .handled_failure;
         };
+        if (hangup_watch.hungUp()) return error.TerminalHungUp;
         if (key_deleted) try writeStdout(deps, "Signed out of Google.\n");
         if (disconnect_res.local_deleted) {
             if (disconnect_res.remote_revoked) {
-                retryKeptSignOuts(alloc, cfg, deps, .google);
+                try retryKeptSignOuts(alloc, cfg, deps, hangup_watch, .google);
                 try writeStdout(deps, "Disconnected your Google Account.\n");
             } else {
                 try writeStderr(deps, if (disconnect_res.retry_kept)
@@ -3658,7 +4196,7 @@ fn runGoogleLogout(alloc: Allocator, cfg: Config, deps: RunDeps, disconnect: boo
         }
         // No saved session to revoke, but an earlier disconnect or a stopped
         // sign-in may have kept one.
-        retryKeptSignOuts(alloc, cfg, deps, .google);
+        try retryKeptSignOuts(alloc, cfg, deps, hangup_watch, .google);
         if (!key_deleted) try writeStdout(deps, "No Google Account session found.\n");
         return .handled_success;
     }
@@ -3673,7 +4211,7 @@ fn runGoogleLogout(alloc: Allocator, cfg: Config, deps: RunDeps, disconnect: boo
     };
     // Sign-outs that an earlier disconnect or a stopped sign-in kept are
     // sent now, as `fx logout codex` and `fx logout grok` do.
-    retryKeptSignOuts(alloc, cfg, deps, .google);
+    try retryKeptSignOuts(alloc, cfg, deps, hangup_watch, .google);
     if (plan_deleted) try writeStdout(deps, "Signed out of Google AI Ultra plan on this device.\n");
     if (key_deleted) try writeStdout(deps, "Signed out of Google.\n");
     if (!plan_deleted and !key_deleted) try writeStdout(deps, "No Google API key found.\n");
@@ -3767,11 +4305,8 @@ fn writeConfigDiagnostics(
             const label: []const u8 = if (diagnostic.isWarning()) "warning" else "note";
             try notice_writer.writer.print("fx: {s}: {s}", .{ label, text });
         } else {
-            try notice_writer.writer.print(
-                "fx: config {s}: {s}",
-                .{ @tagName(diagnostic.layer), @tagName(diagnostic.cause) },
-            );
-            try config_runtime.writeDiagnosticMetadata(&notice_writer.writer, diagnostic);
+            try notice_writer.writer.writeAll("fx: ");
+            try config_runtime.writeDiagnosticLine(&notice_writer.writer, diagnostic);
         }
         try notice_writer.writer.writeByte('\n');
         const notice = try notice_writer.toOwnedSlice();
@@ -3849,7 +4384,7 @@ fn statusSnapshotFromStartupWithBuild(
         .effort = startup.effort,
         .provider = startup.provider,
         .auth = startup.auth,
-        .auth_help = startup.auth.missingHelp(.cli),
+        .auth_help = if (startup.auth_help) |help| help else startup.auth.missingHelp(.cli),
         .permission_mode = permissionModeForSnapshot(startup.permission_mode),
         .workspace_root = startup.workspace_root,
         .history_turns = 0,
@@ -3915,6 +4450,14 @@ fn writeFdAll(fd: std.posix.fd_t, text: []const u8) !void {
         if (written <= 0) {
             // Preserve PIPE and IO so callers separate pipe closes and terminal hang-ups from generic write errors.
             if (written < 0) switch (std.posix.errno(written)) {
+                // A signal interrupted the write before it wrote anything: write again.
+                .INTR => continue,
+                // A full non-blocking descriptor: wait until it takes bytes, without spinning, then write again.
+                .AGAIN => {
+                    var ready = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+                    _ = std.posix.poll(&ready, -1) catch return error.WriteFailed;
+                    continue;
+                },
                 .PIPE => return error.BrokenPipe,
                 .IO => return error.InputOutput,
                 else => {},
@@ -3961,7 +4504,9 @@ fn runTopLevelHook(alloc: Allocator, rest: []const [:0]const u8, cfg: Config, de
     // The same loader and the same `experimental.hooks` value `fx status` reads. Unlike the startup state
     // loader, it has no guard for a rejected profile, so a malformed file is a diagnostic, not a failure.
     var detailed = deps.load_hook_settings(alloc, workspace_root) catch |err| {
-        try writeStderrLine(alloc, deps, "fx hook: could not read settings: {s}\n", @errorName(err));
+        const line = try alloc.print("fx hook: could not read settings: {f}\n", .{error_words.of(err)});
+        defer alloc.free(line);
+        try writeStderr(deps, line);
         return .handled_failure;
     };
     defer detailed.deinit(alloc);
@@ -4034,7 +4579,38 @@ test "fx hook with a malformed settings file treats hooks as off, names the prob
     );
     try std.testing.expectEqual(RunResult.handled_success, result);
     try std.testing.expect(std.mem.find(u8, capture.stdout.written(), "experimental.hooks is off") != null);
-    try std.testing.expect(std.mem.find(u8, capture.stderr.written(), "malformed_settings") != null);
+    try std.testing.expect(std.mem.find(u8, capture.stderr.written(), "fx: ~/.fx/settings.json is ignored: fx can't read it as settings\n") != null);
+}
+
+test "a config problem names its file and says what is wrong in words, never a cause's code" {
+    const alloc = std.testing.allocator;
+    var model_key = "model".*;
+    var backup = "/Users/example/.fx/settings.json.bak".*;
+    const diagnostics = [_]config_runtime.ConfigDiagnostic{
+        .{ .layer = .user, .cause = .malformed_settings },
+        .{ .layer = .user, .cause = .invalid_tool_placement },
+        .{ .layer = .user, .cause = .retired_skill_match_fuzzy },
+        .{ .layer = .user, .cause = .invalid_context_limits },
+        .{ .layer = .project, .cause = .ignored_project_user_only_setting, .setting_key = &model_key },
+        .{ .layer = .user, .cause = .manual_backup_available, .recovery_path = &backup },
+        .{ .layer = .user, .cause = .invalid_permission_mode_override },
+    };
+    var capture = CaptureOutput.init(alloc);
+    defer capture.deinit();
+    try writeConfigDiagnostics(alloc, capture.deps(), &diagnostics);
+    try std.testing.expectEqualStrings(
+        "fx: ~/.fx/settings.json is ignored: fx can't read it as settings\n" ++
+            "fx: ~/.fx/settings.json is ignored: each tool_placement key must be a built-in tool that can move (" ++
+            config_runtime.tool_placement.movable_list ++ "), with the value \"always\" or \"on_demand\"\n" ++
+            "fx: ~/.fx/settings.json is ignored: it sets skill_match_fuzzy, which fx no longer reads; remove it, " ++
+            "since fx now loads a skill only when it is asked for by name\n" ++
+            "fx: ~/.fx/settings.json is ignored: each context_limits key must be one of " ++
+            config_runtime.context_limits.name_list ++ ", with a whole number of bytes or \"off\"\n" ++
+            "fx: .fx.json: model is ignored, since only ~/.fx/settings.json can set it\n" ++
+            "fx: ~/.fx/settings.json: a backup you can restore is at /Users/example/.fx/settings.json.bak\n" ++
+            "fx: FX_PERMISSION_MODE has a value fx can't use; it accepts ask, auto, or full-access\n",
+        capture.stderr.written(),
+    );
 }
 
 test "fx hook reads list, ls, and show with --json" {
@@ -4073,6 +4649,23 @@ fn runTopLevelMcp(
     return runMcpVerbs(alloc, rest, cfg, deps);
 }
 
+/// Whether the terminal that stdout or stderr writes to hung up, checked now. A closed descriptor, a pipe, a file, or /dev/null never counts.
+fn stdioHungUpDefault() bool {
+    return terminal_hangup.terminalHungUp(io_mod.stdoutHandle()) or terminal_hangup.terminalHungUp(io_mod.stderrHandle());
+}
+
+/// What `fx mod` asks before each change (`verbs.HangUpProbe`): whether a write to stdout or stderr found a
+/// hang-up, or the active check says the terminal hung up now.
+const ModVerbsHangUp = struct {
+    err: *const DepsWriter,
+    deps: RunDeps,
+
+    fn check(ctx: *const anyopaque) bool {
+        const self: *const ModVerbsHangUp = @ptrCast(@alignCast(ctx));
+        return DepsWriter.hungUpProbe(self.err) or self.deps.stdio_hung_up();
+    }
+};
+
 fn runModVerbs(alloc: Allocator, rest: []const [:0]const u8, deps: RunDeps) !RunResult {
     if (comptime build_options.libfx) return .handled_failure;
     const home = io_mod.homeDir() orelse {
@@ -4091,16 +4684,17 @@ fn runModVerbs(alloc: Allocator, rest: []const [:0]const u8, deps: RunDeps) !Run
     var err: DepsWriter = .init(deps, .stderr, &err_buffer);
     // An error message after stdout hung up would show after the hang-up.
     err.quiet_after = &out;
+    var hang_up: ModVerbsHangUp = .{ .err = &err, .deps = deps };
     const code = mod_verbs.run(.{
         .gpa = alloc,
         .out = &out.interface,
         .err = &err.interface,
         .surface = .cli,
         .home = home,
-        .err_hung_up = .{ .ctx = &err, .check = DepsWriter.hungUpProbe },
+        .stdio_hung_up = .{ .ctx = &hang_up, .check = ModVerbsHangUp.check },
     }, args);
-    // A stream that hung up ends the command as a hang-up, whatever the verb reported.
-    if (out.hungUp() or err.hungUp()) return error.TerminalHungUp;
+    // A stream that hung up, or a verb that stopped at a hang-up, ends the command as a hang-up, whatever the verb reported.
+    if (out.hungUp() or err.hungUp() or code == output_contracts.terminal_hung_up_exit_code) return error.TerminalHungUp;
     return switch (code) {
         0 => .handled_success,
         1 => .handled_failure,
@@ -4125,10 +4719,16 @@ fn runMcpVerbs(alloc: Allocator, rest: []const [:0]const u8, cfg: Config, deps: 
     var err_buffer: [512]u8 = undefined;
     var out: DepsWriter = .init(deps, .stdout, &out_buffer);
     var err: DepsWriter = .init(deps, .stderr, &err_buffer);
-    // An error message after stdout hung up would show after the hang-up.
-    err.quiet_after = &out;
     var hosts: CliMcpHosts = .{ .alloc = alloc, .cfg = cfg, .workspace_root = workspace_root };
     const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.mcp_kept };
+    // A hang-up stops the kept sign-outs a login, an add, or a logout sends
+    // again, and a verb's wait on its server, such as a logout's wait for
+    // its revocation; the sign-outs stay kept, and the verb ends quietly.
+    var hangup_watch: StdoutHangupWatch = .{};
+    hangup_watch.start();
+    defer hangup_watch.stop();
+    var kept_transport = hangup_watch.signInTransport(cfg.gateway_provider.oauth_transport);
+    var kept_hang_up: McpKeptSignOutHangUp = .quietAfterStdout(&err, &out, &hangup_watch);
     const code = mcp_verbs.run(.{
         .gpa = alloc,
         .out = &out.interface,
@@ -4138,10 +4738,15 @@ fn runMcpVerbs(alloc: Allocator, rest: []const [:0]const u8, cfg: Config, deps: 
         .workspace_root = workspace_root,
         .hosts = .{ .context = &hosts, .get = CliMcpHosts.get, .release = CliMcpHosts.release, .changed = CliMcpHosts.changed },
         .agent_is_fx = hooks_host.trust.refusedForAgent(io_mod.getenv("AI_AGENT")),
-        .kept_sign_outs = .{ .transport = cfg.gateway_provider.oauth_transport, .notice = wait_line.notice() },
+        .cancel = &hangup_watch.cancel,
+        .kept_sign_outs = .{
+            .transport = kept_transport.provider(),
+            .notice = wait_line.notice(),
+            .hung_up = .{ .context = &kept_hang_up, .check = McpKeptSignOutHangUp.check },
+        },
     }, args);
     // A stream that hung up ends the command as a hang-up, whatever the verb reported.
-    if (out.hungUp() or err.hungUp()) return error.TerminalHungUp;
+    if (out.hungUp() or err.hungUp() or hangup_watch.hungUp()) return error.TerminalHungUp;
     return switch (code) {
         0 => .handled_success,
         1 => .handled_failure,
@@ -4170,6 +4775,115 @@ const CliMcpHosts = struct {
     fn changed(_: *anyopaque) void {}
 };
 
+/// The hang-up check of `fx mcp`'s kept sign-out retries: stdout as its watch
+/// sees it, or either stream that failed because its terminal hung up, such as
+/// a stderr on a terminal that closed while stdout goes to a file. Then the
+/// verb starts no sign-in or discovery after the retry
+/// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`). It asks `err`'s own
+/// rule for when it drops a line (`DepsWriter.hungUpProbe`): the retry counts
+/// its dropped-sign-outs line as told only when this sees no hang-up after
+/// the flush (`verbs.zig` "a dropped MCP sign-outs line that a hang-up drops
+/// at its flush is not told, so its count stays").
+const McpKeptSignOutHangUp = struct {
+    err: *const DepsWriter,
+
+    /// Makes `err` drop what it is given once `out` hung up or `watch` saw
+    /// the hang-up, as `fx mcp` runs, since an error message after the
+    /// hang-up would show after it; returns the check of the same streams.
+    fn quietAfterStdout(err: *DepsWriter, out: *const DepsWriter, watch: *StdoutHangupWatch) McpKeptSignOutHangUp {
+        err.quiet_after = out;
+        err.quiet_after_watch = watch;
+        return .{ .err = err };
+    }
+
+    fn check(context: *anyopaque) bool {
+        const self: *McpKeptSignOutHangUp = @ptrCast(@alignCast(context));
+        return DepsWriter.hungUpProbe(self.err);
+    }
+};
+
+test "fx mcp's kept sign-out retries see a hang-up of stderr as well as of stdout" {
+    // The test runner's stdout is a pipe, never a terminal that hung up.
+    var watch: StdoutHangupWatch = .{};
+    var recorder: StderrRecorder = .{};
+    var out_buffer: [64]u8 = undefined;
+    var err_buffer: [64]u8 = undefined;
+    var out: DepsWriter = .init(.{ .stdout_ctx = &recorder, .write_stdout = StderrRecorder.write }, .stdout, &out_buffer);
+    var err: DepsWriter = .init(.{ .write_stderr = writeStdoutBrokenPipe }, .stderr, &err_buffer);
+    var probe: McpKeptSignOutHangUp = .quietAfterStdout(&err, &out, &watch);
+    try std.testing.expect(!McpKeptSignOutHangUp.check(&probe));
+
+    // stderr fails without a hang-up, as on /dev/full: the verb goes on.
+    try std.testing.expectError(error.WriteFailed, err.emit("fx: line\n"));
+    try std.testing.expect(!McpKeptSignOutHangUp.check(&probe));
+
+    // stderr's terminal hung up while stdout still works.
+    err.failure = null;
+    err.deps = .{ .write_stderr = writeStdoutHungUp };
+    try std.testing.expectError(error.WriteFailed, err.emit("fx: line\n"));
+    try std.testing.expect(McpKeptSignOutHangUp.check(&probe));
+
+    // stdout's terminal hung up.
+    err.failure = null;
+    try std.testing.expect(!McpKeptSignOutHangUp.check(&probe));
+    out.deps = .{ .write_stdout = writeStdoutHungUp };
+    try std.testing.expectError(error.WriteFailed, out.emit("listed\n"));
+    try std.testing.expect(McpKeptSignOutHangUp.check(&probe));
+}
+
+test "every dropped-sign-outs line that fx mcp's stderr gives up at a hang-up is a hang-up its kept sign-out check sees" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const line = "fx: 3 earlier MCP sign-outs were dropped before fx could revoke them; they may stay active until they expire.\n";
+
+    // stdout's terminal closes before anything reached it: only the watch sees it.
+    {
+        const pty = try test_pty.TestPty.open();
+        var master: ?std.posix.fd_t = pty.master;
+        defer if (master) |fd| test_pty.closeTestFd(fd);
+        defer test_pty.closeTestFd(pty.slave);
+        var recorder: StderrRecorder = .{};
+        var out_buffer: [64]u8 = undefined;
+        var err_buffer: [512]u8 = undefined;
+        var out: DepsWriter = .init(.{ .stdout_ctx = &recorder, .write_stdout = StderrRecorder.write }, .stdout, &out_buffer);
+        var err: DepsWriter = .init(.{ .stderr_ctx = &recorder, .write_stderr = StderrRecorder.write }, .stderr, &err_buffer);
+        // The watch never started, as when its last look came just before the hang-up.
+        var watch: StdoutHangupWatch = .{ .stdout = pty.slave };
+        var probe: McpKeptSignOutHangUp = .quietAfterStdout(&err, &out, &watch);
+
+        try err.interface.print("{s}", .{line});
+        try err.interface.flush();
+        try std.testing.expectEqual(line.len, recorder.bytes);
+        try std.testing.expect(!McpKeptSignOutHangUp.check(&probe));
+
+        test_pty.closeTestFd(pty.master);
+        master = null;
+        // The flush gives the line up without an error, so only the check can tell.
+        try err.interface.print("{s}", .{line});
+        try err.interface.flush();
+        try std.testing.expectEqual(line.len, recorder.bytes);
+        try std.testing.expect(err.failure == null);
+        try std.testing.expect(McpKeptSignOutHangUp.check(&probe));
+    }
+
+    // stdout's own write found the hang-up, before the watch's next look.
+    {
+        var recorder: StderrRecorder = .{};
+        var out_buffer: [64]u8 = undefined;
+        var err_buffer: [512]u8 = undefined;
+        var out: DepsWriter = .init(.{ .write_stdout = writeStdoutHungUp }, .stdout, &out_buffer);
+        var err: DepsWriter = .init(.{ .stderr_ctx = &recorder, .write_stderr = StderrRecorder.write }, .stderr, &err_buffer);
+        var watch: StdoutHangupWatch = .{};
+        var probe: McpKeptSignOutHangUp = .quietAfterStdout(&err, &out, &watch);
+        try std.testing.expectError(error.WriteFailed, out.emit("listed\n"));
+        try err.interface.print("{s}", .{line});
+        try err.interface.flush();
+        try std.testing.expectEqual(@as(usize, 0), recorder.bytes);
+        try std.testing.expect(err.failure == null);
+        try std.testing.expect(McpKeptSignOutHangUp.check(&probe));
+    }
+}
+
 /// Streams through `deps`, so `login` shows its address while it waits.
 const DepsWriter = struct {
     deps: RunDeps,
@@ -4181,6 +4895,10 @@ const DepsWriter = struct {
     /// drops what it is given, so nothing shows after the hang-up
     /// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
     quiet_after: ?*const DepsWriter = null,
+    /// The command's stdout watch: once it sees the hang-up, this stream drops
+    /// what it is given too, such as the error of a wait the hang-up ended
+    /// before anything reached stdout.
+    quiet_after_watch: ?*StdoutHangupWatch = null,
 
     /// Whether the stream failed because its terminal hung up, which the caller
     /// ends quietly, as `commandFailure` does.
@@ -4189,14 +4907,35 @@ const DepsWriter = struct {
         return failure == error.TerminalHungUp;
     }
 
-    /// `hungUp` as a `verbs.HangUpProbe` check, for a verb that asks about this stream. A stream that
-    /// went quiet because its partner hung up counts too: the terminal is gone, so the verb writes and
-    /// installs nothing more (`tests/e2e/mods.test.ts` "fx mod on a terminal that hung up before the
-    /// command"; the quiet exit is `tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    /// Whether a write found this stream's terminal, or its partner's, hung up, as a `verbs.HangUpProbe` check.
+    /// A stream that went quiet because its partner or its stdout watch saw a hang-up counts too. The verb then
+    /// changes no mod (`tests/tla/cli_hangup/CliHangupEffects.tla` `NoEffectAfterGone`; `tests/e2e/mods.test.ts` "fx mod on a
+    /// terminal that hung up before the command"). The quiet exit is `tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`.
     fn hungUpProbe(ctx: *const anyopaque) bool {
         const self: *const DepsWriter = @ptrCast(@alignCast(ctx));
-        if (self.quiet_after) |other| if (other.hungUp()) return true;
-        return self.hungUp();
+        return self.quietCause() != null or self.hungUp();
+    }
+
+    /// Why this stream gives up what it is given now without an error.
+    const QuietCause = enum {
+        partner_hung_up,
+        watch_saw_hang_up,
+
+        fn reason(self: QuietCause) []const u8 {
+            return switch (self) {
+                .partner_hung_up => "its terminal partner hung up",
+                .watch_saw_hang_up => "stdout hung up",
+            };
+        }
+    };
+
+    /// The one rule for when `emit` drops a line without an error, which
+    /// `hungUpProbe` also reads: a caller that asks the probe after a flush
+    /// sees every hang-up that dropped its line.
+    fn quietCause(self: *const DepsWriter) ?QuietCause {
+        if (self.quiet_after) |other| if (other.hungUp()) return .partner_hung_up;
+        if (self.quiet_after_watch) |watch| if (watch.hungUp()) return .watch_saw_hang_up;
+        return null;
     }
 
     fn init(deps: RunDeps, stream: @FieldType(DepsWriter, "stream"), buffer: []u8) DepsWriter {
@@ -4205,10 +4944,10 @@ const DepsWriter = struct {
 
     fn emit(self: *DepsWriter, bytes: []const u8) std.Io.Writer.Error!void {
         if (bytes.len == 0) return;
-        if (self.quiet_after) |other| if (other.hungUp()) {
-            debug_trace.logf("cli", "dropped {d} bytes of {s}: its terminal partner hung up", .{ bytes.len, @tagName(self.stream) });
+        if (self.quietCause()) |cause| {
+            debug_trace.logf("cli", "dropped {d} bytes of {s}: {s}", .{ bytes.len, @tagName(self.stream), cause.reason() });
             return;
-        };
+        }
         const written = switch (self.stream) {
             .stdout => writeStdout(self.deps, bytes),
             .stderr => writeStderr(self.deps, bytes),
@@ -4269,6 +5008,49 @@ test "a deps writer drops its bytes once the stream it is quiet after hung up" {
     try std.testing.expect(err.failure == null);
 }
 
+test "a deps writer drops its bytes once its stdout watch sees the hang-up, before stdout was written" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
+    var master: ?std.posix.fd_t = pty.master;
+    defer if (master) |fd| test_pty.closeTestFd(fd);
+    defer test_pty.closeTestFd(pty.slave);
+    var recorder: StderrRecorder = .{};
+    var err_buffer: [64]u8 = undefined;
+    var err: DepsWriter = .init(.{ .stderr_ctx = &recorder, .write_stderr = StderrRecorder.write }, .stderr, &err_buffer);
+    // The watch never started, as when its last look came just before the hang-up.
+    var watch: StdoutHangupWatch = .{ .stdout = pty.slave };
+    err.quiet_after_watch = &watch;
+
+    try err.emit("before");
+    try std.testing.expectEqual(@as(usize, 6), recorder.bytes);
+    test_pty.closeTestFd(pty.master);
+    master = null;
+    try err.emit("fx mcp: something went wrong\n");
+    try std.testing.expectEqual(@as(usize, 6), recorder.bytes);
+    try std.testing.expect(err.failure == null);
+}
+
+test "a sign-in failure ends quietly once stdout hung up, and keeps its error before" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
+    var master: ?std.posix.fd_t = pty.master;
+    defer if (master) |fd| test_pty.closeTestFd(fd);
+    defer test_pty.closeTestFd(pty.slave);
+    var watch: StdoutHangupWatch = .{ .stdout = pty.slave };
+    try std.testing.expectEqual(error.TeamRequestFailed, signInFailure(&watch, error.TeamRequestFailed));
+
+    test_pty.closeTestFd(pty.master);
+    master = null;
+    // A request the watch cancelled, or one that failed just after the
+    // hang-up, before the watch looked again.
+    try std.testing.expectEqual(error.TerminalHungUp, signInFailure(&watch, error.Cancelled));
+    try std.testing.expectEqual(error.TerminalHungUp, signInFailure(&watch, error.ChatGptOAuthRequestFailed));
+    // A gone stream keeps its own error.
+    try std.testing.expectEqual(error.OutputReaderGone, signInFailure(&watch, error.OutputReaderGone));
+}
+
 test "a deps writer still writes its stream when the stream it is quiet after failed with a broken pipe" {
     var recorder: StderrRecorder = .{};
     var out_buffer: [64]u8 = undefined;
@@ -4283,6 +5065,30 @@ test "a deps writer still writes its stream when the stream it is quiet after fa
     try err.emit(message);
     try std.testing.expectEqual(message.len, recorder.bytes);
     try std.testing.expect(err.failure == null);
+}
+
+/// Keeps every byte written to it.
+const StderrCapture = struct {
+    out: std.Io.Writer.Allocating,
+
+    fn write(ctx: ?*anyopaque, bytes: []const u8) anyerror!void {
+        const self: *StderrCapture = @ptrCast(@alignCast(ctx.?));
+        try self.out.writer.writeAll(bytes);
+    }
+};
+
+fn loadHookSettingsDenied(_: Allocator, _: []const u8) anyerror!config_runtime.DetailedSettings {
+    return error.AccessDenied;
+}
+
+test "fx hook says in words why it could not read the settings" {
+    var capture: StderrCapture = .{ .out = .init(std.testing.allocator) };
+    defer capture.out.deinit();
+    const deps: RunDeps = .{ .stderr_ctx = &capture, .write_stderr = StderrCapture.write, .load_hook_settings = loadHookSettingsDenied };
+    const rest = [_][:0]const u8{"list"};
+    const result = try runTopLevelHook(std.testing.allocator, &rest, undefined, deps);
+    try std.testing.expect(result == .handled_failure);
+    try std.testing.expectEqualStrings("fx hook: could not read settings: access was denied\n", capture.out.written());
 }
 
 test "a deps writer whose terminal hung up keeps the hang-up for its caller" {
@@ -4361,6 +5167,21 @@ test "a stderr deps writer whose quiet_after partner hung up reports the hang-up
     try std.testing.expect(DepsWriter.hungUpProbe(&err));
 }
 
+test "a stderr deps writer that went quiet because the stdout watch saw a hang-up reports the hang-up to its caller" {
+    var recorder: StderrRecorder = .{};
+    var err_buffer: [64]u8 = undefined;
+    var err: DepsWriter = .init(.{ .stderr_ctx = &recorder, .write_stderr = StderrRecorder.write }, .stderr, &err_buffer);
+    // The test runner's stdout is a pipe, never a terminal that hung up.
+    var watch: StdoutHangupWatch = .{};
+    err.quiet_after_watch = &watch;
+    try std.testing.expect(!DepsWriter.hungUpProbe(&err));
+
+    watch.hung_up.store(true, .seq_cst);
+    try err.emit("fx mod: something went wrong\n");
+    try std.testing.expectEqual(@as(usize, 0), recorder.bytes);
+    try std.testing.expect(DepsWriter.hungUpProbe(&err));
+}
+
 test "a stderr deps writer whose partner broke with a broken pipe does not report a hang-up" {
     var recorder: StderrRecorder = .{};
     var out_buffer: [64]u8 = undefined;
@@ -4372,6 +5193,29 @@ test "a stderr deps writer whose partner broke with a broken pipe does not repor
 
     try std.testing.expectError(error.WriteFailed, out.emit("listing"));
     try std.testing.expect(!DepsWriter.hungUpProbe(&err));
+}
+
+fn stdioHungUpAlways() bool {
+    return true;
+}
+
+fn stdioHungUpNever() bool {
+    return false;
+}
+
+test "runModVerbs's hang-up probe asks the active check, so no write has to fail first" {
+    var out_buffer: [64]u8 = undefined;
+    var err_buffer: [64]u8 = undefined;
+    var out: DepsWriter = .init(.{}, .stdout, &out_buffer);
+    var err: DepsWriter = .init(.{}, .stderr, &err_buffer);
+    err.quiet_after = &out;
+
+    var open: ModVerbsHangUp = .{ .err = &err, .deps = .{ .stdio_hung_up = stdioHungUpNever } };
+    try std.testing.expect(!ModVerbsHangUp.check(&open));
+    var gone: ModVerbsHangUp = .{ .err = &err, .deps = .{ .stdio_hung_up = stdioHungUpAlways } };
+    try std.testing.expect(ModVerbsHangUp.check(&gone));
+    try std.testing.expect(!err.hungUp());
+    try std.testing.expect(!out.hungUp());
 }
 
 const McpCliAuthorization = struct {
@@ -4458,7 +5302,7 @@ fn writeUsageOrJsonError(
 /// absent.
 fn parsedOptions(kind: TopLevelKind) ?command_specs.PackedOptionList {
     return switch (kind) {
-        .status, .models, .permissions, .credits => builtin_commands.json_only_options,
+        .status, .models, .permissions, .credits, .theme => builtin_commands.json_only_options,
         .doctor => builtin_commands.doctor_options,
         .slack => command_specs.packed_slack_options,
         .sessions => builtin_commands.sessions_options,
@@ -4490,12 +5334,7 @@ fn writeFlagFailure(alloc: Allocator, deps: RunDeps, kind: TopLevelKind, args: a
 /// Null when the flags are fine. The caller frees the result.
 fn flagProblem(alloc: Allocator, kind: TopLevelKind, args: anytype) !?[]u8 {
     const docs = parsedOptions(kind) orelse return null;
-    // `fx session` and `fx config` read operands that may start with a dash,
-    // such as an ID or `-5`; report what their parsers hit.
-    const parser: cli_flags.Parser = switch (kind) {
-        .session, .config => .initDashOperands(docs, args),
-        else => .init(docs, args),
-    };
+    const parser = commandParser(kind, docs, args);
     var writer: std.Io.Writer.Allocating = .init(alloc);
     defer writer.deinit();
     if (cli_flags.failureOf(parser)) |failure| {
@@ -4608,10 +5447,17 @@ fn writeWorkspaceIndeterminateError(
 
 fn argsContainJson(kind: TopLevelKind, args: []const [:0]const u8) bool {
     const docs = parsedOptions(kind) orelse return false;
-    return cli_flags.hasJsonFlag(switch (kind) {
-        .session, .config => .initDashOperands(docs, args),
+    return cli_flags.hasJsonFlag(commandParser(kind, docs, args));
+}
+
+/// The parser a command reads its words with, so a usage error reports what
+/// that parser hit. `fx session`, `fx config`, and `fx theme` take operands
+/// that may start with a dash, such as an ID, `-5`, or a theme named `-dark`.
+fn commandParser(kind: TopLevelKind, docs: command_specs.PackedOptionList, args: []const [:0]const u8) cli_flags.Parser {
+    return switch (kind) {
+        .session, .config, .theme => .initDashOperands(docs, args),
         else => .init(docs, args),
-    });
+    };
 }
 
 test "argsContainJson uses cli_flags and skips flag values and operands after --" {
@@ -4717,6 +5563,9 @@ fn modelDetails(
 /// could not make is named as one. The caller owns the text.
 fn modelListFailureMessage(alloc: Allocator, failure: model_catalog.Failure, provider: model_provider.ProviderId) Allocator.Error![]u8 {
     if (failure.category == .transport) {
+        if (provider == .gateway) if (gateway_endpoint.baseUrl()) |base| if (gateway_endpoint.unreachableText(base)) |text| {
+            return alloc.print("could not list models: {s}", .{text});
+        };
         return alloc.print(
             "could not list models: couldn't connect to {s}; check your network connection or firewall",
             .{model_catalog.serviceName(provider)},
@@ -4801,14 +5650,14 @@ fn writeSessionList(
     page: session_store.SessionListPage,
     opts: SessionListOptions,
 ) !RunResult {
+    var next_cursor_buf: [session_store.list_cursor_max_bytes]u8 = undefined;
     const next_cursor = if (page.has_more and page.summaries.items.len > 0)
-        try formatSessionListCursor(
-            alloc,
-            page.summaries.items[page.summaries.items.len - 1],
-        )
+        try session_store.formatListCursor(&next_cursor_buf, .{
+            .updated_at_ms = page.summaries.items[page.summaries.items.len - 1].updated_at_ms,
+            .id = page.summaries.items[page.summaries.items.len - 1].id,
+        })
     else
         null;
-    defer if (next_cursor) |cursor| alloc.free(cursor);
 
     const text = try (output_contracts.SessionListSnapshot{
         .sessions = page.summaries.items,
@@ -5299,7 +6148,7 @@ fn writeLookupFailure(
             try writeStderr(deps, "fx session: no saved sessions for this workspace\n");
         },
         error.NoReadableSessions => {
-            try writeStderr(deps, "fx session: saved sessions are unreadable; run `fx doctor` for recovery guidance\n");
+            try writeStderr(deps, "fx session: saved sessions are unreadable; run `" ++ doctor_areas.Area.command(.sessions) ++ "` for recovery guidance\n");
         },
         error.SessionNotFound => {
             try writeStderr(deps, "fx session: record not found\n");
@@ -5307,7 +6156,7 @@ fn writeLookupFailure(
         error.InvalidSessionFormat => {
             try writeStderr(
                 deps,
-                "fx session: record is corrupt; run `fx doctor` for recovery guidance\n",
+                "fx session: record is corrupt; run `" ++ doctor_areas.Area.command(.sessions) ++ "` for recovery guidance\n",
             );
         },
         error.UnsupportedSessionSchema => {
@@ -5370,7 +6219,7 @@ fn writeSessionDetailFailure(
 ) !void {
     const message = switch (err) {
         error.InvalidSessionFormat => if (reason.len > 0) try alloc.print(
-            "session {s} can't be read: {s}; run `fx doctor`",
+            "session {s} can't be read: {s}; run `" ++ doctor_areas.Area.command(.sessions) ++ "`",
             .{ session_id, reason },
         ) else try alloc.print(
             "session {s} is corrupt; run `fx session recover {s}`",
@@ -5424,9 +6273,12 @@ fn commandFailureMessage(err: anyerror) ?[]const u8 {
         error.InvalidSessionMigrationArgs,
         error.InvalidSessionRecoveryArgs,
         error.InvalidSessionForkArgs,
+        error.InvalidSessionInfoArgs,
+        error.InvalidSessionStatusArgs,
         error.InvalidResumeArgs,
         error.InvalidUpgradeArgs,
         error.InvalidConfigArgs,
+        error.InvalidThemeArgs,
         error.InvalidSlackArguments,
         => "invalid arguments",
         error.UnknownConfigSetting => "unknown setting",
@@ -5441,9 +6293,9 @@ const not_in_fx_session_message = "FX_SESSION_ID is not set, so this command doe
 fn lookupFailureMessage(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.NoSavedSessions => "no saved sessions for this workspace",
-        error.NoReadableSessions => "saved sessions are unreadable; run `fx doctor` for recovery guidance",
+        error.NoReadableSessions => "saved sessions are unreadable; run `" ++ doctor_areas.Area.command(.sessions) ++ "` for recovery guidance",
         error.SessionNotFound => "record not found",
-        error.InvalidSessionFormat => "record is corrupt; run `fx doctor` for recovery guidance",
+        error.InvalidSessionFormat => "record is corrupt; run `" ++ doctor_areas.Area.command(.sessions) ++ "` for recovery guidance",
         error.UnsupportedSessionSchema => "record uses an unsupported session version",
         error.InvalidSessionId => "invalid session id",
         error.NotInFxSession => not_in_fx_session_message,
@@ -5465,14 +6317,14 @@ test "session detail failure names an older fx's damaged file and points at doct
     defer text.deinit();
     try writeSessionDetailFailure(std.testing.allocator, text.deps(), "old-session", error.InvalidSessionFormat, "events.jsonl can't be read (AccessDenied)", .text);
     try std.testing.expectEqualStrings(
-        "fx session: session old-session can't be read: events.jsonl can't be read (AccessDenied); run `fx doctor`\n",
+        "fx session: session old-session can't be read: events.jsonl can't be read (AccessDenied); run `fx doctor sessions`\n",
         text.stderr.written(),
     );
     var json = CaptureOutput.init(std.testing.allocator);
     defer json.deinit();
     try writeSessionDetailFailure(std.testing.allocator, json.deps(), "old-session", error.InvalidSessionFormat, "events.jsonl can't be read (AccessDenied)", .json);
     try std.testing.expect(std.mem.find(u8, json.stdout.written(), "\"code\":\"InvalidSessionFormat\"") != null);
-    try std.testing.expect(std.mem.find(u8, json.stdout.written(), "run `fx doctor`") != null);
+    try std.testing.expect(std.mem.find(u8, json.stdout.written(), "run `fx doctor sessions`") != null);
 }
 
 test "session detail failure shows a v1 file name's escape bytes as text and keeps them in JSON (R4.6)" {
@@ -5481,7 +6333,7 @@ test "session detail failure shows a v1 file name's escape bytes as text and kee
     defer text.deinit();
     try writeSessionDetailFailure(std.testing.allocator, text.deps(), "old-session", error.InvalidSessionFormat, reason, .text);
     try std.testing.expectEqualStrings(
-        "fx session: session old-session can't be read: images/bad\\x1b[31m\\x1b]999;owned\\x07img \u{1f469}\u{200d}\u{1f4bb}\\x0a.png can't be read (DurablePathUnsafe); run `fx doctor`\n",
+        "fx session: session old-session can't be read: images/bad\\x1b[31m\\x1b]999;owned\\x07img \u{1f469}\u{200d}\u{1f4bb}\\x0a.png can't be read (DurablePathUnsafe); run `fx doctor sessions`\n",
         text.stderr.written(),
     );
 
@@ -5710,13 +6562,20 @@ fn globalLaunchErrorMessage(err: anyerror) ?[]const u8 {
         error.MissingProfileValue => "--profile requires a profile name",
         error.InvalidProfileName => "--profile names use lowercase letters, digits, '-', or '_'",
         error.InvalidInstancesValue => "--instances takes a whole number of at least 1",
+        error.MissingControlDirValue => "--control-dir requires a directory path",
+        error.MissingControlKeyFd => "--control-dir requires --control-key-fd <n>, the fd fx reads its signing key from",
+        error.MissingControlDirForKey => "--control-key-fd applies only with --control-dir",
+        error.InvalidControlKeyFdValue => "--control-key-fd takes a file descriptor number of at least 3",
         error.InvalidEffortValue => "--effort value is not a valid reasoning effort",
-        error.InvalidProviderValue => "--provider accepts " ++ provider_catalog.provider_name_list ++ ", or a configured provider name",
-        error.InvalidProviderOrderValue => "--provider-order accepts comma-separated provider slugs (letters, digits, '-')",
-        error.InvalidPermissionModeValue => "--permission-mode accepts ask, auto, or full-access",
-        error.InvalidToolPlacementOverride => "--tool-placement takes <tool>=toolbox or <tool>=direct",
+        error.InvalidProviderValue => agent_run_flags.valueRule(.provider),
+        error.InvalidProviderOrderValue => agent_run_flags.valueRule(.provider_order),
+        error.InvalidPermissionModeValue => agent_run_flags.valueRule(.permission_mode),
+        error.InvalidToolPlacementOverride => "--tool-placement takes <tool>=always or <tool>=on_demand",
         error.UnknownToolPlacementTool => "--tool-placement names a built-in tool that can move: " ++ config_runtime.tool_placement.movable_list,
-        error.InvalidToolPlacementValue => "--tool-placement puts a tool in toolbox or direct",
+        error.InvalidToolPlacementValue => "--tool-placement takes always or on_demand after the tool's name",
+        error.UnknownContextLimit => "--context-limit names one of these limits: " ++ config_runtime.context_limits.name_list,
+        error.InvalidContextLimitOverride => "--context-limit takes <limit>=<bytes> or <limit>=off",
+        error.InvalidContextLimitValue => "--context-limit takes a whole number of bytes or off after its limit's name",
         else => null,
     };
 }
@@ -5794,6 +6653,31 @@ fn runConfigSchema(alloc: Allocator, deps: RunDeps, opts: cli_config.Options) !R
     try settings_schema.write(&out.writer, if (opts.project) .project else .profile);
     try writeStdout(deps, out.written());
     return .handled_success;
+}
+
+fn runTheme(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_theme.Options) !RunResult {
+    if (opts.verb == .schema) {
+        // The schema reads no setting, so a profile fx can't read does not
+        // stop it, as fx config schema does not.
+        var schema_arena: std.heap.ArenaAllocator = .init(alloc);
+        defer schema_arena.deinit();
+        const schema = try cli_theme.render(schema_arena.allocator(), opts, null, .global);
+        try writeStdout(deps, schema.text);
+        return .handled_success;
+    }
+    var startup = deps.load_startup_state_without_credentials(alloc, cfg.default_model, cfg.default_agent_step_limit) catch |err| {
+        try writeCommandFailure(alloc, deps, "theme", err, opts.format);
+        return .handled_failure;
+    };
+    defer startup.deinit(alloc);
+    try writeConfigDiagnostics(alloc, deps, startup.config_diagnostics);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    // The merge that picked the value says where it is set.
+    const setting_origin: cli_theme.SettingOrigin = if (startup.theme_setting_source == .user_workspace) .workspace else .global;
+    const output = try cli_theme.render(arena_state.allocator(), opts, startup.theme, setting_origin);
+    try writeFormattedOutput(deps, output.text, opts.format);
+    return if (output.failed) .handled_failure else .handled_success;
 }
 
 fn runConfig(alloc: Allocator, cfg: Config, deps: RunDeps, opts: cli_config.Options) !RunResult {
@@ -5885,7 +6769,7 @@ fn resolvedConfigEntries(
     state.model_source = detailed.model_source orelse .compiled_default;
     try startup_state.resolveSettings(alloc, &state, &detailed);
     const selection = try config_runtime.selectProviderModel(cfg.default_model, &detailed.settings, null, config_runtime.modelEnvOverride());
-    const entries = try cli_config.effectiveEntries(arena, &state, selection.provider, set);
+    const entries = try cli_config.effectiveEntries(arena, &state, selection.provider, set, .of(&detailed));
     // Values borrow from `state`, which is freed on return.
     for (entries) |*entry| entry.value = try dupeJsonValue(arena, entry.value);
     return entries;
@@ -5908,35 +6792,40 @@ const workspace_write_message = "preferences apply to every workspace, so set an
 
 /// Saves what `fx config set` or `fx config unset` asks for to the profile's
 /// top level and prints one line naming the key, the value, and the file.
-fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options) !RunResult {
+/// `command` is the group the person typed, `config` or `theme` for
+/// `fx theme set`, and names it in each message.
+fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options, comptime command: []const u8) !RunResult {
+    const message_line = "fx " ++ command ++ ": {s}\n";
     var problem: cli_config.WriteProblem = .none;
     const planned = cli_config.change(opts, &problem) catch |err| {
-        const message = try cli_config.formatWriteProblem(alloc, opts.key.?, opts.value, problem, "fx config");
+        const message = try cli_config.formatWriteProblem(alloc, opts.key.?, opts.value, problem, "fx " ++ command);
         defer alloc.free(message);
         if (opts.format == .json) {
-            try writeJsonCommandFailure(alloc, deps, "config", err, message);
+            try writeJsonCommandFailure(alloc, deps, command, err, message);
         } else {
-            try writeStderrLine(alloc, deps, "fx config: {s}\n", message);
+            try writeStderrLine(alloc, deps, message_line, message);
         }
         return usage_failure;
     };
     if (try cli_config.checkThemeValue(alloc, planned.patch)) |message| {
         defer alloc.free(message);
         if (opts.format == .json) {
-            try writeJsonCommandFailure(alloc, deps, "config", error.InvalidConfigValue, message);
+            try writeJsonCommandFailure(alloc, deps, command, error.InvalidConfigValue, message);
         } else {
-            try writeStderrLine(alloc, deps, "fx config: {s}\n", message);
+            try writeStderrLine(alloc, deps, message_line, message);
         }
         return usage_failure;
     }
 
-    var outcome = config_runtime.setUserPreferences(alloc, planned.patch) catch |err| {
+    var patch = planned.patch;
+    patch.from_fx_config = true;
+    var outcome = config_runtime.setUserPreferences(alloc, patch) catch |err| {
         const message = try alloc.print("failed to save {s}/settings.json: {s}", .{ profile_paths.displayRoot(), cli_config.saveFailureReason(err) });
         defer alloc.free(message);
         if (opts.format == .json) {
-            try writeJsonCommandFailure(alloc, deps, "config", err, message);
+            try writeJsonCommandFailure(alloc, deps, command, err, message);
         } else {
-            try writeStderrLine(alloc, deps, "fx config: {s}\n", message);
+            try writeStderrLine(alloc, deps, message_line, message);
         }
         return .handled_failure;
     };
@@ -5951,6 +6840,17 @@ fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options) !Ru
     const text = try snapshot.render(alloc, opts.format);
     defer alloc.free(text);
     try writeFormattedOutput(deps, text, opts.format);
+    if (try cli_config.themeWarning(alloc, planned.patch)) |warning| {
+        defer alloc.free(warning);
+        try writeStderrLine(alloc, deps, message_line, warning);
+    }
+    const older = cli_config.olderWordOf(opts.key.?, opts.value);
+    if (older.count() > 0) {
+        var warning: std.Io.Writer.Allocating = .init(alloc);
+        defer warning.deinit();
+        try config_runtime.tool_placement.writeCommandLineWarning(&warning.writer, older, command_specs.old_spelling_removal);
+        try writeStderrLine(alloc, deps, message_line, warning.written());
+    }
     return .handled_success;
 }
 
@@ -5979,22 +6879,93 @@ const DoctorOptions = struct {
     format: output_contracts.OutputFormat = .text,
     fix: bool = false,
     deep: bool = false,
+    /// Never empty: a run that names no area is a usage error.
+    areas: doctor_areas.Selection = .empty,
 };
-const DoctorFlag = enum { json, fix, deep };
+const DoctorFlag = enum { json, all, fix, deep };
 const doctor_flag_ids = cli_flags.idTable(DoctorFlag, builtin_commands.doctor_options);
 
-fn parseDoctorArgs(args: []const [:0]const u8) !DoctorOptions {
+/// Why a `fx doctor` command line names nothing doctor can check.
+const DoctorAreaProblem = union(enum) {
+    /// No area and no `--all`.
+    missing,
+    /// A word that names no area; it borrows from the arguments.
+    unknown: []const u8,
+};
+
+const DoctorArgs = union(enum) {
+    run: DoctorOptions,
+    area_problem: DoctorAreaProblem,
+};
+
+/// The usage error for a doctor command line that names no area doctor
+/// knows: on stderr, or as JSON on stdout with `--json`. It checks nothing.
+fn writeDoctorAreaProblem(alloc: Allocator, deps: RunDeps, problem: DoctorAreaProblem, json: bool) !void {
+    var usage_error: output_contracts.DoctorAreaUsageSnapshot = .{};
+    switch (problem) {
+        .missing => {},
+        .unknown => |word| {
+            usage_error.unknown = word;
+            var nearest: cli_flags.Nearest = .{ .word = word };
+            for (std.enums.values(doctor_areas.Area)) |area| nearest.offer(@tagName(area));
+            if (nearest.best) |best| usage_error.suggestion = doctor_areas.Area.parse(best);
+        },
+    }
+    if (json) {
+        const text = try usage_error.renderJson(alloc);
+        defer alloc.free(text);
+        return writeJsonLine(deps, text);
+    }
+    const text = try usage_error.renderText(alloc);
+    defer alloc.free(text);
+    try writeStderr(deps, text);
+}
+
+/// `--fix` and `--deep` change only the session check, so either one checks
+/// sessions when no area names them.
+fn parseDoctorArgs(args: []const [:0]const u8) error{InvalidLocalSurfaceArgs}!DoctorArgs {
     var options = DoctorOptions{};
+    var all = false;
+    var unknown: ?[]const u8 = null;
     var parser: cli_flags.Parser = .init(builtin_commands.doctor_options, args);
     while (parser.next() catch return error.InvalidLocalSurfaceArgs) |item| switch (item) {
-        .positional => return error.InvalidLocalSurfaceArgs,
+        .positional => |word| if (doctor_areas.Area.parse(word)) |area| options.areas.insert(area) else if (unknown == null) {
+            unknown = word;
+        },
         .option => |match| switch (doctor_flag_ids[match.index].?) {
             .json => options.format = .json,
+            .all => all = true,
             .fix => options.fix = true,
             .deep => options.deep = true,
         },
     };
-    return options;
+    if (unknown) |word| return .{ .area_problem = .{ .unknown = word } };
+    if (all) options.areas = .full;
+    if (options.fix or options.deep) options.areas.insert(.sessions);
+    if (options.areas.count() == 0) return .{ .area_problem = .missing };
+    return .{ .run = options };
+}
+
+test "doctor checks only the areas named, every area with --all, and sessions for --fix and --deep" {
+    const Case = struct { args: []const [:0]const u8, areas: []const doctor_areas.Area };
+    const cases = [_]Case{
+        .{ .args = &.{"mcp"}, .areas = &.{.mcp} },
+        .{ .args = &.{ "themes", "--json", "mcp", "mcp" }, .areas = &.{ .mcp, .themes } },
+        .{ .args = &.{"--deep"}, .areas = &.{.sessions} },
+        .{ .args = &.{ "git", "--fix" }, .areas = &.{ .sessions, .git } },
+        .{ .args = &.{ "--all", "mcp" }, .areas = std.enums.values(doctor_areas.Area) },
+    };
+    for (cases) |case| {
+        const parsed = try parseDoctorArgs(case.args);
+        var expected: doctor_areas.Selection = .empty;
+        for (case.areas) |area| expected.insert(area);
+        try std.testing.expect(parsed.run.areas.eql(expected));
+    }
+    try std.testing.expectEqual(DoctorAreaProblem.missing, (try parseDoctorArgs(&.{})).area_problem);
+    try std.testing.expectEqual(DoctorAreaProblem.missing, (try parseDoctorArgs(&.{"--json"})).area_problem);
+    // An unknown word wins over --all, so a typo is never checked as everything.
+    try std.testing.expectEqualStrings("mpc", (try parseDoctorArgs(&.{ "--all", "mpc", "auht" })).area_problem.unknown);
+    try std.testing.expectError(error.InvalidLocalSurfaceArgs, parseDoctorArgs(&.{ "mcp", "--bogus" }));
 }
 
 /// The network and process checks `fx doctor` started, until `wait` stops
@@ -6020,17 +6991,19 @@ const DoctorProbes = struct {
     /// `GoneIsQuiet`).
     hangup_watch: *StdoutHangupWatch,
 
-    /// Starts the provider, MCP server, and gh checks. Whatever it started
-    /// before an error is still in `self`, for `wait` to stop.
-    fn start(self: *DoctorProbes, cfg: Config, deps: RunDeps, snapshot: *const doctor_runtime.Snapshot, workspace_root: []const u8) !void {
+    /// Starts the provider, MCP server, and gh checks of the areas in
+    /// `areas`, and no other. Whatever it started before an error is still in
+    /// `self`, for `wait` to stop.
+    fn start(self: *DoctorProbes, cfg: Config, deps: RunDeps, snapshot: *const doctor_runtime.Snapshot, workspace_root: []const u8, areas: doctor_areas.Selection) !void {
         const probe_alloc = std.heap.c_allocator;
         // An expired login is reported as it is: doctor never refreshes it. A
         // configured provider's model list comes from its settings, with no
         // request, so asking it would confirm nothing.
-        if (snapshot.auth.missingHelp(.cli) == null and !snapshot.auth.expired and snapshot.model.len > 0 and snapshot.provider != .configured) {
+        if (areas.contains(.auth) and snapshot.auth.missingHelp(.cli) == null and !snapshot.auth.expired and snapshot.model.len > 0 and snapshot.provider != .configured) {
             try self.startCatalog(cfg, deps, snapshot.model);
         }
-        if (cfg.load_mcp_host) |load| {
+        const load_mcp_host = if (areas.contains(.mcp)) cfg.load_mcp_host else null;
+        if (load_mcp_host) |load| {
             // A config doctor cannot load is already a check of its own.
             const doctor_host = load(probe_alloc, workspace_root, cfg.tool_set.registry, .{}) catch |err| blk: {
                 debug_trace.logf("doctor", "MCP server checks skipped: host failed to load err={s}", .{@errorName(err)});
@@ -6047,7 +7020,7 @@ const DoctorProbes = struct {
         // gh matters only to fx pr and fx issue, which need a repository; outside
         // one, doctor does not run it, so gh writes nothing on its behalf. Unit
         // tests run inside this repository and must not reach GitHub.
-        if (snapshot.in_git_repository and !builtin.is_test) {
+        if (areas.contains(.git) and snapshot.in_git_repository and !builtin.is_test) {
             self.gh = try doctor_probes.startGh(probe_alloc, &self.waiters, &self.processes, &self.hangup_watch.hung_up);
         }
     }
@@ -6061,14 +7034,14 @@ const DoctorProbes = struct {
             deps.load_catalog_startup_state_with_auth_mode(probe_alloc, cfg.secret_store, cfg.default_model, cfg.default_agent_step_limit, cfg.auth_mode, null, null)
         else
             deps.load_startup_state(probe_alloc, sign_in_transport.provider(), cfg.secret_store, cfg.default_model, cfg.default_agent_step_limit)) catch |err| {
-            if (self.hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
+            if (self.hangup_watch.hungUp()) return error.TerminalHungUp;
             // Startup itself refuses this setup, and the config check says why.
             debug_trace.logf("doctor", "provider check skipped: startup state failed err={s}", .{@errorName(err)});
             return;
         };
         // The terminal hung up while a sign-in refresh waited: doctor starts
         // no check.
-        if (self.hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
+        if (self.hangup_watch.hungUp()) return error.TerminalHungUp;
         var available = cfg.provider_set;
         available.definitions = startup.configured_providers.definitions;
         const catalog = available.select(startup.provider).cli_model_catalog orelse return;
@@ -6169,42 +7142,97 @@ fn failIfLoginTerminalHungUp() error{TerminalHungUp}!void {
 /// not confirm them (`pending_revocation`). A refused retry keeps them for the
 /// next one and prints nothing: the logout that kept them already warned.
 /// Sign-outs fx dropped before it could revoke them get one stderr line.
-fn retryKeptSignOuts(alloc: Allocator, cfg: Config, deps: RunDeps, provider: model_provider.ProviderId) void {
-    const transport = cfg.gateway_provider.oauth_transport;
-    switch (provider) {
-        .codex => {
-            const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.codex_kept };
-            writeDroppedKeptSignOuts(alloc, deps, "Codex", chatgpt_oauth.retryKeptSignOuts(alloc, transport, wait_line.notice()));
-        },
-        .grok => {
-            const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.grok_kept };
-            writeDroppedKeptSignOuts(alloc, deps, "Grok", grok_oauth.retryKeptSignOuts(alloc, transport, wait_line.notice()));
-        },
-        .google => {
-            const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.google_kept };
-            writeDroppedKeptSignOuts(alloc, deps, "Google", google_oauth.retryKeptSignOuts(alloc, transport, wait_line.notice()));
-        },
-        .gateway => {
-            const wait_line: LogoutWaitLine = .{ .deps = deps, .text = LogoutWaitLine.fx_login_kept };
-            writeDroppedKeptSignOuts(alloc, deps, "Vercel", login_flow.retryKeptSignOuts(alloc, transport, wait_line.notice()));
-        },
-        else => {},
-    }
+/// `hangup_watch` stops the revocation in flight when the terminal hangs up;
+/// it stays kept, and fx exits quietly (`tests/tla/cli_hangup/CliHangup.tla`
+/// `GoneIsQuiet`).
+fn retryKeptSignOuts(
+    alloc: Allocator,
+    cfg: Config,
+    deps: RunDeps,
+    hangup_watch: *StdoutHangupWatch,
+    provider: model_provider.ProviderId,
+) error{TerminalHungUp}!void {
+    const Retry = *const fn (Allocator, oauth_transport.Provider, ?oauth.BeforeRevocation) pending_revocation.RetryOutcome;
+    const source: pending_revocation.Source, const label: []const u8, const wait_text: []const u8, const retry: Retry = switch (provider) {
+        .codex => .{ .codex, "Codex", LogoutWaitLine.codex_kept, chatgpt_oauth.retryKeptSignOuts },
+        .grok => .{ .grok, "Grok", LogoutWaitLine.grok_kept, grok_oauth.retryKeptSignOuts },
+        .google => .{ .google, "Google", LogoutWaitLine.google_kept, google_oauth.retryKeptSignOuts },
+        .gateway => .{ .fx_login, "Vercel", LogoutWaitLine.fx_login_kept, login_flow.retryKeptSignOuts },
+        .configured => return,
+    };
+    var transport = hangup_watch.signInTransport(cfg.gateway_provider.oauth_transport);
+    const wait_line: LogoutWaitLine = .{ .deps = deps, .text = wait_text };
+    const outcome = retry(alloc, transport.provider(), wait_line.notice());
+    writeDroppedKeptSignOuts(alloc, deps, hangup_watch, label, outcome.dropped) catch |err| {
+        // Nobody heard of the dropped count, so it stays in the record for
+        // the next retry to tell. Only a hang-up, of stdout or of stderr,
+        // ends fx quietly; a line that failed on a live terminal, such as on
+        // a full disk, leaves the command to go on and end as it would.
+        pending_revocation.endDropped(alloc, source, outcome, .not_told);
+        if (err == error.TerminalHungUp or hangup_watch.hungUp()) return error.TerminalHungUp;
+        return;
+    };
+    pending_revocation.endDropped(alloc, source, outcome, .told);
+}
+
+/// `retryKeptSignOuts` for a command that runs no watch of its own: stdout is
+/// watched only while the retry waits.
+fn retryKeptSignOutsWatched(alloc: Allocator, cfg: Config, deps: RunDeps, provider: model_provider.ProviderId) error{TerminalHungUp}!void {
+    var hangup_watch: StdoutHangupWatch = .{};
+    hangup_watch.start();
+    defer hangup_watch.stop();
+    try retryKeptSignOuts(alloc, cfg, deps, &hangup_watch, provider);
 }
 
 /// Tells the person on stderr how many of `provider`'s kept sign-outs fx
-/// dropped before it could revoke them, when the retry reports any.
-fn writeDroppedKeptSignOuts(alloc: Allocator, deps: RunDeps, provider: []const u8, outcome: pending_revocation.RetryOutcome) void {
-    if (outcome.dropped == 0) return;
-    const notice: pending_revocation.DroppedNotice = .{ .count = outcome.dropped, .provider = provider };
+/// dropped before it could revoke them, when the retry reports any. Fails with
+/// `error.TerminalHungUp` when stdout's terminal hung up or stderr's did as the
+/// line was written, and with `error.NotTold` when the line could not be made
+/// or written otherwise: either way nobody heard of them, and the caller puts
+/// the count back, and ends quietly on a hang-up
+/// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+fn writeDroppedKeptSignOuts(alloc: Allocator, deps: RunDeps, hangup_watch: *StdoutHangupWatch, provider: []const u8, dropped: u32) error{ NotTold, TerminalHungUp }!void {
+    if (hangup_watch.hungUp()) return error.TerminalHungUp;
+    if (dropped == 0) return;
+    const notice: pending_revocation.DroppedNotice = .{ .count = dropped, .provider = provider };
     const line = alloc.print("fx: {f}\n", .{notice}) catch |err| {
-        debug_trace.logf("auth", "dropped kept sign-outs not reported provider={s} count={d} err={s}", .{ provider, outcome.dropped, @errorName(err) });
-        return;
+        debug_trace.logf("auth", "dropped kept sign-outs not reported, kept for the next retry provider={s} count={d} err={s}", .{ provider, dropped, @errorName(err) });
+        return error.NotTold;
     };
     defer alloc.free(line);
     writeStderr(deps, line) catch |err| {
-        debug_trace.logf("auth", "dropped kept sign-outs not reported provider={s} count={d} err={s}", .{ provider, outcome.dropped, @errorName(err) });
+        debug_trace.logf("auth", "dropped kept sign-outs not reported, kept for the next retry provider={s} count={d} err={s}", .{ provider, dropped, @errorName(err) });
+        if (err == error.TerminalHungUp) return error.TerminalHungUp;
+        return error.NotTold;
     };
+}
+
+test "the dropped kept sign-outs are told on a working terminal, and kept back when they cannot be" {
+    const alloc = std.testing.allocator;
+    // The test runner's stdout is a pipe, never a terminal that hung up.
+    var live: StdoutHangupWatch = .{};
+    var recorder: StderrRecorder = .{};
+    const working: RunDeps = .{ .stderr_ctx = &recorder, .write_stderr = StderrRecorder.write };
+    try writeDroppedKeptSignOuts(alloc, working, &live, "Codex", 2);
+    const line = "fx: 2 earlier Codex sign-outs were dropped before fx could revoke them; they may stay active until they expire.\n";
+    try std.testing.expectEqual(line.len, recorder.bytes);
+    // Nothing dropped: nothing to tell.
+    try writeDroppedKeptSignOuts(alloc, working, &live, "Codex", 0);
+    try std.testing.expectEqual(line.len, recorder.bytes);
+
+    // stderr's own terminal hung up, while stdout, such as a file, still works.
+    const hung_up_stderr: RunDeps = .{ .write_stderr = writeStdoutHungUp };
+    try std.testing.expectError(error.TerminalHungUp, writeDroppedKeptSignOuts(alloc, hung_up_stderr, &live, "Codex", 2));
+    // A stderr that fails without a hang-up, such as /dev/full.
+    const failing: RunDeps = .{ .write_stderr = writeStdoutBrokenPipe };
+    try std.testing.expectError(error.NotTold, writeDroppedKeptSignOuts(alloc, failing, &live, "Codex", 2));
+
+    // The watch saw the hang-up: nothing is written, even with nothing dropped.
+    var gone: StdoutHangupWatch = .{};
+    gone.hung_up.store(true, .seq_cst);
+    try std.testing.expectError(error.TerminalHungUp, writeDroppedKeptSignOuts(alloc, working, &gone, "Codex", 2));
+    try std.testing.expectError(error.TerminalHungUp, writeDroppedKeptSignOuts(alloc, working, &gone, "Codex", 0));
+    try std.testing.expectEqual(line.len, recorder.bytes);
 }
 
 /// Whether doctor's stderr is a terminal, for its wait notice.
@@ -6225,13 +7253,13 @@ fn mergeDoctorChecks(
     unconfirmed: *?[]u8,
 ) !void {
     var verified_auth = false;
-    for (probe_checks) |entry| verified_auth = verified_auth or std.mem.eql(u8, entry.name, "auth");
+    for (probe_checks) |entry| verified_auth = verified_auth or entry.name == .auth;
     for (local) |entry| {
-        if (std.mem.eql(u8, entry.name, "auth") and entry.status == .ok) {
+        if (entry.name == .auth and entry.status == .ok) {
             if (verified_auth) continue;
             if (provider_asked) {
                 unconfirmed.* = try alloc.print("{s}; the provider did not confirm it", .{entry.detail});
-                try out.append(alloc, .{ .name = entry.name, .status = .warn, .detail = unconfirmed.*.?, .fix = "run fx doctor again once the provider check passes" });
+                try out.append(alloc, .{ .name = entry.name, .status = .warn, .detail = unconfirmed.*.?, .fix = doctor_areas.Area.again(.auth) ++ " once the provider check passes" });
                 continue;
             }
         }
@@ -6240,8 +7268,60 @@ fn mergeDoctorChecks(
     try out.appendSlice(alloc, probe_checks);
 }
 
-/// `fx doctor`: the local checks, then the provider, MCP, and gh checks
-/// under one deadline (`doctor_probes.zig`). Exits 1 when a check fails.
+/// The lines doctor adds to its MCP area beside the ones its checks gave. Each
+/// one stands on its own, whatever other MCP lines the area has:
+/// - an MCP config fx could not read fails, unless the profile's own line
+///   already says it could not be loaded;
+/// - servers that are configured but that doctor did not check, as with no
+///   HOME or a config fx could not read, where fx starts no MCP server, are
+///   counted with the reason;
+/// - an area with no server, nothing unread, and no other line says that no
+///   server is configured.
+/// Each detail it prints is allocated in `details`.
+fn appendMcpAreaChecks(
+    alloc: Allocator,
+    details: Allocator,
+    checks: *std.ArrayList(doctor_runtime.Check),
+    inspection: *const mcp_health.LocalConfigInspection,
+    servers_checked: bool,
+) !void {
+    if (inspection.inspection_error) |reason| if (inspection.profile_diagnostic != .failed) {
+        try checks.append(alloc, .{
+            .name = .mcp_config,
+            .status = .fail,
+            .detail = try details.print("the MCP config could not be read: {f}", .{error_words.named(reason)}),
+            .fix = profile_paths.displayText("check that .mcp.json and ~/.fx/mcp.json can be read, then " ++ doctor_areas.Area.again(.mcp)),
+        });
+    };
+    const configured = inspection.snapshot.servers.len;
+    if (configured > 0 and !servers_checked) {
+        const Why = struct { reason: []const u8, fix: []const u8 };
+        const why: Why = if (io_mod.homeDir() == null)
+            .{ .reason = io_mod.no_home_dir_reason, .fix = "set HOME, then " ++ doctor_areas.Area.again(.mcp) }
+        else if (inspection.inspection_error != null)
+            .{ .reason = "the MCP config could not be read", .fix = "fix the MCP config, then " ++ doctor_areas.Area.again(.mcp) }
+        else
+            .{ .reason = "fx could not load them", .fix = "fx mcp list" };
+        try checks.append(alloc, .{
+            .name = .mcp,
+            .status = .warn,
+            .detail = try details.print("{d} MCP server{s} not checked: {s}", .{
+                configured,
+                if (configured == 1) " was" else "s were",
+                why.reason,
+            }),
+            .fix = why.fix,
+        });
+        return;
+    }
+    if (configured > 0 or inspection.inspection_error != null) return;
+    for (checks.items) |entry| if (entry.name.area() == .mcp) return;
+    try checks.append(alloc, .{ .name = .mcp_config, .status = .ok, .detail = "no MCP server is configured" });
+}
+
+/// `fx doctor <area>...`: the local checks of the areas named, then their
+/// provider, MCP, and gh checks under one deadline (`doctor_probes.zig`). An
+/// area the person did not name starts nothing. Exits 1 when a check fails.
 fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) !RunResult {
     const workspace_root = try io_mod.realpathAlloc(alloc, ".");
     defer alloc.free(workspace_root);
@@ -6256,6 +7336,16 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
     if (progress.erase) progress.line("checking fx setup...\n");
     var mcp_inspection = try cfg.inspect_mcp_local_config(alloc, workspace_root);
     defer mcp_inspection.deinit(alloc);
+    // A rule warning's advice names the configured servers; an MCP config fx can't read costs only that.
+    const mcp_servers: [][]u8 = if (cfg.mcp_server_names) |names| names(alloc, workspace_root) catch |err| blk: {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        debug_trace.logf("doctor", "MCP servers unread for rule warnings err={s}", .{@errorName(err)});
+        break :blk &.{};
+    } else &.{};
+    defer {
+        for (mcp_servers) |name| alloc.free(name);
+        if (mcp_servers.len > 0) alloc.free(mcp_servers);
+    }
     var snapshot = try doctor_runtime.collect(
         alloc,
         cfg.secret_store,
@@ -6268,6 +7358,9 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
             .channel = cfg.build_channel.label(),
             .skill_root_policy = cfg.skill_root_policy,
             .summarize_hooks = deps.summarize_hooks,
+            .areas = opts.areas,
+            .tools = cfg.tool_set.registry,
+            .mcp_servers = mcp_servers,
         },
     );
     defer snapshot.deinit(alloc);
@@ -6278,7 +7371,7 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
     defer hangup_watch.stop();
     const deadline_ms = doctor_probes.deadlineMs();
     var probes: DoctorProbes = .{ .deadline = io_mod.milliTimestamp() + deadline_ms, .limit_ms = deadline_ms, .hangup_watch = &hangup_watch };
-    const started = probes.start(cfg, deps, &snapshot, workspace_root);
+    const started = probes.start(cfg, deps, &snapshot, workspace_root, opts.areas);
     probes.writeWaitNotice(alloc, &progress, snapshot.provider, deadline_ms) catch |err| {
         debug_trace.logf("doctor", "wait notice not written err={s}", .{@errorName(err)});
     };
@@ -6297,20 +7390,22 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
         .progress = .{ .context = &progress, .report = DoctorProgress.sessions },
         .limit_ms = if (opts.deep) null else deadline_ms,
     };
-    // Plain doctor checks the sessions while the network checks run, within
-    // their deadline. `--deep` has no limit, so it checks them after. After
-    // a hang-up or a signal, doctor checks and removes nothing.
-    const state_result: anyerror!void = if (opts.deep or DoctorSessionStop.halted(&stop)) {} else doctor_runtime.appendStateChecks(&state_checks, alloc, state_options);
+    // Doctor checks the sessions while the network checks run, within their
+    // deadline. `--deep` has no limit, so it checks them after. After a
+    // hang-up or a signal, doctor checks and removes nothing.
+    const check_sessions = opts.areas.contains(.sessions);
+    if (check_sessions) doctor_test_controls.holdBeforeSessionCheck();
+    const state_result: anyerror!void = if (!check_sessions or opts.deep or stop.haltedBeforeStart(&hangup_watch)) {} else doctor_runtime.appendStateChecks(&state_checks, alloc, state_options);
     // Runs on every path, so nothing doctor started outlives it.
     if (probes.wait()) |sig| doctor_probes.endBySignal(sig);
     // The terminal hung up: every check has stopped, and doctor exits
     // quietly with no report.
-    if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
+    if (hangup_watch.hungUp()) return error.TerminalHungUp;
     try started;
     try state_result;
     if (opts.deep) try doctor_runtime.appendStateChecks(&state_checks, alloc, state_options);
     // The terminal hung up during the `--deep` session check, which stopped.
-    if (hangup_watch.hung_up.load(.seq_cst)) return error.TerminalHungUp;
+    if (hangup_watch.hungUp()) return error.TerminalHungUp;
     hangup_watch.stop();
     progress.clear();
 
@@ -6332,12 +7427,18 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
     var unconfirmed: ?[]u8 = null;
     defer if (unconfirmed) |detail| alloc.free(detail);
     try mergeDoctorChecks(alloc, local.items, probe_checks.items, probes.catalog != null, &checks, &unconfirmed);
+    var mcp_details = std.heap.ArenaAllocator.init(alloc);
+    defer mcp_details.deinit();
+    if (opts.areas.contains(.mcp)) {
+        try appendMcpAreaChecks(alloc, mcp_details.allocator(), &checks, &mcp_inspection, probes.mcp_checked);
+    }
 
     var failed = false;
     for (checks.items) |entry| failed = failed or entry.status == .fail;
     var output_snapshot = doctorSnapshotFromRuntime(snapshot);
     output_snapshot.version = cfg.version;
     output_snapshot.checks = checks.items;
+    output_snapshot.areas = opts.areas;
     var mcp_view = localMcpView(&mcp_inspection);
     if (probes.mcp_checked) {
         mcp_view.connection_check = .checked;
@@ -6373,7 +7474,41 @@ const DoctorSessionStop = struct {
         const self: *DoctorSessionStop = @ptrCast(@alignCast(context));
         return doctor_probes.stopRequested() or self.hung_up.load(.seq_cst);
     }
+
+    /// `halted`, asked once before the session check starts. The watch looks
+    /// at stdout only every `StdoutHangupWatch.check_interval_ms`, so this
+    /// also looks itself: a hang-up the watch has not seen yet must not let
+    /// `fx doctor --fix` remove anything. The checks during the session check
+    /// read only the watch's flag, since they run once for each session, and
+    /// this look records the hang-up for them (`tests/e2e/cli.test.ts`, "fx
+    /// doctor --fix whose terminal closes just before its session check exits
+    /// 129 and removes nothing").
+    fn haltedBeforeStart(self: *DoctorSessionStop, hangup_watch: *StdoutHangupWatch) bool {
+        return halted(self) or hangup_watch.hungUp();
+    }
 };
+
+test "doctor starts no session check, so --fix removes nothing, once stdout hung up, before the watch looks again" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
+    var master: ?std.posix.fd_t = pty.master;
+    defer if (master) |fd| test_pty.closeTestFd(fd);
+    defer test_pty.closeTestFd(pty.slave);
+    // The watch never started, as when its last look came just before the hang-up.
+    var watch: StdoutHangupWatch = .{ .stdout = pty.slave };
+    var stop: DoctorSessionStop = .{ .deadline = null, .probes = null, .hung_up = &watch.hung_up };
+    try std.testing.expect(!stop.haltedBeforeStart(&watch));
+
+    test_pty.closeTestFd(pty.master);
+    master = null;
+    // The watch's flag has not caught up yet.
+    try std.testing.expect(!DoctorSessionStop.halted(&stop));
+    try std.testing.expect(stop.haltedBeforeStart(&watch));
+    // The look recorded the hang-up, so each per-session check stops too.
+    try std.testing.expect(DoctorSessionStop.halted(&stop));
+    try std.testing.expect(watch.cancel.load(.seq_cst));
+}
 
 /// What doctor is doing, on a terminal's stderr while it works: whole lines,
 /// then one line it rewrites in place. `clear` erases them all, so the
@@ -6516,7 +7651,8 @@ fn parseSessionListArgs(args: []const [:0]const u8) !SessionListOptions {
                 if (options.paging_flag == null) options.paging_flag = "--limit";
             },
             .cursor => {
-                options.continuation = try parseSessionListCursor(match.value.?);
+                options.continuation = session_store.parseListCursor(match.value.?) catch
+                    return error.InvalidLocalSurfaceArgs;
                 if (options.paging_flag == null) options.paging_flag = "--cursor";
             },
             .json => options.format = .json,
@@ -6573,38 +7709,6 @@ fn parseUsageArgs(args: []const [:0]const u8) !UsageOptions {
         },
     };
     return options;
-}
-
-fn parseSessionListCursor(raw: []const u8) !session_store.ResumableSessionContinuation {
-    if (raw.len == 0 or raw.len > 320) return error.InvalidLocalSurfaceArgs;
-    var fields = std.mem.splitScalar(u8, raw, ':');
-    if (!std.mem.eql(u8, fields.next() orelse return error.InvalidLocalSurfaceArgs, "v1")) {
-        return error.InvalidLocalSurfaceArgs;
-    }
-    const updated_text = fields.next() orelse return error.InvalidLocalSurfaceArgs;
-    const id = fields.next() orelse return error.InvalidLocalSurfaceArgs;
-    if (fields.next() != null) return error.InvalidLocalSurfaceArgs;
-    session_store.validateSessionId(id) catch return error.InvalidLocalSurfaceArgs;
-    const updated_at_ms = std.fmt.parseInt(i64, updated_text, 10) catch
-        return error.InvalidLocalSurfaceArgs;
-    var canonical: [320]u8 = undefined;
-    const encoded = std.mem.print(
-        &canonical,
-        "v1:{d}:{s}",
-        .{ updated_at_ms, id },
-    ) catch return error.InvalidLocalSurfaceArgs;
-    if (!std.mem.eql(u8, encoded, raw)) return error.InvalidLocalSurfaceArgs;
-    return .{ .updated_at_ms = updated_at_ms, .id = id };
-}
-
-fn formatSessionListCursor(
-    alloc: Allocator,
-    summary: session_store.SessionSummary,
-) ![]u8 {
-    return alloc.print(
-        "v1:{d}:{s}",
-        .{ summary.updated_at_ms, summary.id },
-    );
 }
 
 fn parseWorkspaceArgs(args: []const [:0]const u8) !WorkspaceOptions {
@@ -6699,7 +7803,7 @@ fn parseSessionDetailArgs(
     const target = parsed.target orelse return options;
     options.target = if (!parsed.exact_id and std.mem.eql(u8, target, "last"))
         .last
-    else if (!parsed.exact_id and std.mem.eql(u8, target, "current"))
+    else if (!parsed.exact_id and std.mem.eql(u8, target, "current") and experiments.on(.child_cooperation))
         .current
     else
         .{ .id = try alloc.dupe(u8, target) };
@@ -6718,6 +7822,52 @@ fn parseSessionRecoveryArgs(
         .format = parsed.format,
         .session_id = try alloc.dupe(u8, target),
     };
+}
+
+/// `fx session info`'s arguments: only `--json`, which it returns.
+fn parseSessionInfoArgs(args: []const [:0]const u8) error{InvalidSessionInfoArgs}!bool {
+    var json = false;
+    for (args) |arg| {
+        if (!std.mem.eql(u8, arg, "--json") or json) return error.InvalidSessionInfoArgs;
+        json = true;
+    }
+    return json;
+}
+
+/// Runs `fx session info` through the client `fx mcp call` uses, and writes
+/// what it printed, with its exit code.
+fn runSessionInfo(alloc: Allocator, deps: RunDeps, json: bool) !RunResult {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var err: std.Io.Writer.Allocating = .init(arena);
+    const code = try mcp_call_client.runSessionInfo(arena, io_mod.getIo(), &out.writer, &err.writer, json);
+    if (out.written().len > 0) try writeStdout(deps, out.written());
+    if (err.written().len > 0) try writeStderr(deps, err.written());
+    return .{ .handled_exit = code };
+}
+
+/// `fx session status`'s one TEXT, which may be empty to clear the line. A
+/// TEXT that starts with `-` follows `--`, so a mistyped option is a usage
+/// error and never a status.
+fn parseSessionStatusArgs(args: []const [:0]const u8) error{InvalidSessionStatusArgs}![]const u8 {
+    const words = if (args.len > 0 and std.mem.eql(u8, args[0], "--")) args[1..] else args;
+    if (words.len != 1) return error.InvalidSessionStatusArgs;
+    if (words.len == args.len and std.mem.startsWith(u8, words[0], "-")) return error.InvalidSessionStatusArgs;
+    return words[0];
+}
+
+/// Runs `fx session status TEXT` through the client `fx mcp call` uses, and
+/// writes what it printed, with its exit code.
+fn runSessionStatus(alloc: Allocator, deps: RunDeps, text: []const u8) !RunResult {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var err: std.Io.Writer.Allocating = .init(arena);
+    const code = try mcp_call_client.runSessionStatus(arena, io_mod.getIo(), &err.writer, text);
+    if (err.written().len > 0) try writeStderr(deps, err.written());
+    return .{ .handled_exit = code };
 }
 
 fn parseSessionForkArgs(
@@ -6903,6 +8053,82 @@ test "launch flags may follow the resume word and its target" {
     try std.testing.expectError(error.InvalidFlag, parseInteractiveLaunch(alloc, bad, command_catalog));
     try std.testing.expectEqualStrings("--bogus", launchFlagFailure(bad).?.unknown.flag);
     try std.testing.expectError(error.InvalidResumeArgs, parseInteractiveLaunch(alloc, &.{ "session", "resume", "last", "hello" }, command_catalog));
+}
+
+test "control-dir launch flags parse together, stay out of relaunch_args, and refuse each other's absence" {
+    const alloc = std.testing.allocator;
+    const command_catalog = testCommandCatalog();
+    var parsed = try parseInteractiveLaunch(alloc, &.{ "--control-dir", "/tmp/fx-ctrl", "--control-key-fd", "3" }, command_catalog);
+    const launch = switch (parsed) {
+        .interactive => |*launch| launch,
+        .noninteractive => |*value| {
+            value.deinit(alloc);
+            return error.TestExpectedInteractiveLaunch;
+        },
+    };
+    defer launch.deinit(alloc);
+    try std.testing.expectEqualStrings("/tmp/fx-ctrl", launch.modifiers.control_dir.?);
+    try std.testing.expectEqual(@as(?i32, 3), launch.modifiers.control_key_fd);
+    try std.testing.expectEqual(@as(usize, 0), launch.modifiers.relaunch_args.len);
+    try std.testing.expectError(error.MissingControlDirValue, parseInteractiveLaunch(alloc, &.{ "--control-dir=", "--control-key-fd=3" }, command_catalog));
+    try std.testing.expectError(error.MissingControlKeyFd, parseInteractiveLaunch(alloc, &.{ "--control-dir", "/tmp/fx-ctrl" }, command_catalog));
+    try std.testing.expectError(error.MissingControlDirForKey, parseInteractiveLaunch(alloc, &.{ "--control-key-fd", "3" }, command_catalog));
+    try std.testing.expectError(error.InvalidControlKeyFdValue, parseInteractiveLaunch(alloc, &.{ "--control-dir", "/tmp/fx-ctrl", "--control-key-fd", "1" }, command_catalog));
+}
+
+test "a launch keeps its flags as argv words that start the same launch again in a session's folder (D112)" {
+    const alloc = std.testing.allocator;
+    const command_catalog = testCommandCatalog();
+    var parsed = try parseInteractiveLaunch(alloc, &.{ "--ask", "--model", "x", "--instances", "2", "-r", "--effort", "low", "--add-dir", "rel/extra", "--add-dir=/abs/extra", "--context-limit", "skill_file_bytes=1" }, command_catalog);
+    const launch = switch (parsed) {
+        .interactive => |*launch| launch,
+        .noninteractive => |*value| {
+            value.deinit(alloc);
+            return error.TestExpectedInteractiveLaunch;
+        },
+    };
+    defer launch.deinit(alloc);
+    const words = launch.modifiers.relaunch_args;
+    try std.testing.expectEqual(@as(usize, 6), words.len);
+    try std.testing.expectEqualStrings("--ask", words[0]);
+    try std.testing.expectEqualStrings("--model=x", words[1]);
+    try std.testing.expectEqualStrings("--effort=low", words[2]);
+    const here = try io_mod.realpathAlloc(alloc, ".");
+    defer alloc.free(here);
+    const relative = try std.Io.Dir.path.join(alloc, &.{ here, "rel/extra" });
+    defer alloc.free(relative);
+    try std.testing.expect(std.mem.startsWith(u8, words[3], "--add-dir="));
+    try std.testing.expectEqualStrings(relative, words[3]["--add-dir=".len..]);
+    try std.testing.expectEqualStrings("--add-dir=/abs/extra", words[4]);
+    try std.testing.expectEqualStrings("--context-limit=skill_file_bytes=1", words[5]);
+
+    // The words and `--resume <id>` give the same launch, but in one instance.
+    var line: std.ArrayList([:0]const u8) = .empty;
+    defer {
+        for (line.items) |word| alloc.free(word);
+        line.deinit(alloc);
+    }
+    for (words) |word| try line.append(alloc, try alloc.dupeSentinel(u8, word, 0));
+    try line.append(alloc, try alloc.dupeSentinel(u8, "--resume", 0));
+    try line.append(alloc, try alloc.dupeSentinel(u8, "abc123", 0));
+    var again = try parseInteractiveLaunch(alloc, line.items, command_catalog);
+    const relaunched = switch (again) {
+        .interactive => |*value| value,
+        .noninteractive => |*value| {
+            value.deinit(alloc);
+            return error.TestExpectedInteractiveLaunch;
+        },
+    };
+    defer relaunched.deinit(alloc);
+    try std.testing.expectEqualStrings("abc123", relaunched.requested_resume.?.id);
+    try std.testing.expectEqual(@as(?types.PermissionMode, .ask), relaunched.modifiers.permission_override);
+    try std.testing.expectEqualStrings("x", relaunched.modifiers.model_override.?);
+    try std.testing.expectEqualStrings("low", relaunched.modifiers.effort_override.?.label());
+    try std.testing.expectEqual(@as(?usize, null), relaunched.modifiers.instances);
+    try std.testing.expectEqual(@as(usize, 2), relaunched.modifiers.additional_directories.len);
+    try std.testing.expectEqualStrings(relative, relaunched.modifiers.additional_directories[0]);
+    try std.testing.expectEqual(@as(usize, 1), relaunched.modifiers.context_limit_overrides.len);
+    try std.testing.expectEqual(words.len, relaunched.modifiers.relaunch_args.len);
 }
 
 test "interactive invocation is the bare launch, not another command" {
@@ -7517,6 +8743,8 @@ test "parse session list args supports bounded canonical pagination" {
     try std.testing.expectEqual(@as(usize, 2), paged.limit);
     try std.testing.expectEqual(@as(i64, 20), paged.continuation.?.updated_at_ms);
     try std.testing.expectEqualStrings("session-a", paged.continuation.?.id);
+    const far_past = try parseSessionListArgs(&.{ @constCast("--cursor"), @constCast("v1:-9223372036854775808:session-a") });
+    try std.testing.expectEqual(@as(i64, std.math.minInt(i64)), far_past.continuation.?.updated_at_ms);
 
     const repeated = try parseSessionListArgs(&.{ "--all", "--all", "--limit=5", "--limit", "3" });
     try std.testing.expectEqual(session_store.SessionListScope.all_workspaces, repeated.scope);
@@ -7576,6 +8804,45 @@ test "session detail args read current as this session, and --id current as an i
     switch (exact.target.?) {
         .id => |value| try std.testing.expectEqualStrings("current", value),
         else => return error.TestExpectedExactId,
+    }
+}
+
+test "with experimental.child_cooperation off, current is a session id, and help and completion leave it out" {
+    const alloc = std.testing.allocator;
+    const on_help = try command_specs.renderTopLevelCommandHelp(alloc, builtin_commands.topLevelRegistry(), .session);
+    defer alloc.free(on_help);
+    try std.testing.expect(std.mem.find(u8, on_help, "FX_SESSION_ID") != null);
+    try std.testing.expect(std.mem.find(u8, on_help, "info [--json]") != null);
+    try std.testing.expect(std.mem.find(u8, on_help, "status TEXT") != null);
+
+    experiments.forceForTest(.child_cooperation, false);
+    defer experiments.forceForTest(.child_cooperation, true);
+    var current = try parseSessionDetailArgs(alloc, &.{ "current", "--json" });
+    defer current.deinit(alloc);
+    switch (current.target.?) {
+        .id => |value| try std.testing.expectEqualStrings("current", value),
+        else => return error.TestExpectedId,
+    }
+
+    const dark = builtin_commands.topLevelRegistry();
+    const help = try command_specs.renderTopLevelCommandHelp(alloc, dark, .session);
+    defer alloc.free(help);
+    try std.testing.expect(std.mem.find(u8, help, "recover <id>") != null);
+    try std.testing.expect(std.mem.find(u8, help, "FX_SESSION_ID") == null);
+    try std.testing.expect(std.mem.find(u8, help, "  current ") == null);
+    try std.testing.expect(std.mem.find(u8, help, "info [--json]") == null);
+    try std.testing.expect(std.mem.find(u8, help, "status TEXT") == null);
+    // Completion reads the same subcommand list (`completion.zig`'s test of
+    // `withoutChildCooperation`).
+}
+
+test "fx session status takes one TEXT, an empty one too, and a TEXT that starts with a dash only after --" {
+    try std.testing.expectEqualStrings("linking 3/7", try parseSessionStatusArgs(&.{"linking 3/7"}));
+    try std.testing.expectEqualStrings("", try parseSessionStatusArgs(&.{""}));
+    try std.testing.expectEqualStrings("--json", try parseSessionStatusArgs(&.{ "--", "--json" }));
+    try std.testing.expectEqualStrings("-3 left", try parseSessionStatusArgs(&.{ "--", "-3 left" }));
+    for ([_][]const [:0]const u8{ &.{}, &.{"--"}, &.{ "a", "b" }, &.{"--json"}, &.{"-"}, &.{ "--", "a", "b" } }) |args| {
+        try std.testing.expectError(error.InvalidSessionStatusArgs, parseSessionStatusArgs(args));
     }
 }
 
@@ -8124,6 +9391,71 @@ test "global workspace launch option errors use user-facing copy" {
     }
 }
 
+test "a bad --context-limit says what it takes, in words" {
+    const cases = [_]struct {
+        args: []const [:0]const u8,
+        expected: []const u8,
+    }{
+        .{
+            .args = &.{ @constCast("--context-limit"), @constCast("nope=1"), @constCast("status") },
+            .expected = "fx: --context-limit names one of these limits: " ++ config_runtime.context_limits.name_list ++ "\n",
+        },
+        .{
+            .args = &.{ @constCast("--context-limit"), @constCast("skill_catalog_bytes"), @constCast("status") },
+            .expected = "fx: --context-limit takes <limit>=<bytes> or <limit>=off\n",
+        },
+        .{
+            .args = &.{ @constCast("--context-limit"), @constCast("skill_catalog_bytes=-1"), @constCast("status") },
+            .expected = "fx: --context-limit takes a whole number of bytes or off after its limit's name\n",
+        },
+    };
+
+    for (cases) |case| {
+        var capture = CaptureOutput.init(std.testing.allocator);
+        defer capture.deinit();
+
+        const result = try runIfRequestedWithDeps(std.testing.allocator, case.args, testConfig(), capture.deps());
+        try std.testing.expectEqual(usage_failure, result);
+        try std.testing.expectEqualStrings("", capture.stdout.written());
+        try std.testing.expect(std.mem.startsWith(u8, capture.stderr.written(), case.expected));
+        try std.testing.expect(std.mem.find(u8, capture.stderr.written(), "invalid global launch option") == null);
+    }
+}
+
+test "--tool-placement takes always and on_demand quietly, and the older words with one warning that names the new words" {
+    const cases = [_]struct { args: []const [:0]const u8, stderr: []const u8 }{
+        .{ .args = &.{ @constCast("--tool-placement"), @constCast("web_search=on_demand"), @constCast("--tool-placement=shell=Always"), @constCast("--version") }, .stderr = "" },
+        .{
+            .args = &.{ @constCast("--tool-placement"), @constCast("web_search=toolbox"), @constCast("--version") },
+            .stderr = "fx: --tool-placement: toolbox is now on_demand; fx " ++ command_specs.old_spelling_removal ++ " stops taking the older word\n",
+        },
+        .{
+            .args = &.{ @constCast("--tool-placement"), @constCast("web_search=toolbox"), @constCast("--tool-placement"), @constCast("shell=direct"), @constCast("--tool-placement"), @constCast("web_fetch=toolbox"), @constCast("--version") },
+            .stderr = "fx: --tool-placement: toolbox is now on_demand, and direct is now always; fx " ++ command_specs.old_spelling_removal ++ " stops taking the older words\n",
+        },
+    };
+    for (cases) |case| {
+        var capture = CaptureOutput.init(std.testing.allocator);
+        defer capture.deinit();
+        const result = try runIfRequestedWithDeps(std.testing.allocator, case.args, testConfig(), capture.deps());
+        try std.testing.expectEqual(RunResult.handled_success, result);
+        try std.testing.expectEqualStrings("0.0.0\n", capture.stdout.written());
+        try std.testing.expectEqualStrings(case.stderr, capture.stderr.written());
+    }
+
+    const refused = [_]struct { arg: [:0]const u8, message: []const u8 }{
+        .{ .arg = "shell", .message = "fx: --tool-placement takes <tool>=always or <tool>=on_demand\n" },
+        .{ .arg = "shell=hidden", .message = "fx: --tool-placement takes always or on_demand after the tool's name\n" },
+    };
+    for (refused) |case| {
+        var capture = CaptureOutput.init(std.testing.allocator);
+        defer capture.deinit();
+        const result = try runIfRequestedWithDeps(std.testing.allocator, &.{ @constCast("--tool-placement"), @constCast(case.arg), @constCast("--version") }, testConfig(), capture.deps());
+        try std.testing.expectEqual(usage_failure, result);
+        try std.testing.expect(std.mem.startsWith(u8, capture.stderr.written(), case.message));
+    }
+}
+
 test "runIfRequested version flags write configured version" {
     const cases = [_][]const [:0]const u8{
         &.{@constCast("--version")},
@@ -8248,6 +9580,7 @@ test "login --api-key delegates secure input to an interactive host store" {
 }
 
 test "login --api-key stores a pasted key without a warning" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     for ([_][]const [:0]const u8{
         &.{"--api-key"},
         &.{ "vercel", "--api-key" },
@@ -8266,17 +9599,31 @@ test "login --api-key stores a pasted key without a warning" {
         try std.testing.expectEqual(@as(usize, 1), capture.setup_store_calls);
         try std.testing.expect(capture.setup_value_matched);
         try std.testing.expect(std.mem.find(u8, capture.stderr.written(), "deprecated") == null);
-        try std.testing.expect(std.mem.find(u8, capture.stdout.written(), cfg.secret_store.backend_label) != null);
+        try std.testing.expect(std.mem.find(u8, capture.stdout.written(), cfg.secret_store.backendLabel()) != null);
     }
+
+    // With FX_DISABLE_KEYCHAIN=1, `fx login --api-key` saves to ~/.fx/api-key instead of Keychain.
+    const native_secret_store = @import("../hosts/native_secret_store.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(home);
+    var environ = std.process.Environ.Map.init(std.testing.allocator);
+    defer environ.deinit();
+    try environ.put("HOME", home);
+    try environ.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
 
     var capture = CaptureOutput.init(std.testing.allocator);
     defer capture.deinit();
-    capture.setup_store_disabled = true;
     var cfg = testConfig();
-    cfg.secret_store = capture.secretStore();
+    cfg.secret_store = native_secret_store.provider;
     const result = try runIfRequestedWithDeps(std.testing.allocator, &.{ "login", "--api-key" }, cfg, capture.deps());
-    try std.testing.expectEqual(RunResult.handled_failure, result);
-    try std.testing.expectEqualStrings("fx login: stored API keys are disabled by FX_DISABLE_KEYCHAIN\n", capture.stderr.written());
+    try std.testing.expectEqual(RunResult.handled_success, result);
+    try std.testing.expectEqualStrings("Saved API key to profile file.\n", capture.stdout.written());
+    const stat = try tmp.dir.statFile(std.testing.io, ".fx/" ++ profile_paths.api_key_file_name, .{});
+    try std.testing.expectEqual(@as(u32, 0o600), stat.permissions.toMode() & 0o777);
 }
 
 test "login arguments take one provider and --api-key only for vercel and google" {
@@ -8531,6 +9878,56 @@ test "logout google deletes the saved Gemini key and reports when none is left" 
     try std.testing.expectEqualStrings("No Google API key found.\n", capture.stdout.written());
 }
 
+test "fx login vercel and google --api-key explain Keychain value refusal without echoing the key" {
+    const alloc = std.testing.allocator;
+    const prefix = "vck_fxsentinel-k4-cli-too-long-";
+    var sentinel_buf: [prefix.len + 120]u8 = @splat('x');
+    @memcpy(sentinel_buf[0..prefix.len], prefix);
+    const sentinel: []const u8 = &sentinel_buf;
+
+    {
+        var capture = CaptureOutput.init(alloc);
+        defer capture.deinit();
+        capture.setup_key_override = sentinel;
+        capture.setup_store_err = error.StoredKeyUnsupportedForKeychain;
+        var cfg = testConfig();
+        cfg.secret_store = capture.secretStore();
+
+        const result = try runIfRequestedWithDeps(
+            alloc,
+            &.{ @constCast("login"), @constCast("vercel"), @constCast("--api-key") },
+            cfg,
+            capture.deps(),
+        );
+        try std.testing.expectEqual(RunResult.handled_failure, result);
+        try std.testing.expectEqual(@as(usize, 1), capture.setup_store_calls);
+        try std.testing.expectEqualStrings("", capture.stdout.written());
+        try std.testing.expect(std.mem.find(u8, capture.stderr.written(), credentials.keychain_gateway_key_unsupported_message) != null);
+        try std.testing.expect(std.mem.find(u8, capture.stderr.written(), sentinel) == null);
+        try std.testing.expect(std.mem.find(u8, capture.stdout.written(), sentinel) == null);
+    }
+
+    {
+        var capture = CaptureOutput.init(alloc);
+        defer capture.deinit();
+        capture.setup_key_override = sentinel;
+        capture.gemini_store_err = error.StoredKeyUnsupportedForKeychain;
+
+        const result = try runIfRequestedWithDeps(
+            alloc,
+            &.{ @constCast("login"), @constCast("google"), @constCast("--api-key") },
+            testConfig(),
+            capture.deps(),
+        );
+        try std.testing.expectEqual(RunResult.handled_failure, result);
+        try std.testing.expectEqual(@as(usize, 1), capture.gemini_store_calls);
+        try std.testing.expectEqualStrings("", capture.stdout.written());
+        try std.testing.expect(std.mem.find(u8, capture.stderr.written(), credentials.keychain_gemini_key_unsupported_message) != null);
+        try std.testing.expect(std.mem.find(u8, capture.stderr.written(), sentinel) == null);
+        try std.testing.expect(std.mem.find(u8, capture.stdout.written(), sentinel) == null);
+    }
+}
+
 test "provider google without a credential names the plan sign-in first, then the API key, and fails" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -8678,6 +10075,26 @@ test "global ultrafast launch modifier is ACP-only" {
     try std.testing.expectEqualStrings("acp", acp.remaining[0]);
 }
 
+test "runNoConfigIfRequested renders plain command help without entering the command" {
+    const alloc = std.testing.allocator;
+    const catalog = testCommandCatalog();
+    const expected = try command_specs.renderTopLevelCommandHelp(alloc, catalog, .usage);
+    defer alloc.free(expected);
+    for ([_][:0]const u8{ "-h", "--help" }) |flag| {
+        var capture = CaptureOutput.init(alloc);
+        defer capture.deinit();
+        try std.testing.expect(try runNoConfigIfRequestedWithDeps(alloc, &.{ "usage", flag }, "0.0.0", catalog, capture.deps()));
+        try std.testing.expectEqualStrings(expected, capture.stdout.written());
+        try std.testing.expectEqualStrings("", capture.stderr.written());
+    }
+    var capture = CaptureOutput.init(alloc);
+    defer capture.deinit();
+    for ([_][]const [:0]const u8{ &.{ "usage", "--json" }, &.{ "mcp", "--help" }, &.{ "resume", "--help" }, &.{ "--model", "usage", "--help" } }) |args| {
+        try std.testing.expect(!try runNoConfigIfRequestedWithDeps(alloc, args, "0.0.0", catalog, capture.deps()));
+    }
+    try std.testing.expectEqualStrings("", capture.stdout.written());
+}
+
 test "runNoConfigIfRequested handles help without config" {
     var capture = CaptureOutput.init(std.testing.allocator);
     defer capture.deinit();
@@ -8763,7 +10180,7 @@ test "CLI surface uses the supplied command catalog for parsing usage and help" 
 
 test "workflow config does not carry placeholder gateway tools" {
     const skill_roots = [_]skill_contract.RootSpec{
-        .{ .source = .workspace_shared, .path = "skills" },
+        .{ .source = .workspace_fx, .path = "skills" },
     };
     var chat_url_probe = ChatUrlProbe{};
     var surface_cfg = testConfig();
@@ -9409,7 +10826,7 @@ test "runIfRequested local json success appends exactly one newline" {
     const result = try runIfRequestedWithDeps(std.testing.allocator, &.{ @constCast("status"), @constCast("--json") }, testConfig(), deps);
     try std.testing.expectEqual(RunResult.handled_success, result);
     try std.testing.expectEqualStrings(
-        "{\"kind\":\"status\",\"model\":\"test-model\",\"model_origin\":\"default\",\"effort\":\"auto\",\"update_channel\":\"stable\",\"build_channel\":\"stable\",\"build_revision\":\"\",\"auth\":\"missing\",\"auth_refreshable\":false,\"auth_help\":\"fx needs access to Vercel AI Gateway. Run fx login to sign in, fx login vercel --api-key to use an API key, or set AI_GATEWAY_API_KEY.\",\"permission_mode\":\"auto\",\"commands\":[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"}],\"workspace\":\"/tmp/fx\",\"history_turns\":0,\"session_permission_grants\":0,\"agent_step_limit\":42,\"ultrafast_requested\":false,\"mcp\":{\"connection_check\":\"not_checked\",\"servers\":[],\"configuration_issues\":[],\"inspection_error\":null}}\n",
+        "{\"kind\":\"status\",\"model\":\"test-model\",\"model_origin\":\"default\",\"effort\":\"auto\",\"update_channel\":\"stable\",\"build_channel\":\"stable\",\"build_revision\":\"\",\"auth\":\"missing\",\"auth_refreshable\":false,\"auth_help\":\"fx needs access to Vercel AI Gateway. Run fx login to sign in, fx login vercel --api-key to use an API key, or set AI_GATEWAY_API_KEY.\",\"permission_mode\":\"auto\",\"commands\":[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"},{\"name\":\"rename\",\"description\":\"Rename the session, or name it again from recent messages\"}],\"workspace\":\"/tmp/fx\",\"history_turns\":0,\"session_permission_grants\":0,\"agent_step_limit\":42,\"ultrafast_requested\":false,\"mcp\":{\"connection_check\":\"not_checked\",\"servers\":[],\"configuration_issues\":[],\"inspection_error\":null}}\n",
         capture.stdout.written(),
     );
     try std.testing.expect(!std.mem.endsWith(u8, capture.stdout.written(), "\n\n"));
@@ -9477,7 +10894,7 @@ test "status and doctor inspect MCP configuration once per command" {
     defer doctor_capture.deinit();
     const doctor_result = try runIfRequestedWithDeps(
         alloc,
-        &.{ @constCast("doctor"), @constCast("--json") },
+        &.{ @constCast("doctor"), @constCast("mcp"), @constCast("--json") },
         cfg,
         doctor_capture.deps(),
     );
@@ -9495,8 +10912,15 @@ test "status and doctor inspect MCP configuration once per command" {
     try std.testing.expect(std.mem.find(
         u8,
         doctor_capture.stdout.written(),
-        "\"detail\":\"failed to load ~/.fx/mcp.json: McpConfigInvalidJson\"",
+        "\"detail\":\"failed to load ~/.fx/mcp.json: it is not valid JSON\"",
     ) != null);
+
+    // Doctor's text says why in words in its header and its check alike.
+    var text_capture = CaptureOutput.init(alloc);
+    defer text_capture.deinit();
+    _ = try runIfRequestedWithDeps(alloc, &.{ @constCast("doctor"), @constCast("mcp") }, cfg, text_capture.deps());
+    try std.testing.expect(std.mem.find(u8, text_capture.stdout.written(), "could not be read: it is not valid JSON") != null);
+    try std.testing.expect(std.mem.find(u8, text_capture.stdout.written(), "McpConfigInvalidJson") == null);
 }
 
 test "writeRenderedJsonLine falls back to heap and appends exactly one newline" {
@@ -9530,8 +10954,8 @@ test "writeRenderedJsonLine renders doctor json through output contract" {
     defer capture.deinit();
 
     var checks = [_]doctor_runtime.Check{
-        .{ .name = "auth", .status = .ok, .detail = "AI_GATEWAY_API_KEY is configured" },
-        .{ .name = "gh", .status = .warn, .detail = "GitHub CLI not found in PATH" },
+        .{ .name = .auth, .status = .ok, .detail = "AI_GATEWAY_API_KEY is configured" },
+        .{ .name = .gh, .status = .warn, .detail = "GitHub CLI not found in PATH" },
     };
     const snapshot = doctor_runtime.Snapshot{
         .workspace_root = @constCast("/tmp/fx"),
@@ -9551,7 +10975,7 @@ test "writeRenderedJsonLine renders doctor json through output contract" {
     );
 
     try std.testing.expectEqualStrings(
-        "{\"kind\":\"doctor\",\"ok_count\":1,\"warn_count\":1,\"fail_count\":0,\"workspace\":\"/tmp/fx\",\"model\":\"test-model\",\"auth\":\"AI_GATEWAY_API_KEY\",\"auth_refreshable\":false,\"permission_mode\":\"auto\",\"agent_step_limit\":42,\"checks\":[{\"name\":\"auth\",\"status\":\"ok\",\"detail\":\"AI_GATEWAY_API_KEY is configured\"},{\"name\":\"gh\",\"status\":\"warn\",\"detail\":\"GitHub CLI not found in PATH\"}]}\n",
+        "{\"kind\":\"doctor\",\"ok_count\":1,\"warn_count\":1,\"fail_count\":0,\"workspace\":\"/tmp/fx\",\"model\":\"test-model\",\"auth\":\"AI_GATEWAY_API_KEY\",\"auth_refreshable\":false,\"permission_mode\":\"auto\",\"agent_step_limit\":42,\"areas\":[\"install\",\"config\",\"auth\",\"mcp\",\"sessions\",\"git\",\"skills\",\"themes\"],\"checks\":[{\"name\":\"auth\",\"area\":\"auth\",\"status\":\"ok\",\"detail\":\"AI_GATEWAY_API_KEY is configured\"},{\"name\":\"gh\",\"area\":\"git\",\"status\":\"warn\",\"detail\":\"GitHub CLI not found in PATH\"}]}\n",
         capture.stdout.written(),
     );
 }
@@ -9563,11 +10987,14 @@ const CaptureOutput = struct {
     setup_read_calls: usize = 0,
     setup_value_matched: bool = false,
     setup_interactive_store: bool = false,
-    setup_store_disabled: bool = false,
     setup_terminal: bool = true,
     setup_terminal_hung_up: bool = false,
+    setup_key_override: ?[]const u8 = null,
+    setup_store_err: ?host.SecretStoreWriteError = null,
     gemini_interactive: bool = false,
     gemini_interactive_calls: usize = 0,
+    gemini_store_calls: usize = 0,
+    gemini_store_err: ?host.SecretStoreWriteError = null,
     login_choice: LoginProviderChoice = .no_terminal,
     login_pick_calls: usize = 0,
 
@@ -9596,6 +11023,7 @@ const CaptureOutput = struct {
             .setup_terminal_available = captureSetupTerminalAvailable,
             .pick_login_provider = capturePickLoginProvider,
             .store_gemini_interactive = captureStoreGeminiInteractive,
+            .store_gemini_key = captureStoreGeminiKey,
         };
     }
 
@@ -9603,7 +11031,6 @@ const CaptureOutput = struct {
         return .{
             .context = self,
             .backend_label = "test credential store",
-            .is_disabled_fn = captureSecretStoreIsDisabled,
             .load_fn = captureSecretStoreLoad,
             .store_fn = captureSecretStoreWrite,
             .store_interactive_fn = captureSecretStoreInteractiveWrite,
@@ -9639,6 +11066,13 @@ fn captureStoreGeminiInteractive(ctx: ?*anyopaque) host.SecretStoreWriteError!bo
     return capture.gemini_interactive;
 }
 
+fn captureStoreGeminiKey(ctx: ?*anyopaque, alloc: Allocator, value: []const u8) host.SecretStoreWriteError!void {
+    const capture: *CaptureOutput = @ptrCast(@alignCast(ctx.?));
+    capture.gemini_store_calls += 1;
+    if (capture.gemini_store_err) |err| return err;
+    return gemini_api_key.save(alloc, value);
+}
+
 fn captureReadMaskedKey(
     ctx: ?*anyopaque,
     alloc: Allocator,
@@ -9647,12 +11081,7 @@ fn captureReadMaskedKey(
 ) ![]u8 {
     const capture: *CaptureOutput = @ptrCast(@alignCast(ctx.?));
     capture.setup_read_calls += 1;
-    return alloc.dupe(u8, "paste-only-test-key");
-}
-
-fn captureSecretStoreIsDisabled(ctx: ?*anyopaque) bool {
-    const capture: *CaptureOutput = @ptrCast(@alignCast(ctx.?));
-    return capture.setup_store_disabled;
+    return alloc.dupe(u8, capture.setup_key_override orelse "paste-only-test-key");
 }
 
 fn captureSecretStoreLoad(
@@ -9669,7 +11098,8 @@ fn captureSecretStoreWrite(
 ) host.SecretStoreWriteError!void {
     const capture: *CaptureOutput = @ptrCast(@alignCast(ctx.?));
     capture.setup_store_calls += 1;
-    capture.setup_value_matched = std.mem.eql(u8, value, "paste-only-test-key");
+    if (capture.setup_store_err) |err| return err;
+    capture.setup_value_matched = std.mem.eql(u8, value, capture.setup_key_override orelse "paste-only-test-key");
 }
 
 fn captureSecretStoreInteractiveWrite(
@@ -9706,6 +11136,168 @@ fn clearMcpConfigInspectionForTest(
 var mcp_local_inspection_calls_for_test: usize = 0;
 var mcp_profile_add_calls_for_test: usize = 0;
 var mcp_profile_remove_calls_for_test: usize = 0;
+
+test "doctor mcp warns that configured servers were not checked when the MCP host does not load" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try environ.put("HOME", home);
+    try environ.put("PATH", "");
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+
+    var cfg = testConfig();
+    cfg.inspect_mcp_local_config = oneServerMcpLocalInspectionForTest;
+    cfg.load_mcp_host = failingMcpHostLoadForTest;
+    var capture = CaptureOutput.init(alloc);
+    defer capture.deinit();
+    const result = try runIfRequestedWithDeps(alloc, &.{ @constCast("doctor"), @constCast("mcp"), @constCast("--json") }, cfg, capture.deps());
+    // A warning, not a failure: the server may be fine.
+    try std.testing.expectEqual(RunResult.handled_success, result);
+    try std.testing.expect(std.mem.find(
+        u8,
+        capture.stdout.written(),
+        "\"status\":\"warn\",\"detail\":\"1 MCP server was not checked: fx could not load them\",\"fix\":\"fx mcp list\"",
+    ) != null);
+}
+
+test "doctor mcp still names the servers it did not check when a config issue shares the area" {
+    const alloc = std.testing.allocator;
+    const run = try doctorMcpJsonForTest(alloc, oneServerAndIssueMcpLocalInspectionForTest);
+    defer alloc.free(run.out);
+    const out = run.out;
+    try std.testing.expect(std.mem.find(u8, out, "\"name\":\"mcp_config\",\"area\":\"mcp\",\"status\":\"fail\",\"detail\":\"~/.fx/mcp.json server 'bad' was skipped") != null);
+    try std.testing.expect(std.mem.find(u8, out, "\"status\":\"warn\",\"detail\":\"1 MCP server was not checked: fx could not load them\",\"fix\":\"fx mcp list\"") != null);
+}
+
+const unreadable_mcp_line_for_test = "\"name\":\"mcp_config\",\"area\":\"mcp\",\"status\":\"fail\",\"detail\":\"the MCP config could not be read: access was denied\",\"fix\":\"check that .mcp.json and ~/.fx/mcp.json can be read, then run fx doctor mcp again\"";
+
+test "doctor mcp says the MCP config could not be read, not that no server is configured" {
+    const alloc = std.testing.allocator;
+    const run = try doctorMcpJsonForTest(alloc, unreadableWorkspaceMcpLocalInspectionForTest);
+    defer alloc.free(run.out);
+    try std.testing.expectEqual(RunResult.handled_failure, run.result);
+    try std.testing.expect(std.mem.find(u8, run.out, unreadable_mcp_line_for_test) != null);
+    try std.testing.expect(std.mem.find(u8, run.out, "no MCP server is configured") == null);
+}
+
+test "doctor mcp fails on a config it could not read beside a profile warning" {
+    const alloc = std.testing.allocator;
+    const run = try doctorMcpJsonForTest(alloc, unreadableWorkspaceBesideProfileWarningForTest);
+    defer alloc.free(run.out);
+    try std.testing.expectEqual(RunResult.handled_failure, run.result);
+    try std.testing.expect(std.mem.find(u8, run.out, "mcp.json warning: ignored_mcp_servers_alias") != null);
+    try std.testing.expect(std.mem.find(u8, run.out, unreadable_mcp_line_for_test) != null);
+}
+
+test "doctor mcp fails on a config it could not read beside servers from the other file" {
+    const alloc = std.testing.allocator;
+    const run = try doctorMcpJsonForTest(alloc, unreadableWorkspaceBesideOneServerForTest);
+    defer alloc.free(run.out);
+    try std.testing.expectEqual(RunResult.handled_failure, run.result);
+    try std.testing.expect(std.mem.find(u8, run.out, unreadable_mcp_line_for_test) != null);
+    try std.testing.expect(std.mem.find(u8, run.out, "\"status\":\"warn\",\"detail\":\"1 MCP server was not checked: the MCP config could not be read\",\"fix\":\"fix the MCP config, then run fx doctor mcp again\"") != null);
+}
+
+test "doctor mcp gives a profile it could not read one line, not a second read error" {
+    const alloc = std.testing.allocator;
+    const run = try doctorMcpJsonForTest(alloc, failingMcpLocalInspectionForTest);
+    defer alloc.free(run.out);
+    try std.testing.expectEqual(RunResult.handled_failure, run.result);
+    try std.testing.expect(std.mem.find(u8, run.out, "failed to load") != null);
+    try std.testing.expect(std.mem.find(u8, run.out, "the MCP config could not be read") == null);
+    try std.testing.expect(std.mem.find(u8, run.out, "no MCP server is configured") == null);
+}
+
+/// No server listed, because the project's MCP config could not be read, and
+/// a profile warning, which gives the area a line of its own.
+fn unreadableWorkspaceBesideProfileWarningForTest(
+    alloc: Allocator,
+    workspace_root: []const u8,
+) error{OutOfMemory}!mcp_health.LocalConfigInspection {
+    var inspection = try unreadableWorkspaceMcpLocalInspectionForTest(alloc, workspace_root);
+    inspection.profile_diagnostic = .{ .warning = .init(.ignored_mcp_servers_alias, "mcpServers", 0) };
+    return inspection;
+}
+
+/// The profile's server `docs`, beside a project MCP config fx could not read.
+fn unreadableWorkspaceBesideOneServerForTest(
+    alloc: Allocator,
+    workspace_root: []const u8,
+) error{OutOfMemory}!mcp_health.LocalConfigInspection {
+    var inspection = try oneServerMcpLocalInspectionForTest(alloc, workspace_root);
+    inspection.inspection_error = "AccessDenied";
+    return inspection;
+}
+
+/// Runs `fx doctor mcp --json` with HOME set, the inspection `inspect`, and a
+/// host load that fails. The caller frees `out`, the stdout.
+fn doctorMcpJsonForTest(alloc: Allocator, inspect: mcp_health.InspectLocalConfigFn) !struct { result: RunResult, out: []u8 } {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try environ.put("HOME", home);
+    try environ.put("PATH", "");
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+
+    var cfg = testConfig();
+    cfg.inspect_mcp_local_config = inspect;
+    cfg.load_mcp_host = failingMcpHostLoadForTest;
+    var capture = CaptureOutput.init(alloc);
+    defer capture.deinit();
+    const result = try runIfRequestedWithDeps(alloc, &.{ @constCast("doctor"), @constCast("mcp"), @constCast("--json") }, cfg, capture.deps());
+    return .{ .result = result, .out = try alloc.dupe(u8, capture.stdout.written()) };
+}
+
+/// One configured server, `docs`, and one profile entry fx skipped.
+fn oneServerAndIssueMcpLocalInspectionForTest(
+    alloc: Allocator,
+    workspace_root: []const u8,
+) error{OutOfMemory}!mcp_health.LocalConfigInspection {
+    var inspection = try oneServerMcpLocalInspectionForTest(alloc, workspace_root);
+    errdefer inspection.deinit(alloc);
+    alloc.free(inspection.snapshot.configuration_issues);
+    inspection.snapshot.configuration_issues = &.{};
+    const issues = try alloc.alloc(mcp_health.ConfigurationIssue, 1);
+    errdefer alloc.free(issues);
+    issues[0] = .{ .message = try alloc.dupe(u8, "~/.fx/mcp.json server 'bad' was skipped: fx can't read it."), .profile = true };
+    inspection.snapshot.configuration_issues = issues;
+    return inspection;
+}
+
+/// No server listed, because the project's MCP config could not be read.
+fn unreadableWorkspaceMcpLocalInspectionForTest(
+    alloc: Allocator,
+    workspace_root: []const u8,
+) error{OutOfMemory}!mcp_health.LocalConfigInspection {
+    var inspection = try mcp_health.inspectLocalConfigUnavailable(alloc, workspace_root);
+    inspection.inspection_error = "AccessDenied";
+    return inspection;
+}
+
+/// One configured server, `docs`, and nothing wrong with the config.
+fn oneServerMcpLocalInspectionForTest(
+    alloc: Allocator,
+    _: []const u8,
+) error{OutOfMemory}!mcp_health.LocalConfigInspection {
+    const servers = try alloc.alloc(mcp_health.ConfiguredServerSnapshot, 1);
+    errdefer alloc.free(servers);
+    servers[0] = .{ .configured_name = try alloc.dupe(u8, "docs"), .source = .profile, .scope = .profile, .required = false, .transport = .stdio };
+    errdefer alloc.free(servers[0].configured_name);
+    return .{ .snapshot = .{ .servers = servers, .configuration_issues = try alloc.alloc(mcp_health.ConfigurationIssue, 0) } };
+}
+
+fn failingMcpHostLoadForTest(_: Allocator, _: []const u8, _: @import("../tooling/tool_dispatch.zig").Registry, _: mcp_host.Extras) anyerror!?*mcp_host.Host {
+    return error.TestMcpHostLoadFailed;
+}
 
 fn failingMcpLocalInspectionForTest(
     alloc: Allocator,
@@ -10004,6 +11596,47 @@ fn ownedCreditsErrorSnapshot(alloc: Allocator, message: []const u8) output_contr
     return .{ .err_message = alloc.dupe(u8, message) catch null };
 }
 
+test "a custom connection without its credential names its mod, or settings.json, in the fx provider error" {
+    const alloc = std.testing.allocator;
+    var mod_parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"vault\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"none\"}}}", .{});
+    defer mod_parsed.deinit();
+    var mod_registry = try configured_provider.Registry.parse_located_for_mod(alloc, mod_parsed.value, null, .{ .name = "demo-kit", .dir = "/Users/example/mods/demo-kit" });
+    defer mod_registry.deinit(alloc);
+    var settings_parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"vault\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"none\"}}}", .{});
+    defer settings_parsed.deinit();
+    var settings_registry = try configured_provider.Registry.parse_located(alloc, settings_parsed.value, null);
+    defer settings_registry.deinit(alloc);
+
+    const from_mod = try configuredCredentialDetail(alloc, mod_registry.get("vault"));
+    defer alloc.free(from_mod);
+    try std.testing.expectEqualStrings("configure the connection's auth in mod demo-kit first", from_mod);
+    const from_settings = try configuredCredentialDetail(alloc, settings_registry.get("vault"));
+    defer alloc.free(from_settings);
+    try std.testing.expectEqualStrings("configure the connection's auth in ~/.fx/settings.json first", from_settings);
+    const unknown = try configuredCredentialDetail(alloc, null);
+    defer alloc.free(unknown);
+    try std.testing.expectEqualStrings("configure the connection's auth in ~/.fx/settings.json or its mod first", unknown);
+
+    try profile_paths.useFxHome("/Users/example/fx-home", "/Users/example");
+    defer profile_paths.resetFxHomeForTest();
+    const moved = try configuredCredentialDetail(alloc, settings_registry.get("vault"));
+    defer alloc.free(moved);
+    try std.testing.expectEqualStrings("configure the connection's auth in $FX_HOME/settings.json first", moved);
+}
+
+test "fx login names settings.json or the mod for a custom connection's auth" {
+    try std.testing.expectEqualStrings(
+        "Custom connections configure auth in ~/.fx/settings.json or in their mod.\n",
+        configuredLoginNotice(),
+    );
+    try profile_paths.useFxHome("/Users/example/fx-home", "/Users/example");
+    defer profile_paths.resetFxHomeForTest();
+    try std.testing.expectEqualStrings(
+        "Custom connections configure auth in $FX_HOME/settings.json or in their mod.\n",
+        configuredLoginNotice(),
+    );
+}
+
 test "formatLoginProviderSwitchNotice formats cross-provider switches and returns null when unchanged" {
     const alloc = std.testing.allocator;
 
@@ -10078,7 +11711,7 @@ test "activateProviderSelection reports switch notice when switching back to gat
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = ".fx/settings.json",
         .data = "{\"provider\":\"google\"}\n",
-        .flags = .{ .permissions = .fromMode(0o600) },
+        .flags = .{ .permissions = io_mod.permissionsForMode(0o600) },
     });
 
     const FakeGatewayCatalog = struct {

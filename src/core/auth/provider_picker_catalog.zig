@@ -6,7 +6,6 @@
 //! a masked entry field and never reaches the composer.
 
 const std = @import("std");
-const experiments = @import("../config/experiments.zig");
 const configured_provider = @import("../config/configured_provider.zig");
 const host_target = @import("../hosts/target.zig");
 const model_provider = @import("../config/model_provider.zig");
@@ -28,7 +27,7 @@ pub const Method = enum {
 /// The picker offers the built-in providers, the profile's configured ones, and
 /// the presets the profile has not added yet: three built-ins, up to 32
 /// configured connections, and every preset.
-pub const max_provider_options = provider_catalog.entries.len + 32 + provider_presets.presets.len;
+pub const max_provider_options = provider_catalog.entries.len + configured_provider.max_providers + provider_presets.presets.len;
 const max_method_options = 2;
 /// The team column lists at most this many teams: the 10 pages of 20 teams
 /// that fx reads from `/v2/teams` (`login_flow.max_team_pages`). A longer
@@ -126,16 +125,16 @@ fn providerVisible(id: model_provider.ProviderId) bool {
     return true;
 }
 
-pub const visible_providers = [_]model_provider.ProviderId{ .gateway, .google, .codex, .grok };
-pub const visible_providers_without_google = [_]model_provider.ProviderId{ .gateway, .codex, .grok };
-
-/// The built-in providers this host offers, in picker order. The WASM host has
-/// no subscription sign-in, and Google stays out while `experimental.google`
-/// is off.
-pub fn offeredProviders() []const model_provider.ProviderId {
-    if (comptime host_target.is_wasm) return &visible_providers_without_google;
-    return if (experiments.on(.google)) &visible_providers else &visible_providers_without_google;
-}
+/// The providers a person can choose on this host, in catalog order. Every
+/// provider list reads it: `/provider`, `/login`, the `fx login` question,
+/// the setup picker, and ACP.
+pub const visible_providers: []const model_provider.ProviderId = blk: {
+    var ids: []const model_provider.ProviderId = &.{};
+    for (provider_catalog.entries) |entry| {
+        if (providerVisible(entry.id)) ids = ids ++ [_]model_provider.ProviderId{entry.id};
+    }
+    break :blk ids;
+};
 
 /// The row that starts the add-provider flow. It is a label rather than a
 /// provider name, so it is never resolved as one: the last column of the
@@ -299,4 +298,18 @@ test "provider options include the profile's configured names" {
     try std.testing.expectEqualStrings("vercel", buf[3]);
     // `openrouter` is configured, so its preset is not offered twice.
     try std.testing.expect(count > provider_catalog.entries.len + 3);
+}
+
+test "provider options follow the catalog order after the add row" {
+    var buf: [max_provider_options][]const u8 = undefined;
+    const count = providerOptions(&buf, &.{});
+    try std.testing.expect(count >= visible_providers.len + 1);
+    try std.testing.expectEqualStrings(add_provider_slug, buf[0]);
+    for (visible_providers, 0..) |id, index| {
+        try std.testing.expectEqualStrings(provider_catalog.find(id).slug, buf[index + 1]);
+    }
+    for (buf[0..count]) |slug| {
+        try std.testing.expect(std.mem.eql(u8, slug, add_provider_slug) or
+            provider_catalog.parse(slug) != null or provider_presets.find(slug) != null);
+    }
 }

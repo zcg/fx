@@ -7,6 +7,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runTeardown, runTeardownSync } from "../evals/eval-helpers";
+import { bunSpawnFxSync } from "./fx-spawn";
 import { infoPanel, panelReports, showsPanel, type InfoPanel, type PanelReport, type PanelTitle } from "./info-panel";
 import { parseCompleteJsonlLines } from "./saved-sessions";
 import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, heldFakeGatewayFinalText, shellQuote, startDynamicFakeGateway, TmuxSession } from "./tmux-helpers";
@@ -31,6 +32,7 @@ export class Profile {
   private readonly answers = new Map<string, string>();
   private readonly held = new Map<string, Held>();
   private readonly scripted = new Map<string, Reply[]>();
+  private readonly routes: Array<{ match: (body: string) => boolean; reply: Reply }> = [];
   private readonly shells: Shell[] = [];
   private blocked = false;
 
@@ -44,6 +46,8 @@ export class Profile {
       mkdirSync(join(this.home, ".fx"), { recursive: true, mode: 0o700 });
       mkdirSync(this.workspace);
       gateway = startDynamicFakeGateway((body) => {
+        const route = this.routes.find((entry) => entry.match(body));
+        if (route) return route.reply();
         const prompt = [...this.answers.keys(), ...this.held.keys(), ...this.scripted.keys()]
           .map((text) => [text, body.lastIndexOf(text)] as const)
           .filter(([, at]) => at >= 0)
@@ -99,6 +103,12 @@ export class Profile {
   /// that calls a tool asks again with its result.
   script(prompt: string, replies: Reply[]) {
     this.scripted.set(prompt, [...replies]);
+  }
+
+  /// The requests `match` picks take `reply`, before any prompt's: a
+  /// subagent's request holds its task, which its parent's requests quote too.
+  route(match: (body: string) => boolean, reply: Reply) {
+    this.routes.push({ match, reply });
   }
 
   /// Writes the profile's `~/.fx/settings.json`.
@@ -176,7 +186,8 @@ export class Profile {
 
   /// Whether a later fx opens session `id`, as `fx --resume <id>` would.
   async resumable(id: string): Promise<boolean> {
-    const result = Bun.spawnSync([this.bin, "session", "--id", id, "--json"], {
+    const result = bunSpawnFxSync(["session", "--id", id, "--json"], {
+      bin: this.bin,
       cwd: this.workspace,
       env: { PATH: process.env.PATH ?? "", HOME: this.home, FX_SOUND: "0", FX_AUTO_UPGRADE: "0", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1" },
       stdout: "pipe",
@@ -326,13 +337,15 @@ export class Shell {
   }
 
   /// `/fork` with the prompt `up` rows above the newest selected, and the
-  /// fork it opened. The fork's prompt is left out of the composer.
+  /// fork it opened. The menu opens on the row below the newest prompt
+  /// (D119), so that takes one more Up. The fork's prompt is left out of the
+  /// composer.
   async fork(up: number): Promise<string> {
     return this.switching(async () => {
       await this.session.sendKeys("C-u");
       await this.session.sendText("/fork");
       await this.session.waitForText("enter fork", TIMEOUT);
-      for (let n = 0; n < up; n++) await this.session.sendKeys("Up");
+      for (let n = 0; n <= up; n++) await this.session.sendKeys("Up");
       await this.session.sendKeys("Enter");
       await this.session.waitForText("session forked", TIMEOUT);
       await settled(this.session);

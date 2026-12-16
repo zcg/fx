@@ -35,6 +35,40 @@ const body_indent: usize = 2;
 const body_indent_text = "  ";
 /// The script's language, which names the code panel and picks its highlighter.
 const script_language = "javascript";
+
+fn titleStyle(styles: Styles) []const u8 {
+    if (styles.tool_title_style.len > 0) return styles.tool_title_style;
+    if (styles.system_notice_label_style.len > 0) return styles.system_notice_label_style;
+    return styles.notice_information_style;
+}
+
+fn toolNameStyle(styles: Styles) []const u8 {
+    if (styles.tool_name_style.len > 0) return styles.tool_name_style;
+    if (styles.notice_information_style.len > 0) return styles.notice_information_style;
+    return titleStyle(styles);
+}
+
+fn mutedStyle(styles: Styles) []const u8 {
+    if (styles.muted_style.len > 0) return styles.muted_style;
+    return styles.dim_style;
+}
+
+fn successStyle(styles: Styles) []const u8 {
+    if (styles.success_style.len > 0) return styles.success_style;
+    return styles.notice_success_style;
+}
+
+fn warningStyle(styles: Styles) []const u8 {
+    if (styles.warning_style.len > 0) return styles.warning_style;
+    if (styles.notice_warning_style.len > 0) return styles.notice_warning_style;
+    return mutedStyle(styles);
+}
+
+fn errorStyle(styles: Styles) []const u8 {
+    if (styles.error_style.len > 0) return styles.error_style;
+    if (styles.notice_error_style.len > 0) return styles.notice_error_style;
+    return styles.red_style;
+}
 /// One codemode call's card: the rows that draw it, in order.
 pub const Card = struct {
     /// The card's rows, each ending with a newline. No row is wider than the
@@ -55,8 +89,8 @@ pub const Input = struct {
     /// The entry of the call whose row draws the card. Every row's provenance
     /// names it, so the card belongs to that row and needs no block kind.
     entry_id: u32,
-    /// The call's `arguments_json.script`. A missing, empty, or blank script
-    /// draws no card at all, so `render` returns null.
+    /// The call's `arguments_json.script` (or its `code` alias). A missing,
+    /// empty, or blank script draws no card at all, so `render` returns null.
     script: []const u8,
     /// Whether the card draws its own `● Codemode` header. The compact row
     /// replaces its status line, so it needs one; Ctrl+O already has the
@@ -77,6 +111,10 @@ pub const Input = struct {
     detail_json: ?[]const u8 = null,
     /// The call's outcome, when known. A failure adds its word to the header.
     outcome: ?types.ToolOutcomeKind = null,
+    /// Script-level elapsed time in milliseconds, when the caller knows it.
+    /// When null, `render` reads `elapsed_ms` from `detail_json` (the bridge
+    /// publishes it with each progress snapshot).
+    elapsed_ms: ?u64 = null,
     /// Show every script line, nested call, and output line instead of the
     /// first few of each.
     expanded: bool = false,
@@ -106,7 +144,24 @@ pub fn render(alloc: Allocator, input: Input) !?Card {
     var rows: std.ArrayList(LineProvenance) = .empty;
     errdefer rows.deinit(alloc);
 
-    if (input.show_header) try appendHeader(alloc, &out, &rows, input, provenance, width);
+    // A structured snapshot is the call's own record of its nested calls; the
+    // result body is the script's own output and never carries call rows.
+    var calls: std.ArrayList(NestedCall) = .empty;
+    defer calls.deinit(alloc);
+    var detail_document: ?std.json.Parsed(std.json.Value) = null;
+    defer if (detail_document) |*document| document.deinit();
+
+    // A large result carries the model-facing stored-result wrapper around its
+    // preview. The wrapper is plumbing, never card content.
+    const body = if (input.result) |raw| result_store.storedPreview(raw) orelse raw else null;
+    const externalized = body != null and body.?.ptr != input.result.?.ptr;
+    const output = body orelse "";
+    var detail_overflow = false;
+    var detail_elapsed_ms: ?u64 = null;
+    try parseDetailCalls(alloc, input.detail_json, &detail_document, &calls, &detail_overflow, &detail_elapsed_ms);
+    const elapsed_ms = input.elapsed_ms orelse detail_elapsed_ms;
+
+    if (input.show_header) try appendHeader(alloc, &out, &rows, input, elapsed_ms, provenance, width);
 
     // The script is model-written. Keep its lines and tabs, but show every
     // other control byte as its escape so it cannot move the terminal cursor,
@@ -145,21 +200,6 @@ pub fn render(alloc: Allocator, input: Input) !?Card {
         }
     }
 
-    // A structured snapshot is the call's own record of its nested calls; the
-    // result body is the script's own output and never carries call rows.
-    var calls: std.ArrayList(NestedCall) = .empty;
-    defer calls.deinit(alloc);
-    var detail_document: ?std.json.Parsed(std.json.Value) = null;
-    defer if (detail_document) |*document| document.deinit();
-
-    // A large result carries the model-facing stored-result wrapper around its
-    // preview. The wrapper is plumbing, never card content.
-    const body = if (input.result) |raw| result_store.storedPreview(raw) orelse raw else null;
-    const externalized = body != null and body.?.ptr != input.result.?.ptr;
-    const output = body orelse "";
-    var detail_overflow = false;
-    try parseDetailCalls(alloc, input.detail_json, &detail_document, &calls, &detail_overflow);
-
     // Calls past the record's cap have no row, so the flag stands for them.
     const overflow = detail_overflow;
     const shown_calls = if (input.expanded) calls.items.len else @min(calls.items.len, collapsed_calls);
@@ -178,8 +218,7 @@ pub fn render(alloc: Allocator, input: Input) !?Card {
     }
 
     var output_budget: usize = if (input.expanded) std.math.maxInt(usize) else collapsed_output_lines;
-    const before_style = if (input.outcome == .failed) input.styles.notice_error_style else input.styles.system_notice_text_style;
-    const before_complete = try appendOutput(alloc, &out, &rows, output, &output_budget, input.styles, before_style, provenance, width);
+    const before_complete = try appendOutput(alloc, &out, &rows, output, &output_budget, input.styles, provenance, width);
     if (!before_complete) {
         try appendPlainRow(alloc, &out, &rows, "... (more output; Ctrl+O for all)", input.styles, provenance, width);
     }
@@ -207,24 +246,36 @@ fn appendHeader(
     out: *std.ArrayList(u8),
     rows: *std.ArrayList(LineProvenance),
     input: Input,
+    elapsed_ms: ?u64,
     provenance: LineProvenance,
     width: u16,
 ) !void {
     var row: std.ArrayList(u8) = .empty;
     defer row.deinit(alloc);
-    try row.appendSlice(alloc, input.styles.system_notice_label_style);
+    try row.appendSlice(alloc, titleStyle(input.styles));
     try row.appendSlice(alloc, "● ");
     try row.appendSlice(alloc, input.styles.reset_style);
-    try row.appendSlice(alloc, input.styles.system_notice_text_style);
+    try row.appendSlice(alloc, titleStyle(input.styles));
     try row.appendSlice(alloc, "Codemode");
     try row.appendSlice(alloc, input.styles.reset_style);
     if (outcomeSuffix(input.styles, input.outcome)) |suffix| {
-        try row.appendSlice(alloc, input.styles.dim_style);
+        try row.appendSlice(alloc, mutedStyle(input.styles));
         try row.appendSlice(alloc, " · ");
         try row.appendSlice(alloc, input.styles.reset_style);
         try row.appendSlice(alloc, suffix.style);
         try row.appendSlice(alloc, suffix.word);
         try row.appendSlice(alloc, input.styles.reset_style);
+    }
+    const settled = input.outcome != null and input.outcome.? != .deferred;
+    if (elapsed_ms) |elapsed| {
+        if (elapsed > 0 or settled) {
+            const label = try durationLabel(alloc, elapsed);
+            defer alloc.free(label);
+            try row.appendSlice(alloc, mutedStyle(input.styles));
+            try row.appendSlice(alloc, if (settled) " · Took " else " · ");
+            try row.appendSlice(alloc, label);
+            try row.appendSlice(alloc, input.styles.reset_style);
+        }
     }
     try appendStyledRow(alloc, out, rows, row.items, input.styles.reset_style, provenance, width);
 }
@@ -233,11 +284,11 @@ fn appendHeader(
 /// reads in. A completed or deferred call says nothing: the card itself shows
 /// that the call ran.
 fn outcomeSuffix(styles: Styles, outcome: ?types.ToolOutcomeKind) ?struct { word: []const u8, style: []const u8 } {
-    return switch (outcome orelse return .{ .word = "running", .style = styles.dim_style }) {
+    return switch (outcome orelse return .{ .word = "running", .style = warningStyle(styles) }) {
         .completed, .deferred => null,
-        .failed => .{ .word = "failed", .style = styles.red_style },
-        .denied => .{ .word = "denied", .style = styles.dim_style },
-        .cancelled => .{ .word = "cancelled", .style = styles.dim_style },
+        .failed => .{ .word = "failed", .style = errorStyle(styles) },
+        .denied => .{ .word = "denied", .style = warningStyle(styles) },
+        .cancelled => .{ .word = "cancelled", .style = warningStyle(styles) },
     };
 }
 
@@ -300,14 +351,15 @@ fn appendCallRow(
         "interrupted"
     else
         call.outcome;
-    const detail = if (call.duration_text.len > 0)
-        try alloc.print("{f} ({f})", .{ text_utils.terminalSafe(outcome_label), text_utils.terminalSafe(call.duration_text) })
-    else if (call.duration_ms) |millis| blk: {
-        const duration = try durationLabel(alloc, millis);
-        defer alloc.free(duration);
-        break :blk try alloc.print("{f} ({s})", .{ text_utils.terminalSafe(outcome_label), duration });
-    } else try alloc.print("{f}", .{text_utils.terminalSafe(outcome_label)});
-    defer alloc.free(detail);
+    const safe_outcome = try alloc.print("{f}", .{text_utils.terminalSafe(outcome_label)});
+    defer alloc.free(safe_outcome);
+    const duration_text: ?[]u8 = if (call.duration_text.len > 0)
+        try alloc.dupe(u8, call.duration_text)
+    else if (call.duration_ms) |millis|
+        try durationLabel(alloc, millis)
+    else
+        null;
+    defer if (duration_text) |duration| alloc.free(duration);
 
     var row: std.ArrayList(u8) = .empty;
     defer row.deinit(alloc);
@@ -316,19 +368,29 @@ fn appendCallRow(
     try row.appendSlice(alloc, callMarker(kind));
     try row.appendSlice(alloc, styles.reset_style);
     try row.append(alloc, ' ');
-    try row.appendSlice(alloc, styles.system_notice_text_style);
+    try row.appendSlice(alloc, toolNameStyle(styles));
     try row.appendSlice(alloc, name);
     try row.appendSlice(alloc, styles.reset_style);
     if (args_text.len > 0) {
         try row.append(alloc, ' ');
-        try row.appendSlice(alloc, styles.dim_style);
+        try row.appendSlice(alloc, mutedStyle(styles));
         try row.appendSlice(alloc, args_text);
         try row.appendSlice(alloc, styles.reset_style);
     }
     try row.append(alloc, ' ');
-    try row.appendSlice(alloc, styles.dim_style);
-    try row.appendSlice(alloc, detail);
+    try row.appendSlice(alloc, callOutcomeStyle(styles, kind));
+    try row.appendSlice(alloc, safe_outcome);
     try row.appendSlice(alloc, styles.reset_style);
+    if (duration_text) |duration| {
+        const safe_duration = try alloc.print("{f}", .{text_utils.terminalSafe(duration)});
+        defer alloc.free(safe_duration);
+        try row.append(alloc, ' ');
+        try row.appendSlice(alloc, mutedStyle(styles));
+        try row.append(alloc, '(');
+        try row.appendSlice(alloc, safe_duration);
+        try row.append(alloc, ')');
+        try row.appendSlice(alloc, styles.reset_style);
+    }
     try appendStyledRow(alloc, out, rows, row.items, styles.reset_style, provenance, width);
 
     if (call.error_text.len > 0) {
@@ -338,9 +400,9 @@ fn appendCallRow(
         defer alloc.free(safe_error);
         try error_row.appendSlice(alloc, "    ");
         const error_style = switch (kind) {
-            .failed => styles.notice_error_style,
-            .stopped => styles.notice_warning_style,
-            .running, .ok => styles.notice_error_style,
+            .failed => errorStyle(styles),
+            .stopped => warningStyle(styles),
+            .running, .ok => errorStyle(styles),
         };
         try error_row.appendSlice(alloc, error_style);
         try error_row.appendSlice(alloc, safe_error);
@@ -376,16 +438,54 @@ fn callMarker(kind: CallKind) []const u8 {
 
 fn callMarkerStyle(styles: Styles, kind: CallKind) []const u8 {
     return switch (kind) {
-        .running => styles.notice_warning_style,
-        .ok => styles.notice_success_style,
-        .failed => styles.red_style,
-        .stopped => styles.dim_style,
+        .running => warningStyle(styles),
+        .ok => successStyle(styles),
+        .failed => errorStyle(styles),
+        .stopped => mutedStyle(styles),
+    };
+}
+
+fn callOutcomeStyle(styles: Styles, kind: CallKind) []const u8 {
+    return switch (kind) {
+        .running => warningStyle(styles),
+        .ok => successStyle(styles),
+        .failed => errorStyle(styles),
+        .stopped => warningStyle(styles),
     };
 }
 
 /// The output's rows, wrapped to the card's width, until the budget runs out.
 /// False means the budget cut the text, so the caller can say where the rest
 /// is. A zero budget draws nothing.
+fn isTextOutputMarker(line: []const u8) bool {
+    return std.mem.startsWith(u8, line, "==> text ") and std.mem.endsWith(u8, line, " <==");
+}
+
+/// Picks the row style for one result line: text markers carry the title
+/// accent, console tags and headings read as warning, console lines and
+/// empty lines stay muted, the failure headline is an error, and ordinary
+/// script text keeps the normal result style.
+fn outputLineStyle(styles: Styles, line: []const u8, in_console: *bool) []const u8 {
+    if (std.mem.eql(u8, line, "<console_output>")) {
+        in_console.* = true;
+        return warningStyle(styles);
+    }
+    if (std.mem.eql(u8, line, "</console_output>")) {
+        in_console.* = false;
+        return warningStyle(styles);
+    }
+    if (isTextOutputMarker(line)) return titleStyle(styles);
+    if (in_console.*) return mutedStyle(styles);
+    if (std.mem.startsWith(u8, line, "codemode script failed:")) return errorStyle(styles);
+    if (std.mem.eql(u8, line, "Partial output before failure:") or
+        std.mem.eql(u8, line, "Console output before failure:") or
+        std.mem.startsWith(u8, line, "Last nested output before failure"))
+    {
+        return warningStyle(styles);
+    }
+    return styles.system_notice_text_style;
+}
+
 fn appendOutput(
     alloc: Allocator,
     out: *std.ArrayList(u8),
@@ -393,15 +493,16 @@ fn appendOutput(
     text: []const u8,
     budget: *usize,
     styles: Styles,
-    line_style: []const u8,
     provenance: LineProvenance,
     width: u16,
 ) !bool {
+    var in_console = false;
     var start: usize = 0;
     while (start < text.len) {
         if (budget.* == 0) return false;
         const end = std.mem.findScalarPos(u8, text, start, '\n') orelse text.len;
         const line = std.mem.trimEnd(u8, text[start..end], "\r");
+        const line_style = outputLineStyle(styles, line, &in_console);
         if (!try appendOutputRow(alloc, out, rows, line, budget, styles, line_style, provenance, width)) return false;
         start = if (end < text.len) end + 1 else text.len;
     }
@@ -596,6 +697,7 @@ fn parseDetailCalls(
     document: *?std.json.Parsed(std.json.Value),
     calls: *std.ArrayList(NestedCall),
     overflow: *bool,
+    elapsed_ms: *?u64,
 ) !void {
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, detail_json orelse return, .{}) catch return;
     // Every early return releases the document unless the caller keeps it.
@@ -609,6 +711,15 @@ fn parseDetailCalls(
         .bool => |value| value,
         else => false,
     };
+    elapsed_ms.* = null;
+    if (root.get("elapsed_ms")) |value| {
+        switch (value) {
+            .integer => |number| if (number >= 0) {
+                elapsed_ms.* = @as(u64, @intCast(number));
+            },
+            else => {},
+        }
+    }
     const items = switch (root.get("calls") orelse return) {
         .array => |array| array.items,
         else => return,
@@ -728,7 +839,7 @@ test "a running codemode call shows its script and nothing else" {
     try expectCardRows(card, test_entry_id);
     const plain = try stripAnsi(alloc, card.bytes);
     defer alloc.free(plain);
-    try std.testing.expect(std.mem.startsWith(u8, card.bytes, "<label>● <reset><text>Codemode<reset><dim> · <reset><dim>running<reset>\n"));
+    try std.testing.expect(std.mem.startsWith(u8, card.bytes, "<label>● <reset><label>Codemode<reset><dim> · <reset><dim>running<reset>\n"));
     try std.testing.expect(std.mem.find(u8, plain, "javascript") != null);
     try std.testing.expect(std.mem.find(u8, plain, "const files = tools.list();") != null);
     try std.testing.expect(std.mem.find(u8, plain, "run_command") != null);
@@ -772,9 +883,9 @@ test "a finished codemode call lists its nested calls and its output" {
     defer card.deinit(alloc);
 
     try expectCardRows(card, test_entry_id);
-    try std.testing.expect(std.mem.startsWith(u8, card.bytes, "<label>● <reset><text>Codemode<reset>\n"));
-    try std.testing.expect(std.mem.find(u8, card.bytes, "  <ok>✓<reset> <text>read_file<reset> <dim>ok (12ms)<reset>\n") != null);
-    try std.testing.expect(std.mem.find(u8, card.bytes, "  <ok>✓<reset> <text>run_command<reset> <dim>ok (123ms)<reset>\n") != null);
+    try std.testing.expect(std.mem.startsWith(u8, card.bytes, "<label>● <reset><label>Codemode<reset>\n"));
+    try std.testing.expect(std.mem.find(u8, card.bytes, "  <ok>✓<reset> <label>read_file<reset> <ok>ok<reset> <dim>(12ms)<reset>\n") != null);
+    try std.testing.expect(std.mem.find(u8, card.bytes, "  <ok>✓<reset> <label>run_command<reset> <ok>ok<reset> <dim>(123ms)<reset>\n") != null);
     // Calls are rows, never text, and the result body is the output.
     try std.testing.expect(std.mem.find(u8, card.bytes, "Nested tool calls") == null);
     try std.testing.expect(std.mem.find(u8, card.bytes, "  <text>done<reset>\n") != null);
@@ -796,9 +907,9 @@ test "a failed call names its outcome in the header and keeps its body" {
     defer card.deinit(alloc);
 
     try expectCardRows(card, test_entry_id);
-    try std.testing.expect(std.mem.startsWith(u8, card.bytes, "<label>● <reset><text>Codemode<reset><dim> · <reset><red>failed<reset>\n"));
-    try std.testing.expect(std.mem.find(u8, card.bytes, "  <ok>✓<reset> <text>read_file<reset> <dim>ok (5ms)<reset>\n") != null);
-    try std.testing.expect(std.mem.find(u8, card.bytes, "  <red>✗<reset> <text>run_command<reset> <dim>failure (7ms)<reset>\n") != null);
+    try std.testing.expect(std.mem.startsWith(u8, card.bytes, "<label>● <reset><label>Codemode<reset><dim> · <reset><red>failed<reset>\n"));
+    try std.testing.expect(std.mem.find(u8, card.bytes, "  <ok>✓<reset> <label>read_file<reset> <ok>ok<reset> <dim>(5ms)<reset>\n") != null);
+    try std.testing.expect(std.mem.find(u8, card.bytes, "  <red>✗<reset> <label>run_command<reset> <red>failure<reset> <dim>(7ms)<reset>\n") != null);
     const plain = try stripAnsi(alloc, card.bytes);
     defer alloc.free(plain);
     // The failure headline is the output, so the failure it reads stays.
@@ -823,8 +934,8 @@ test "a structured detail snapshot supplies the nested calls" {
     defer card.deinit(alloc);
 
     try expectCardRows(card, test_entry_id);
-    try std.testing.expect(std.mem.find(u8, card.bytes, "  <ok>✓<reset> <text>read_file<reset> <dim>a.txt<reset> <dim>ok (12ms)<reset>\n") != null);
-    try std.testing.expect(std.mem.find(u8, card.bytes, "  <red>✗<reset> <text>run_command<reset> <dim>git diff<reset> <dim>error (45ms)<reset>\n") != null);
+    try std.testing.expect(std.mem.find(u8, card.bytes, "  <ok>✓<reset> <label>read_file<reset> <dim>a.txt<reset> <ok>ok<reset> <dim>(12ms)<reset>\n") != null);
+    try std.testing.expect(std.mem.find(u8, card.bytes, "  <red>✗<reset> <label>run_command<reset> <dim>git diff<reset> <red>error<reset> <dim>(45ms)<reset>\n") != null);
     try std.testing.expect(std.mem.find(u8, card.bytes, "  <text>done<reset>\n") != null);
 
     // Without a parseable snapshot there are no call rows; the body is output.
@@ -837,7 +948,7 @@ test "a structured detail snapshot supplies the nested calls" {
         .styles = test_styles,
     })) orelse return error.TestExpectedCard;
     defer fallback.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, fallback.bytes, "<text>read_file<reset>") == null);
+    try std.testing.expect(std.mem.find(u8, fallback.bytes, "<label>read_file<reset>") == null);
     try std.testing.expect(std.mem.find(u8, fallback.bytes, "<text>done<reset>") != null);
 
     // Valid JSON without calls releases its document and has no call rows.
@@ -850,7 +961,7 @@ test "a structured detail snapshot supplies the nested calls" {
         .styles = test_styles,
     })) orelse return error.TestExpectedCard;
     defer no_calls.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, no_calls.bytes, "<text>read_file<reset>") == null);
+    try std.testing.expect(std.mem.find(u8, no_calls.bytes, "<label>read_file<reset>") == null);
     try std.testing.expect(std.mem.find(u8, no_calls.bytes, "<text>done<reset>") != null);
 
     // The producer's overflow flag has no call row, so it gets its own note.
@@ -1128,6 +1239,92 @@ test "a nested call's long duration reads in seconds" {
     const plain = try stripAnsi(alloc, card.bytes);
     defer alloc.free(plain);
     try std.testing.expect(std.mem.find(u8, plain, "ok (31.5s)") != null);
+}
+
+test "semantic styles and elapsed time style the header, calls, and output" {
+    const alloc = std.testing.allocator;
+    const semantic_styles: Styles = .{
+        .system_notice_label_style = "<label>",
+        .system_notice_text_style = "<text>",
+        .reset_style = "<reset>",
+        .dim_style = "<dim>",
+        .red_style = "<red>",
+        .notice_success_style = "<ok>",
+        .tool_title_style = "<title>",
+        .tool_name_style = "<name>",
+        .muted_style = "<muted>",
+        .success_style = "<success>",
+        .warning_style = "<warning>",
+        .error_style = "<error>",
+    };
+    var card = (try render(alloc, .{
+        .entry_id = test_entry_id,
+        .script = "text(\"first\");\ntext(\"second\");\nconsole.log(\"logged\");",
+        .detail_json = "{\"elapsed_ms\":1250,\"calls\":[{\"name\":\"read_file\",\"status\":\"ok\",\"duration_ms\":12}]}",
+        .result = "==> text 1/2 <==\nfirst\n==> text 2/2 <==\nsecond\n<console_output>\nlogged\n</console_output>\n",
+        .outcome = .completed,
+        .expanded = true,
+        .cols = 120,
+        .styles = semantic_styles,
+    })) orelse return error.TestExpectedCard;
+    defer card.deinit(alloc);
+
+    try std.testing.expect(std.mem.startsWith(u8, card.bytes, "<title>● <reset><title>Codemode<reset><muted> · Took 1.3s<reset>\n"));
+    try std.testing.expect(std.mem.find(u8, card.bytes, "  <success>✓<reset> <name>read_file<reset> <success>ok<reset> <muted>(12ms)<reset>\n") != null);
+    try std.testing.expect(std.mem.find(u8, card.bytes, "  <title>==> text 1/2 <==<reset>\n") != null);
+    try std.testing.expect(std.mem.find(u8, card.bytes, "  <text>first<reset>\n") != null);
+    try std.testing.expect(std.mem.find(u8, card.bytes, "  <warning><console_output><reset>\n") != null);
+    try std.testing.expect(std.mem.find(u8, card.bytes, "  <muted>logged<reset>\n") != null);
+    try std.testing.expect(std.mem.find(u8, card.bytes, "  <warning></console_output><reset>\n") != null);
+}
+
+test "a running card with a progress snapshot shows its elapsed time" {
+    const alloc = std.testing.allocator;
+    var card = (try render(alloc, .{
+        .entry_id = test_entry_id,
+        .script = "await tools.call(\"run_command\", { command: \"zig build\" });",
+        .detail_json = "{\"elapsed_ms\":2500,\"calls\":[]}",
+        .cols = 120,
+        .styles = test_styles,
+    })) orelse return error.TestExpectedCard;
+    defer card.deinit(alloc);
+    try std.testing.expect(std.mem.startsWith(u8, card.bytes, "<label>● <reset><label>Codemode<reset><dim> · <reset><dim>running<reset><dim> · 2.5s<reset>\n"));
+}
+
+test "a failed card styles its headline, sections, partial text, and console" {
+    const alloc = std.testing.allocator;
+    var card = (try render(alloc, .{
+        .entry_id = test_entry_id,
+        .script = "text(\"first\");\nconsole.log(\"logged\");\nthrow new Error(\"boom\");",
+        .result = "codemode script failed: ScriptError: boom\n\nPartial output before failure:\n==> text 1/2 <==\nfirst\n==> text 2/2 <==\nsecond\n\nConsole output before failure:\n<console_output>\nlogged\n</console_output>",
+        .outcome = .failed,
+        .expanded = true,
+        .cols = 120,
+        .styles = test_styles,
+    })) orelse return error.TestExpectedCard;
+    defer card.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, card.bytes, "  <red>codemode script failed: ScriptError: boom<reset>\n") != null);
+    try std.testing.expect(std.mem.find(u8, card.bytes, "  <dim>Partial output before failure:<reset>\n") != null);
+    try std.testing.expect(std.mem.find(u8, card.bytes, "  <text>first<reset>\n") != null);
+    try std.testing.expect(std.mem.find(u8, card.bytes, "  <dim><console_output><reset>\n") != null);
+    try std.testing.expect(std.mem.find(u8, card.bytes, "  <dim>logged<reset>\n") != null);
+}
+
+test "empty styles draw no style tokens and still show Took" {
+    const alloc = std.testing.allocator;
+    var card = (try render(alloc, .{
+        .entry_id = test_entry_id,
+        .script = "text(\"done\");",
+        .detail_json = "{\"elapsed_ms\":900,\"calls\":[]}",
+        .result = "done\n",
+        .outcome = .completed,
+        .cols = 80,
+        .styles = .{},
+    })) orelse return error.TestExpectedCard;
+    defer card.deinit(alloc);
+    try std.testing.expect(std.mem.startsWith(u8, card.bytes, "● Codemode · Took 900ms\n"));
+    try std.testing.expect(std.mem.find(u8, card.bytes, "<reset>") == null);
+    try std.testing.expect(std.mem.find(u8, card.bytes, "<label>") == null);
 }
 
 /// A script of `count` plain statements, for the clipping tests.

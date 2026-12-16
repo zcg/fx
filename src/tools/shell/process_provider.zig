@@ -44,6 +44,10 @@ fn captureToken(
 
 /// Parses a process id from the text fx records beside a token.
 fn parsePid(pid_text: []const u8) !std.posix.pid_t {
+    if (comptime builtin.target.os.tag == .windows) {
+        const number = try std.fmt.parseInt(io_mod.ProcessId, pid_text, 10);
+        return io_mod.pidFromNumber(number);
+    }
     return std.fmt.parseInt(std.posix.pid_t, pid_text, 10);
 }
 
@@ -255,8 +259,7 @@ fn signalProcess(
         .unavailable => return error.ProcessIdentityIndeterminate,
     }
     if (!host.current().process_control) return error.Unsupported;
-    const pid = std.fmt.parseInt(std.posix.pid_t, pid_text, 10) catch
-        return error.InvalidPid;
+    const pid = parsePid(pid_text) catch return error.InvalidPid;
     var tracker = try process_tree.Tracker.init(alloc);
     defer tracker.deinit();
     return terminateTracked(&tracker, pid);
@@ -335,6 +338,7 @@ const ScriptedMacOS = struct {
 const scripted_token = "macos:00112233445566778899aabbccddeeff:100:7";
 
 test "a macOS capture of a process that cannot be read says so, not that it is gone" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     ScriptedMacOS.reset();
     ScriptedMacOS.bsd = .{ .failed = .PERM };
     try std.testing.expectError(
@@ -360,6 +364,7 @@ test "a macOS capture of a process that cannot be read says so, not that it is g
 }
 
 test "FXC-2431: a macOS capture with a negative read length reads its errno" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     ScriptedMacOS.reset();
     ScriptedMacOS.bsd = .{ .negative = .SRCH };
     try std.testing.expectError(
@@ -381,6 +386,7 @@ test "FXC-2431: a macOS capture with a negative read length reads its errno" {
 }
 
 test "a macOS capture of a process that is gone says so" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     ScriptedMacOS.reset();
     ScriptedMacOS.bsd = .{ .failed = .SRCH };
     try std.testing.expectError(
@@ -394,6 +400,7 @@ test "a macOS capture of a process that is gone says so" {
 }
 
 test "a macOS capture that reads the process gives its token, and fails when the boot session cannot be read" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     ScriptedMacOS.reset();
     const token = try macOSProviderToken(ScriptedMacOS, 7);
     try std.testing.expectEqualStrings(scripted_token, token.view());
@@ -411,6 +418,7 @@ test "a macOS capture that reads the process gives its token, and fails when the
 }
 
 test "a macOS process that cannot be read matches as unavailable, and one that is gone as missing" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const expected = try process_identity.ProcessInstanceToken.parse(scripted_token);
 
     ScriptedMacOS.reset();
@@ -495,6 +503,7 @@ const ScriptedTracker = struct {
 };
 
 test "a signal that reaches no process and met a scan that skipped one is indeterminate, not gone" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var tracker: ScriptedTracker = .{ .scan_incomplete = true };
     try std.testing.expectError(
         error.ProcessIdentityIndeterminate,
@@ -505,6 +514,7 @@ test "a signal that reaches no process and met a scan that skipped one is indete
 }
 
 test "a signal that reaches no process because the delivery was refused is indeterminate, not gone" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     // EPERM on the capture or on the kill, as for a root-owned process.
     var tracker: ScriptedTracker = .{ .delivery_incomplete = true };
     try std.testing.expectError(
@@ -523,6 +533,7 @@ test "a signal that reaches no process because the delivery was refused is indet
 }
 
 test "a signal that reaches no process, with nothing unreadable or refused, says it is gone" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var tracker: ScriptedTracker = .{};
     try std.testing.expectError(
         error.ProcessNotFound,
@@ -533,6 +544,7 @@ test "a signal that reaches no process, with nothing unreadable or refused, says
 }
 
 test "a signal that reaches the process returns, and sends no kill once it has ended" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var tracker: ScriptedTracker = .{ .delivered = 1 };
     try terminateTracked(&tracker, 7);
     try std.testing.expectEqual(@as(usize, 1), tracker.term_signals);
@@ -540,6 +552,7 @@ test "a signal that reaches the process returns, and sends no kill once it has e
 }
 
 test "a tracker that cannot refresh says gone for a missing process and unavailable for the rest" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const cases = [_]struct {
         refresh_error: anyerror,
         expected: process_provider.ProviderError,
@@ -613,6 +626,7 @@ const StaleErrnoMacOS = struct {
 };
 
 test "a macOS capture whose read fails with an errno left by an earlier call says unavailable, not gone" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     StaleErrnoRaw.errno = @backingInt(std.c.E.SRCH);
     try std.testing.expectError(
         error.ProcessIdentityUnavailable,

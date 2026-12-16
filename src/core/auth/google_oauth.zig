@@ -4,7 +4,7 @@ const build_options = @import("build_options");
 const browser_callback = @import("browser_callback.zig");
 const credentials = @import("credentials.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
-const experiments = @import("../config/experiments.zig");
+const signal_disposition = @import("../shared/signal_disposition.zig");
 const dpop = @import("dpop.zig");
 const google_refresh = @import("google_refresh.zig");
 const google_session = @import("google_session.zig");
@@ -34,6 +34,8 @@ pub const authorize_url = "https://accounts.google.com/o/oauth2/v2/auth";
 pub const token_url = "https://oauth2.googleapis.com/token";
 pub const revoke_url = "https://oauth2.googleapis.com/revoke";
 pub const connections_url = "https://myaccount.google.com/connections";
+pub const plan_upgrade_url = "https://ai.dev/ultra";
+pub const plan_help_url = "https://ai.dev/connect";
 
 pub const required_scope = "https://www.googleapis.com/auth/generative-language.peruserquota";
 pub const browser_scope = "openid email profile " ++ required_scope;
@@ -544,7 +546,9 @@ const LoginInterrupt = if (supports_cli_interrupt) struct {
     }
 
     const Scope = struct {
-        old_sigint: std.posix.Sigaction = undefined,
+        /// Null when SIGINT started ignored, as in a shell's background job,
+        /// and the install left it so (`signal_disposition.zig`).
+        old_sigint: ?std.posix.Sigaction = null,
         installed: bool = false,
 
         fn install() Scope {
@@ -555,14 +559,14 @@ const LoginInterrupt = if (supports_cli_interrupt) struct {
                 .flags = 0,
             };
             var scope = Scope{};
-            std.posix.sigaction(std.posix.SIG.INT, &action, &scope.old_sigint);
+            scope.old_sigint = signal_disposition.installUnlessIgnored(std.posix.SIG.INT, &action);
             scope.installed = true;
             return scope;
         }
 
         fn deinit(self: *Scope) void {
             if (!self.installed) return;
-            std.posix.sigaction(std.posix.SIG.INT, &self.old_sigint, null);
+            if (self.old_sigint) |old| std.posix.sigaction(std.posix.SIG.INT, &old, null);
             self.installed = false;
         }
 
@@ -589,7 +593,7 @@ pub fn runLoginWithOptions(
     url_opener: host.UrlOpener,
     options: SignInOptions,
 ) ![]u8 {
-    // A hung-up terminal ends the sign-in before any request or address (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    // A hung-up terminal ends the sign-in before any request or address (`tests/tla/drivers/cli_hangup/cli_hangup.test.ts` "fx login google with stdin hung up and stdout captured prints no address and makes no request").
     try login_flow.failIfTerminalHungUp(io_mod.stdinHandle(), io_mod.stdoutHandle());
     var runtime: login_flow.SignInRuntime = .{};
     defer {
@@ -778,23 +782,29 @@ fn appendFormFields(writer: *std.Io.Writer, fields: []const [2][]const u8) !void
     }
 }
 
+/// A form body that holds the authorization code, the code verifier, the
+/// client secret, or a token. It grows as it is written, so it is written
+/// through `secret.Wiping`: each block the growth gives back is wiped first
+/// (R4.8, `tests/tla/secret/SecretWipe.tla` NoSecretReleased).
 const SecretFormBody = struct {
-    body: std.Io.Writer.Allocating,
+    alloc: Allocator,
+    bytes: []u8,
 
     fn init(alloc: Allocator, fields: []const [2][]const u8) !SecretFormBody {
-        var self: SecretFormBody = .{ .body = .init(alloc) };
-        errdefer self.deinit();
-        try appendFormFields(&self.body.writer, fields);
-        return self;
+        var wiping: secret.Wiping = .init(alloc);
+        var body: std.Io.Writer.Allocating = .init(wiping.allocator());
+        errdefer body.deinit();
+        try appendFormFields(&body.writer, fields);
+        // The result comes straight from `alloc`, so `deinit` frees it there.
+        return .{ .alloc = alloc, .bytes = try body.toOwnedSlice() };
     }
 
-    fn written(self: *SecretFormBody) []const u8 {
-        return self.body.written();
+    fn written(self: *const SecretFormBody) []const u8 {
+        return self.bytes;
     }
 
     fn deinit(self: *SecretFormBody) void {
-        std.crypto.secureZero(u8, self.body.writer.buffer);
-        self.body.deinit();
+        secret.zeroAndFree(self.alloc, self.bytes);
     }
 };
 
@@ -882,7 +892,9 @@ fn parseCodeExchangeResponse(
     dpop_nonce: ?[]u8,
     now_s: i64,
 ) !CodeExchangeResult {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch
+    // The parse holds the tokens, so every block it gives back is wiped (R4.8).
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{}) catch
         return error.InvalidGoogleOAuthResponse;
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidGoogleOAuthResponse;
@@ -1211,7 +1223,9 @@ fn optionalPositiveInt(obj: std.json.ObjectMap, key: []const u8) !?i64 {
 }
 
 fn parseRefreshResponse(alloc: Allocator, bytes: []const u8) !RefreshResponseData {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch
+    // The parse holds the tokens, so every block it gives back is wiped (R4.8).
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{}) catch
         return error.InvalidGoogleOAuthResponse;
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidGoogleOAuthResponse;
@@ -1378,14 +1392,12 @@ pub fn disconnectAccount(
     };
 }
 
-/// Revokes kept Google sign-outs queued in `pending_revocation`. While
-/// `experimental.google` is off they stay queued and nothing reaches Google.
+/// Revokes kept Google sign-outs queued in `pending_revocation`.
 pub fn retryKeptSignOuts(
     alloc: Allocator,
     transport: oauth_transport.Provider,
     before_revocation: ?oauth.BeforeRevocation,
 ) pending_revocation.RetryOutcome {
-    if (!experiments.on(.google)) return .{};
     return pending_revocation.retry(alloc, .google, .{ .context = &transport, .run = revokeKept }, before_revocation);
 }
 
@@ -1432,12 +1444,20 @@ fn effectiveHttpStatus(resp: oauth_transport.Response) u16 {
 }
 
 fn parseErrorCodeAlloc(alloc: Allocator, body: []const u8) ?[]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return null;
+    // A refused reply can quote the token it refused, so every block the
+    // parse gives back is wiped (R4.8).
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), body, .{}) catch return null;
     defer parsed.deinit();
     if (parsed.value != .object) return null;
     const err_val = parsed.value.object.get("error") orelse return null;
     if (err_val != .string or err_val.string.len == 0) return null;
     return alloc.dupe(u8, err_val.string) catch null;
+}
+
+pub fn clientConfigured() bool {
+    _ = configuredClientCredentials() catch return false;
+    return true;
 }
 
 fn configuredClientCredentials() !ClientCredentials {
@@ -1564,7 +1584,8 @@ pub fn parseManualCallbackTargetAlloc(
     };
     if (raw_query.len == 0) return error.InvalidGoogleCallbackUrl;
 
-    return alloc.print(redirect_path ++ "?{s}", .{raw_query});
+    // The query holds the authorization code.
+    return secret.allocPrint(alloc, redirect_path ++ "?{s}", .{raw_query});
 }
 
 fn parseBrowserCallbackTarget(
@@ -1632,7 +1653,9 @@ fn splitScopesAlloc(alloc: Allocator, granted: []const u8) ![][]u8 {
     var tokens = std.mem.tokenizeScalar(u8, granted, ' ');
     while (tokens.next()) |scope| {
         if (list.items.len >= max_granted_scopes) break;
-        try list.append(alloc, try alloc.dupe(u8, scope));
+        const copy = try alloc.dupe(u8, scope);
+        errdefer alloc.free(copy);
+        try list.append(alloc, copy);
     }
     return list.toOwnedSlice(alloc);
 }
@@ -2256,6 +2279,20 @@ test "Google token response checks required scope and id_token claims" {
     try testing.expectError(error.GoogleIdTokenInvalidNonce, validateIdTokenClaims(alloc, bad_nonce, "cid", "n1", now_s));
 }
 
+fn splitThreeScopes(alloc: Allocator, granted: []const u8) !void {
+    const scopes = try splitScopesAlloc(alloc, granted);
+    defer {
+        for (scopes) |scope| alloc.free(scope);
+        alloc.free(scopes);
+    }
+    try testing.expectEqual(@as(usize, 3), scopes.len);
+}
+
+test "a granted scope copied before its list could grow is freed when the growth runs out of memory" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    try testing.checkAllAllocationFailures(testing_allocator.no_resize, splitThreeScopes, .{"openid email https://www.googleapis.com/auth/cloud-platform"});
+}
+
 test "checking a Google ID token gives back no block that still holds its claims" {
     const testing_allocator = @import("../shared/testing_allocator.zig");
     const now_s: i64 = 1_700_000_000;
@@ -2276,6 +2313,163 @@ test "checking a Google ID token gives back no block that still holds its claims
         try testing.expectError(error.GoogleIdTokenInvalidAudience, validateIdTokenClaims(scan.allocator(), id_token, "other-cid", "SECRET_MARK_nonce", now_s));
         try scan.expectWiped();
     }
+}
+
+const quoted_google_token = "SECRET_MARK_google_token";
+const escaped_google_token = "\\u0053" ++ quoted_google_token[1..];
+
+/// Parses a code exchange reply whose tokens are `token_json`, text that
+/// decodes to `quoted_google_token`, and checks that no block the parse gave
+/// back still holds it.
+fn expectCodeExchangeWiped(token_json: []const u8) !void {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const now_s: i64 = 1_700_000_000;
+    const id_token = try buildTestIdToken(testing.allocator, accepted_issuer_https, "cid", now_s + 3600, "n1", "sub1", "a@b.com");
+    defer testing.allocator.free(id_token);
+    const body = try testing.allocator.print(
+        "{{\"access_token\":\"{s}\",\"refresh_token\":\"{s}\",\"expires_in\":3599,\"token_type\":\"Bearer\",\"scope\":\"openid email {s}\",\"id_token\":\"{s}\"}}",
+        .{ token_json, token_json, required_scope, id_token },
+    );
+    defer testing.allocator.free(body);
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_google_token };
+    const alloc = scan.allocator();
+    const key_text = try dpop.encodeSecretKeyAlloc(alloc, try dpop.keyPairFromSeed(@splat(0x11)));
+    var result = parseCodeExchangeResponse(alloc, body, "cid", "n1", key_text, null, now_s) catch |err| {
+        secret.zeroAndFree(alloc, key_text);
+        return err;
+    };
+    try testing.expectEqualStrings(quoted_google_token, result.tokens.access_token);
+    try testing.expectEqualStrings(quoted_google_token, result.tokens.refresh_token);
+    result.deinit(alloc);
+    try scan.expectWiped();
+}
+
+test "a Google code exchange reply with plain tokens gives back no block that still holds them" {
+    try expectCodeExchangeWiped(quoted_google_token);
+}
+
+test "a Google code exchange reply with JSON-escaped tokens gives back no block that still holds them" {
+    try expectCodeExchangeWiped(escaped_google_token);
+}
+
+test "a Google code exchange reply that fails its parse after its token gives back no block that still holds it" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_google_token };
+    const alloc = scan.allocator();
+    const key_text = try dpop.encodeSecretKeyAlloc(alloc, try dpop.keyPairFromSeed(@splat(0x11)));
+    defer secret.zeroAndFree(alloc, key_text);
+    try testing.expectError(
+        error.InvalidGoogleOAuthResponse,
+        parseCodeExchangeResponse(alloc, "{\"access_token\":\"" ++ escaped_google_token ++ "\",\"refresh_token\":", "cid", "n1", key_text, null, 1_700_000_000),
+    );
+    try scan.expectWiped();
+}
+
+/// Parses a refresh reply whose tokens are `token_json`, text that decodes
+/// to `quoted_google_token`, and checks that no block the parse gave back
+/// still holds it.
+fn expectRefreshWiped(comptime token_json: []const u8) !void {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_google_token };
+    const alloc = scan.allocator();
+    const parsed = try parseRefreshResponse(alloc, "{\"access_token\":\"" ++ token_json ++ "\",\"refresh_token\":\"" ++ token_json ++ "\",\"expires_in\":3599}");
+    try testing.expectEqualStrings(quoted_google_token, parsed.access_token);
+    secret.zeroAndFree(alloc, parsed.access_token);
+    secret.zeroAndFree(alloc, parsed.refresh_token.?);
+    try scan.expectWiped();
+}
+
+test "a Google refresh reply with plain tokens gives back no block that still holds them" {
+    try expectRefreshWiped(quoted_google_token);
+}
+
+test "a Google refresh reply with JSON-escaped tokens gives back no block that still holds them" {
+    try expectRefreshWiped(escaped_google_token);
+}
+
+test "a Google refresh reply that fails its parse after its token gives back no block that still holds it" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_google_token };
+    try testing.expectError(
+        error.InvalidGoogleOAuthResponse,
+        parseRefreshResponse(scan.allocator(), "{\"access_token\":\"" ++ escaped_google_token ++ "\",\"expires_in\":"),
+    );
+    try scan.expectWiped();
+}
+
+/// Reads the error code of a refused reply that quotes `token_json`, text
+/// that decodes to `quoted_google_token`, and checks that no block the parse
+/// gave back still holds it.
+fn expectErrorCodeWiped(comptime token_json: []const u8) !void {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_google_token };
+    const alloc = scan.allocator();
+    const code = parseErrorCodeAlloc(alloc, "{\"error\":\"invalid_grant\",\"error_description\":\"token " ++ token_json ++ " was revoked\"}") orelse
+        return error.TestExpectedErrorCode;
+    try testing.expectEqualStrings("invalid_grant", code);
+    alloc.free(code);
+    try scan.expectWiped();
+}
+
+test "a Google error reply that quotes a token plain gives back no block that still holds it" {
+    try expectErrorCodeWiped(quoted_google_token);
+}
+
+test "a Google error reply that quotes a token as a JSON escape gives back no block that still holds it" {
+    try expectErrorCodeWiped(escaped_google_token);
+}
+
+test "a Google error reply that fails its parse after a token gives back no block that still holds it" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    var scan: testing_allocator.ReleaseScan = .{ .needle = quoted_google_token };
+    try testing.expect(parseErrorCodeAlloc(scan.allocator(), "{\"error_description\":\"" ++ escaped_google_token ++ "\",\"error\":") == null);
+    try scan.expectWiped();
+}
+
+test "a Google code exchange, refresh, or revoke form body gives back no block that still holds its secrets" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    // Long enough that the body grows again after it holds the secret.
+    const long = "SECRET_MARK" ++ @as([4096]u8, @splat('x'));
+    const bodies = [_][]const [2][]const u8{
+        &.{
+            .{ "grant_type", "authorization_code" },
+            .{ "code", long },
+            .{ "code_verifier", long },
+            .{ "redirect_uri", "http://127.0.0.1:53682/oauth2callback" },
+            .{ "client_id", "cid" },
+            .{ "client_secret", long },
+        },
+        &.{
+            .{ "grant_type", "refresh_token" },
+            .{ "refresh_token", long },
+            .{ "client_id", "cid" },
+            .{ "client_secret", long },
+        },
+        &.{.{ "token", long }},
+    };
+    for (bodies) |fields| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        {
+            var body = try SecretFormBody.init(scan.allocator(), fields);
+            defer body.deinit();
+            try testing.expect(std.mem.find(u8, body.written(), "SECRET_MARK") != null);
+        }
+        try scan.expectWiped();
+    }
+}
+
+test "a pasted Google callback URL with a long code gives back no block that still holds the code" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    // Long enough that the copy grows after it holds the code.
+    const code = "SECRET_MARK" ++ @as([3900]u8, @splat('c'));
+    const query = "code=" ++ code ++ "&state=st";
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const alloc = scan.allocator();
+    const target = try parseManualCallbackTargetAlloc(alloc, "http://127.0.0.1:53682/oauth2callback?" ++ query, "http://127.0.0.1:53682/oauth2callback");
+    try testing.expectEqualStrings(redirect_path ++ "?" ++ query, target);
+    secret.zeroAndFree(alloc, target);
+    try scan.expectWiped();
 }
 
 test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears on invalid_grant, and keeps on 503" {
@@ -2343,7 +2537,7 @@ test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears
         try tmp_fx.writeFile(testing.io, .{
             .sub_path = google_session.auth_file_name,
             .data = "{\"schema_version\":1}\n",
-            .flags = .{ .permissions = .fromMode(0o600) },
+            .flags = .{ .permissions = io_mod.permissionsForMode(0o600) },
         });
         try testing.expectError(
             error.InvalidGoogleSession,
@@ -2632,8 +2826,12 @@ test "HTTP-date formatter rejects years after 9999 without panicking" {
     try testing.expectError(error.YearOutOfRange, formatHttpDateForTest(&buf, std.math.maxInt(i64)));
 }
 
+/// The most bytes of an input that `fuzzHttpDate` reads. A saved input past it
+/// reads as empty.
+const google_http_date_buffer_bytes = 128;
+
 fn fuzzHttpDate(_: void, smith: *testing.Smith) !void {
-    var buffer: [128]u8 = undefined;
+    var buffer: [google_http_date_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const parsed = parseHttpDate(buffer[0..len]) orelse return;
     var formatted_buf: [http_date_len]u8 = undefined;
@@ -2654,12 +2852,16 @@ test "HTTP-date parser handles fuzzed bytes and round-trips formatted dates" {
     });
 }
 
-test "every saved input of the google_http_date fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").google_http_date);
+test "every saved input of the google_http_date fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").google_http_date, google_http_date_buffer_bytes);
 }
 
+/// The most bytes of an input that `fuzzCallback` reads. A saved input past it
+/// reads as empty.
+const google_oauth_callback_buffer_bytes = 512;
+
 fn fuzzCallback(_: void, smith: *testing.Smith) !void {
-    var buffer: [512]u8 = undefined;
+    var buffer: [google_oauth_callback_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const input = buffer[0..len];
     const alloc = testing.allocator;
@@ -2690,8 +2892,8 @@ test "Google OAuth callback parsers handle fuzzed URLs and targets cleanly" {
     });
 }
 
-test "every saved input of the google_oauth_callback fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").google_oauth_callback);
+test "every saved input of the google_oauth_callback fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").google_oauth_callback, google_oauth_callback_buffer_bytes);
 }
 
 test "Google signOutOnDevice removes local login without revoking, and failed disconnect queues retry" {
@@ -2725,7 +2927,7 @@ test "Google signOutOnDevice removes local login without revoking, and failed di
     defer alloc.free(record_json);
     var rec_file = try fx_dir.createFile(io_mod.getIo(), "google-revocations.json", .{
         .truncate = true,
-        .permissions = .fromMode(0o600),
+        .permissions = io_mod.permissionsForMode(0o600),
     });
     defer rec_file.close(io_mod.getIo());
     try rec_file.writeStreamingAll(io_mod.getIo(), record_json);
@@ -2987,7 +3189,7 @@ test "Google revoke treats HTTP 400 invalid_token as revoked and forgets kept si
     defer alloc.free(record_json);
     var rec_file = try fx_dir.createFile(io_mod.getIo(), "google-revocations.json", .{
         .truncate = true,
-        .permissions = .fromMode(0o600),
+        .permissions = io_mod.permissionsForMode(0o600),
     });
     defer rec_file.close(io_mod.getIo());
     try rec_file.writeStreamingAll(io_mod.getIo(), record_json);
@@ -3001,7 +3203,7 @@ test "Google revoke treats HTTP 400 invalid_token as revoked and forgets kept si
     // Clear the in-process lease on disk to simulate the next retry pass in a new process.
     var rec_file2 = try fx_dir.createFile(io_mod.getIo(), "google-revocations.json", .{
         .truncate = true,
-        .permissions = .fromMode(0o600),
+        .permissions = io_mod.permissionsForMode(0o600),
     });
     defer rec_file2.close(io_mod.getIo());
     try rec_file2.writeStreamingAll(io_mod.getIo(), record_json);

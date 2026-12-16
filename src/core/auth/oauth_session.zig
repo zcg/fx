@@ -119,9 +119,12 @@ fn nativeKeychainDelete(_: ?*anyopaque, alloc: Allocator) KeychainError!bool {
     return native_keychain.deleteOAuthSession(alloc);
 }
 
-fn selectStorageBackend(os_tag: std.Target.Os.Tag, keychain_disabled: bool) StorageBackend {
-    if (os_tag == .macos and !keychain_disabled) return .macos_keychain;
-    return .profile_file;
+fn selectStorageBackend(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) StorageBackend {
+    return if (native_keychain.mayUseKeychainFor(os_tag, disable_switch)) .macos_keychain else .profile_file;
+}
+
+pub fn selectStoresInKeychain(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) bool {
+    return selectStorageBackend(os_tag, disable_switch) == .macos_keychain;
 }
 
 /// Whether the fx login is kept in the macOS Keychain rather than the profile file.
@@ -137,11 +140,16 @@ pub fn storesInKeychain() bool {
 /// macOS Keychain (`FakeOAuthKeychain.install`).
 var test_keychain: ?KeychainBackend = null;
 
+/// Tests only: the next this many saves to the profile file fail before they
+/// write anything, as on a full disk, and each counts it down.
+pub var test_failing_saves: if (builtin.is_test) usize else void =
+    if (builtin.is_test) 0 else {};
+
 fn storageBackend() StorageBackend {
     // A temporary HOME does not isolate the host account's macOS Keychain.
     // Keychain-specific tests inject their backend explicitly.
     if (comptime builtin.is_test) return if (test_keychain != null) .macos_keychain else .profile_file;
-    return selectStorageBackend(builtin.target.os.tag, native_keychain.isDisabled());
+    return if (native_keychain.mayUseKeychain()) .macos_keychain else .profile_file;
 }
 
 fn keychainBackend() KeychainBackend {
@@ -365,7 +373,7 @@ fn observeAuthFile(alloc: Allocator, fx_dir: *std.Io.Dir) !FileObservation {
     }
 
     var wiping: secret.Wiping = .init(alloc);
-    const bytes = io_mod.readFileToEnd(wiping.allocator(), &file, max_auth_file_bytes) catch |err| switch (err) {
+    const bytes = io_mod.readFileToEnd(wiping.allocator(), &file, max_auth_file_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
             debug_trace.logf("auth", "session load failed source=file step=read err={t}", .{err});
@@ -502,6 +510,12 @@ const NativeMutation = struct {
     }
 
     fn saveFile(self: *Mutation, alloc: Allocator, session: Session) !void {
+        if (comptime builtin.is_test) {
+            if (test_failing_saves > 0) {
+                test_failing_saves -= 1;
+                return error.NoSpaceLeft;
+            }
+        }
         const text = try stringify(alloc, session);
         defer secret.zeroAndFree(alloc, text);
         try io_mod.durableReplaceVerified(alloc, &self.fx_dir, auth_file_name, text);
@@ -801,7 +815,7 @@ fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) !?Session {
     }
 
     var wiping: secret.Wiping = .init(alloc);
-    const bytes = io_mod.readFileToEnd(wiping.allocator(), &current.file, max_auth_file_bytes) catch |err| return session_presence.storageError(auth_file_name, err);
+    const bytes = io_mod.readFileToEnd(wiping.allocator(), &current.file, max_auth_file_bytes + 1) catch |err| return session_presence.storageError(auth_file_name, err);
     defer secret.zeroAndFree(alloc, bytes);
     return try parseStoredSession(alloc, bytes);
 }
@@ -1191,8 +1205,8 @@ test "a kept team file reads as valid team names or is refused on fuzzed bytes" 
     });
 }
 
-test "every saved input of the kept_team_file fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").kept_team_file);
+test "every saved input of the kept_team_file fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").kept_team_file, max_kept_team_file_bytes);
 }
 
 pub fn stringify(alloc: Allocator, session: Session) ![]u8 {
@@ -1344,10 +1358,12 @@ test "oauth session stringifies and parses" {
 }
 
 test "OAuth storage backend selection is platform scoped and explicitly disableable" {
-    try std.testing.expectEqual(StorageBackend.macos_keychain, selectStorageBackend(.macos, false));
-    try std.testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.macos, true));
-    try std.testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.linux, false));
-    try std.testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.windows, false));
+    try std.testing.expectEqual(StorageBackend.macos_keychain, selectStorageBackend(.macos, null));
+    try std.testing.expectEqual(StorageBackend.macos_keychain, selectStorageBackend(.macos, "0"));
+    try std.testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.macos, "1"));
+    try std.testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.macos, "true"));
+    try std.testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.linux, null));
+    try std.testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.windows, null));
 }
 
 test "OAuth test builds use profile file storage" {
@@ -1381,6 +1397,20 @@ test "OAuth source resolution covers every file and Keychain state" {
 
 const alternate_test_session_json = "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\",\"access_token\":\"keychain-access\",\"refresh_token\":\"keychain-refresh\",\"expires_at_ms\":2,\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\"}";
 
+/// Tests only: a saved fx login that `FakeOAuthKeychain` can hold, for the
+/// token `keychain-access` and the team `team_fixture`, which does not
+/// expire before 2100.
+pub const test_keychain_login_json = "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
+    "\"access_token\":\"keychain-access\",\"refresh_token\":\"refresh\",\"expires_at_ms\":4102444800000," ++
+    "\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_fixture\"}";
+
+/// Tests only: whether a test put `FakeOAuthKeychain` in place of the macOS
+/// Keychain.
+pub fn testKeychainInstalled() bool {
+    comptime std.debug.assert(builtin.is_test);
+    return test_keychain != null;
+}
+
 /// An in-memory Keychain for tests, which counts the calls that reach it.
 pub const FakeOAuthKeychain = struct {
     alloc: Allocator,
@@ -1391,6 +1421,33 @@ pub const FakeOAuthKeychain = struct {
     fail_store: bool = false,
     fail_delete: bool = false,
     unavailable: bool = false,
+    /// The error each load gives, as from an item the Keychain holds but
+    /// does not hand over.
+    fail_load: ?native_keychain.Error = null,
+    /// Each load waits for `release`, as a slow Keychain helper does, for
+    /// `hold_limit_ms` at most. Atomic: a test turns it off while a load
+    /// that read it on another thread still waits.
+    hold_loads: std.atomic.Value(bool) = .init(false),
+    released: std.Io.Event = .unset,
+    load_started: std.Io.Event = .unset,
+    /// Set when a load gave up waiting before the test released it.
+    timed_out: std.atomic.Value(bool) = .init(false),
+
+    /// Long enough that no load outwaits a test that releases it.
+    pub const hold_limit_ms: i64 = 5_000;
+
+    pub fn release(self: *FakeOAuthKeychain) void {
+        self.released.set(io_mod.getIo());
+    }
+
+    /// Waits until a load reached this Keychain, for `hold_limit_ms` at most.
+    pub fn awaitLoadStarted(self: *FakeOAuthKeychain) error{LoadNeverStarted}!void {
+        self.load_started.waitTimeout(io_mod.getIo(), holdTimeout()) catch return error.LoadNeverStarted;
+    }
+
+    fn holdTimeout() std.Io.Timeout {
+        return .{ .duration = .{ .raw = .fromMilliseconds(hold_limit_ms), .clock = .awake } };
+    }
 
     pub fn deinit(self: *FakeOAuthKeychain) void {
         if (self.value) |value| secret.zeroAndFree(self.alloc, value);
@@ -1427,6 +1484,11 @@ pub const FakeOAuthKeychain = struct {
     fn loadCallback(raw: ?*anyopaque, alloc: Allocator) KeychainError!?[]u8 {
         const self: *FakeOAuthKeychain = @ptrCast(@alignCast(raw.?));
         self.load_calls += 1;
+        self.load_started.set(io_mod.getIo());
+        if (self.hold_loads.load(.acquire)) self.released.waitTimeout(io_mod.getIo(), holdTimeout()) catch {
+            self.timed_out.store(true, .release);
+        };
+        if (self.fail_load) |err| return err;
         const value = self.value orelse return null;
         return try alloc.dupe(u8, value);
     }
@@ -2131,4 +2193,22 @@ test "a saved auth session that fails midway gives back no block that still hold
         break;
     }
     try std.testing.expect(fail_index > 1);
+}
+
+test "an OAuth auth file of exactly max_auth_file_bytes loads, as its presence says" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const full = try alloc.alloc(u8, max_auth_file_bytes);
+    defer alloc.free(full);
+    @memcpy(full[0..test_session_json.len], test_session_json);
+    @memset(full[test_session_json.len..], ' ');
+    try writeTestAuthFile(tmp.dir, full);
+
+    var loaded = (try loadFromDir(alloc, &tmp.dir)).?;
+    defer loaded.deinit(alloc);
+    try std.testing.expectEqualStrings("access", loaded.access_token);
+    var observed = try observeAuthFile(alloc, &tmp.dir);
+    var session = observed.takeSession() orelse return error.TestUnexpectedResult;
+    session.deinit(alloc);
 }

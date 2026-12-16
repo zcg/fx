@@ -43,6 +43,7 @@ pub const SettingId = enum {
     prompt_history,
     rex_session_rename,
     show_full_commands,
+    startup_scrollback,
 };
 
 /// The ConfigChange source of an effort change, which the TUI and ACP both send.
@@ -73,6 +74,7 @@ pub const Snapshot = struct {
     slash_menu_categories: bool = true,
     collapse_tool_calls: bool = false,
     show_full_commands: bool = true,
+    startup_scrollback: bool = true,
     message_background: bool = true,
     session_titles: bool = true,
     prompt_history: bool = true,
@@ -94,6 +96,7 @@ pub const Snapshot = struct {
             .collapse_tool_calls => onOff(self.collapse_tool_calls),
             .message_background => onOff(self.message_background),
             .show_full_commands => onOff(self.show_full_commands),
+            .startup_scrollback => onOff(self.startup_scrollback),
             .session_titles => onOff(self.session_titles),
             .prompt_history => onOff(self.prompt_history),
             .rex_session_rename => onOff(self.rex_session_rename),
@@ -275,12 +278,17 @@ fn moveCompactSelection(active: bool, selected_index: usize, delta: i32, count: 
 
 pub const Menu = struct {
     active: bool = false,
+    startup_scrollback: bool = true,
     category: Category = .all,
     selected_index: usize = 0,
     window_start: usize = 0,
 
     pub fn open(self: *Menu) void {
         self.* = .{ .active = true };
+    }
+
+    pub fn openWithStartupScrollback(self: *Menu, enabled: bool) void {
+        self.* = .{ .active = true, .startup_scrollback = enabled };
     }
 
     pub fn close(self: *Menu) void {
@@ -311,6 +319,17 @@ pub const Menu = struct {
         // from `window_start` after it shrinks.
         list_window.advanceSelectionWithin(&self.selected_index, &self.window_start, item_count, delta, @max(visible_items, 1));
         return true;
+    }
+
+    /// Highlights the row of `id` among the rows `query` lists, if it is one.
+    pub fn selectItem(self: *Menu, snapshot: *const Snapshot, query: []const u8, id: SettingId) void {
+        var display_index: usize = 0;
+        while (itemAt(snapshot.*, self.category, query, display_index)) |item| : (display_index += 1) {
+            if (item.id != id) continue;
+            self.selected_index = display_index;
+            self.window_start = @min(self.window_start, display_index);
+            return;
+        }
     }
 
     pub fn selectedItem(self: *const Menu, snapshot: *const Snapshot, query: []const u8) ?Item {
@@ -346,6 +365,7 @@ const specs_src = [_]Spec{
     .{ .id = .max_subagents, .category = .agent, .label = "Max subagents", .description = "How many subagents may work at once; 0 turns subagents off" },
     .{ .id = .session_titles, .category = .agent, .label = "Session titles", .description = "Generate a short session title from the first prompt" },
     .{ .id = .sound_level, .category = .notifications, .label = "Sound level", .description = "Choose off, on, or max sounds and terminal bells" },
+    .{ .id = .startup_scrollback, .category = .advanced, .label = "Startup scrollback", .description = "Restore terminal output when fx starts" },
     .{ .id = .prompt_history, .category = .advanced, .label = "Prompt history", .description = "Save accepted prompts and slash commands for composer history" },
     .{ .id = .rex_session_rename, .category = .advanced, .label = "Rex session names", .description = "Let Rex rename a session from its first prompt" },
     .{ .id = .show_full_commands, .category = .interface, .label = "Show full commands", .description = "Show the command a shell call ran instead of only its program names" },
@@ -459,6 +479,7 @@ fn staticOptionsFor(id: SettingId) []const []const u8 {
         .collapse_tool_calls,
         .message_background,
         .session_titles,
+        .startup_scrollback,
         .prompt_history,
         .rex_session_rename,
         .show_full_commands,
@@ -515,20 +536,23 @@ test "settings catalog projects grouped searchable preferences" {
         .sound_level = "on",
     };
 
-    try std.testing.expectEqual(@as(usize, 17), filteredCount(snapshot, .all, ""));
+    try std.testing.expectEqual(@as(usize, 18), filteredCount(snapshot, .all, ""));
     try std.testing.expectEqual(@as(usize, 7), filteredCount(snapshot, .interface, ""));
     try std.testing.expectEqual(@as(usize, 7), filteredCount(snapshot, .agent, ""));
     try std.testing.expectEqual(@as(usize, 1), filteredCount(snapshot, .notifications, ""));
-    try std.testing.expectEqual(@as(usize, 2), filteredCount(snapshot, .advanced, ""));
+    try std.testing.expectEqual(@as(usize, 3), filteredCount(snapshot, .advanced, ""));
 
     const current_model = itemAt(snapshot, .all, "glm 5.2", 0).?;
     try std.testing.expectEqual(SettingId.model, current_model.id);
     try std.testing.expectEqualStrings("zai/glm-5.2", current_model.value);
 
-    const history = itemAt(snapshot, .advanced, "", 0).?;
+    const startup = itemAt(snapshot, .advanced, "", 0).?;
+    try std.testing.expectEqual(SettingId.startup_scrollback, startup.id);
+    try std.testing.expectEqualStrings("on", startup.value);
+    const history = itemAt(snapshot, .advanced, "", 1).?;
     try std.testing.expectEqual(SettingId.prompt_history, history.id);
     try std.testing.expectEqualStrings("on", history.value);
-    const rex = itemAt(snapshot, .advanced, "", 1).?;
+    const rex = itemAt(snapshot, .advanced, "", 2).?;
     try std.testing.expectEqual(SettingId.rex_session_rename, rex.id);
     try std.testing.expectEqualStrings("on", rex.value);
     try std.testing.expect(itemAt(snapshot, .all, "missing preference", 0) == null);
@@ -630,6 +654,21 @@ test "a settings menu move starts from the rows a short terminal draws" {
     try std.testing.expect(menu.move(&snapshot, "", -1, 3));
     try std.testing.expectEqual(@as(usize, 3), menu.selected_index);
     try std.testing.expectEqual(@as(usize, 2), menu.window_start);
+}
+
+test "a settings menu highlights a setting's row among the rows a search lists" {
+    const snapshot: Snapshot = .{ .model = "zai/glm-5.2", .effort = "default", .permission_mode = "ask", .sound_level = "on" };
+    var menu: Menu = .{};
+    menu.open();
+
+    menu.selectItem(&snapshot, "", .model);
+    try std.testing.expectEqual(SettingId.model, menu.selectedItem(&snapshot, "").?.id);
+    menu.selectItem(&snapshot, "model", .model);
+    try std.testing.expectEqual(SettingId.model, menu.selectedItem(&snapshot, "model").?.id);
+
+    // A row the search leaves out keeps the highlight where it was.
+    menu.selectItem(&snapshot, "sound", .model);
+    try std.testing.expectEqual(SettingId.model, menu.selectedItem(&snapshot, "model").?.id);
 }
 
 test "settings menu navigates rows and changes selected values inline" {

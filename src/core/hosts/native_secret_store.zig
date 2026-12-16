@@ -9,45 +9,73 @@ const secret = @import("../auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
 
+const keychain_label = if (builtin.target.os.tag == .windows) "Windows Credential Manager" else "macOS Keychain";
+const profile_label = "profile file";
+const unencrypted_profile_label = "profile file (not encrypted)";
+
 /// Names the backend that answers on this platform so operators can tell where a
 /// stored key lives without knowing how the backend is selected.
-const backend_label = if (builtin.target.os.tag == .macos)
-    "macOS Keychain"
-else if (builtin.target.os.tag == .windows)
-    "Windows Credential Manager"
+const backend_label = if (builtin.target.os.tag == .macos or builtin.target.os.tag == .windows)
+    keychain_label
 else
-    "profile file (not encrypted)";
+    unencrypted_profile_label;
 
 const max_key_file_bytes: usize = 8 * 1024;
 
 const LoadError = host.SecretStoreLoadError;
 const StoreError = host.SecretStoreWriteError;
 
+pub const Backend = enum {
+    macos_keychain,
+    profile_file,
+};
+
+/// Picks the OS credential store when this platform has one and the disable
+/// switch leaves it on: macOS's login keychain, or Windows' Credential Manager.
+pub fn selectBackend(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) Backend {
+    const has_os_store = os_tag == .macos or os_tag == .windows;
+    return if (has_os_store and !keychain.switchDisablesKeychain(disable_switch)) .macos_keychain else .profile_file;
+}
+
+fn activeBackend() Backend {
+    return selectBackend(builtin.target.os.tag, io_mod.getenv("FX_DISABLE_KEYCHAIN"));
+}
+
+fn isDisabledCallback(_: ?*anyopaque) bool {
+    return keychain.isDisabled();
+}
+
+fn labelForBackend(backend: Backend) []const u8 {
+    return switch (backend) {
+        .macos_keychain => keychain_label,
+        .profile_file => profile_label,
+    };
+}
+
 pub const provider: host.SecretStore = .{
     .backend_label = backend_label,
     .is_disabled_fn = isDisabledCallback,
+    .backend_label_fn = backendLabelCallback,
     .presence_fn = presenceCallback,
     .load_fn = loadCallback,
     .store_fn = storeCallback,
     .store_interactive_fn = storeInteractiveCallback,
 };
 
-/// The disable switch is named for the macOS backend, so its reader stays there.
-fn isDisabled() bool {
-    return keychain.isDisabled();
-}
-
 /// Returns the stored key, or null when no key is stored. An error means the store
 /// could not be read, which callers must keep distinct from absence.
 fn load(alloc: Allocator) LoadError!?[]u8 {
-    if (native_keychain_is_available()) return loadFromKeychain(alloc);
+    if (activeBackend() == .macos_keychain) return loadFromKeychain(alloc);
     return loadFromProfile(alloc);
 }
 
 fn store(alloc: Allocator, value: []const u8) StoreError!void {
     if (value.len == 0) return error.StoredKeyWriteFailed;
-    if (native_keychain_is_available()) {
-        keychain.storeValue(value) catch |err| return writeFailed("keychain", err);
+    if (activeBackend() == .macos_keychain) {
+        keychain.storeValue(value) catch |err| return switch (err) {
+            error.KeychainValueUnsupported => writeUnsupported("keychain", err),
+            else => writeFailed("keychain", err),
+        };
         return;
     }
     return storeInProfile(alloc, value);
@@ -56,6 +84,7 @@ fn store(alloc: Allocator, value: []const u8) StoreError!void {
 /// Let the platform credential store own terminal input when it supports a
 /// secure prompt, keeping plaintext out of the fx process.
 fn storeInteractive() StoreError!bool {
+    if (activeBackend() != .macos_keychain) return false;
     // Only macOS can prompt for a secret without the caller writing it; the
     // Windows credential API takes the value from the process.
     if (comptime builtin.target.os.tag != .macos) return false;
@@ -63,20 +92,12 @@ fn storeInteractive() StoreError!bool {
     return true;
 }
 
-/// Whether this platform has a real credential store behind `keychain`.
-fn native_keychain_is_available() bool {
-    return keychain.isAvailable();
-}
-
-fn isDisabledCallback(_: ?*anyopaque) bool {
-    return isDisabled();
+fn backendLabelCallback(_: ?*anyopaque) []const u8 {
+    return labelForBackend(activeBackend());
 }
 
 fn presenceCallback(_: ?*anyopaque) host.SecretStorePresence {
-    if (isDisabled()) return .missing;
-    if (native_keychain_is_available()) {
-        return keychain.contains() catch .unavailable;
-    }
+    if (activeBackend() == .macos_keychain) return keychain.contains() catch .unavailable;
     return presenceInProfile();
 }
 
@@ -193,6 +214,7 @@ fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) LoadError!?[]u8 {
 }
 
 fn storeInProfile(alloc: Allocator, value: []const u8) StoreError!void {
+    if (value.len > max_key_file_bytes) return error.StoredKeyWriteFailed;
     const home = io_mod.homeDir() orelse return writeFailed("home", error.HomeNotSet);
     var home_dir = io_mod.VerifiedDir{
         .dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{ .iterate = true }) catch |err| {
@@ -221,6 +243,59 @@ fn storeInDir(alloc: Allocator, fx_dir: *io_mod.VerifiedDir, value: []const u8) 
 fn writeFailed(step: []const u8, err: anyerror) StoreError {
     debug_trace.logf("stored_key", "store failed step={s} err={s}", .{ step, @errorName(err) });
     return error.StoredKeyWriteFailed;
+}
+
+fn writeUnsupported(step: []const u8, err: anyerror) StoreError {
+    debug_trace.logf("stored_key", "store refused step={s} err={s}", .{ step, @errorName(err) });
+    return error.StoredKeyUnsupportedForKeychain;
+}
+
+test "stored key backend selection picks profile file when FX_DISABLE_KEYCHAIN is on" {
+    try std.testing.expectEqual(Backend.macos_keychain, selectBackend(.macos, null));
+    try std.testing.expectEqual(Backend.macos_keychain, selectBackend(.macos, "0"));
+    try std.testing.expectEqual(Backend.profile_file, selectBackend(.macos, "1"));
+    try std.testing.expectEqual(Backend.profile_file, selectBackend(.macos, "true"));
+    try std.testing.expectEqual(Backend.profile_file, selectBackend(.linux, null));
+    try std.testing.expectEqual(Backend.profile_file, selectBackend(.linux, "1"));
+    try std.testing.expectEqual(Backend.macos_keychain, selectBackend(.windows, null));
+    try std.testing.expectEqual(Backend.profile_file, selectBackend(.windows, "1"));
+    try std.testing.expectEqualStrings(
+        if (builtin.target.os.tag == .windows) "Windows Credential Manager" else "macOS Keychain",
+        labelForBackend(.macos_keychain),
+    );
+    try std.testing.expectEqualStrings("profile file", labelForBackend(.profile_file));
+
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    try std.testing.expectEqualStrings("profile file", provider.backendLabel());
+}
+
+test "profile file backend keeps its 8 KiB limit beyond the Keychain prompt limit" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const long_key: [keychain.max_prompt_value_bytes + 72]u8 = @splat('v');
+    try provider.store(alloc, &long_key);
+    const loaded = (try provider.load(alloc)) orelse return error.TestUnexpectedResult;
+    defer secret.zeroAndFree(alloc, loaded);
+    try std.testing.expectEqualStrings(&long_key, loaded);
+
+    const too_big: [max_key_file_bytes + 1]u8 = @splat('v');
+    try std.testing.expectError(error.StoredKeyWriteFailed, provider.store(alloc, &too_big));
 }
 
 test "stored key backend label names the platform store" {
@@ -271,7 +346,7 @@ test "stored key file of exactly max_key_file_bytes is present and loads, and on
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = profile_paths.api_key_file_name,
         .data = max_key,
-        .flags = .{ .permissions = .fromMode(0o600) },
+        .flags = .{ .permissions = io_mod.permissionsForMode(0o600) },
     });
     try std.testing.expectEqual(host.SecretStorePresence.present, presenceInDir(fx_dir.dir));
     const loaded = (try loadFromDir(alloc, &fx_dir.dir)) orelse return error.TestUnexpectedMissingStoredKey;
@@ -284,7 +359,7 @@ test "stored key file of exactly max_key_file_bytes is present and loads, and on
     try tmp.dir.writeFile(std.testing.io, .{
         .sub_path = profile_paths.api_key_file_name,
         .data = over_key,
-        .flags = .{ .permissions = .fromMode(0o600) },
+        .flags = .{ .permissions = io_mod.permissionsForMode(0o600) },
     });
     try std.testing.expectEqual(host.SecretStorePresence.unavailable, presenceInDir(fx_dir.dir));
     try std.testing.expectError(error.StoredKeyUnreadable, loadFromDir(alloc, &fx_dir.dir));
@@ -354,4 +429,35 @@ test "stored key file tolerates a trailing newline and rejects an empty value" {
     try std.testing.expect((try loadFromDir(std.testing.allocator, &fx_dir.dir)) == null);
 
     try std.testing.expectError(error.StoredKeyWriteFailed, store(std.testing.allocator, ""));
+}
+
+test "stored key round-trips through ~/.fx/api-key at 0600 when FX_DISABLE_KEYCHAIN=1" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    try std.testing.expectEqual(host.SecretStorePresence.missing, provider.presence());
+    try std.testing.expect((try provider.load(alloc)) == null);
+    try std.testing.expect(!try provider.storeInteractive());
+
+    const sentinel = "fxsentinel-k1-roundtrip";
+    try provider.store(alloc, sentinel);
+
+    const stat = try tmp.dir.statFile(std.testing.io, ".fx/" ++ profile_paths.api_key_file_name, .{});
+    try std.testing.expectEqual(@as(u32, 0o600), stat.permissions.toMode() & 0o777);
+    try std.testing.expectEqual(host.SecretStorePresence.present, provider.presence());
+
+    const loaded = (try provider.load(alloc)) orelse return error.TestUnexpectedMissingStoredKey;
+    defer secret.zeroAndFree(alloc, loaded);
+    try std.testing.expectEqualStrings(sentinel, loaded);
 }

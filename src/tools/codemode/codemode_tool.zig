@@ -63,7 +63,21 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     var parsed = args.parse(args_json) catch |err| return .{ .failure = try args.takeFailure(err) };
     defer parsed.deinit();
     const object = parsed.value.object;
-    const script = args.requiredString(object, "script") catch |err| {
+    const allowed_fields = [_][]const u8{ "script", "code" };
+    args.onlyFields(object, &allowed_fields) catch |err| {
+        const base = try args.takeFailure(err);
+        defer ctx.allocator.free(base);
+        return .{ .failure = try scriptFieldFailure(ctx.allocator, base, object) };
+    };
+    const script_value = object.get("script");
+    const code_value = object.get("code");
+    const has_script = script_value != null and script_value.? != .null;
+    const has_code = code_value != null and code_value.? != .null;
+    if (has_script and has_code) {
+        return .{ .failure = try ctx.allocator.dupe(u8, "codemode accepts either \"script\" or its alias \"code\", not both; pass the JavaScript source once.") };
+    }
+    const script_key: []const u8 = if (has_code) "code" else "script";
+    const script = args.requiredString(object, script_key) catch |err| {
         const base = try args.takeFailure(err);
         defer ctx.allocator.free(base);
         return .{ .failure = try scriptFieldFailure(ctx.allocator, base, object) };
@@ -130,6 +144,41 @@ fn appendCaptureCapMarker(out: *std.ArrayList(u8), allocator: Allocator, dropped
     try out.appendSlice(allocator, marker);
 }
 
+/// Appends text() output. Several text() calls are separated by a
+/// `==> text N/M <==` header so adjacent outputs never run together; one
+/// call stays plain. Every item ends with a newline for the next section.
+fn appendTextOutput(
+    out: *std.ArrayList(u8),
+    allocator: Allocator,
+    text: []const u8,
+    text_item_ends: []const usize,
+) Allocator.Error!void {
+    if (text.len == 0) return;
+    const total = text_item_ends.len;
+    if (total <= 1) {
+        try out.appendSlice(allocator, text);
+        if (!std.mem.endsWith(u8, text, "\n")) try out.appendSlice(allocator, "\n");
+        return;
+    }
+    var start: usize = 0;
+    for (text_item_ends, 0..) |raw_end, index| {
+        const end = @min(raw_end, text.len);
+        const clamped_end = @max(end, start);
+        const header = try allocator.print("==> text {d}/{d} <==\n", .{ index + 1, total });
+        defer allocator.free(header);
+        try out.appendSlice(allocator, header);
+        const piece = text[start..clamped_end];
+        try out.appendSlice(allocator, piece);
+        if (piece.len > 0 and !std.mem.endsWith(u8, piece, "\n")) try out.appendSlice(allocator, "\n");
+        start = clamped_end;
+    }
+    if (start < text.len) {
+        const tail = text[start..];
+        try out.appendSlice(allocator, tail);
+        if (!std.mem.endsWith(u8, tail, "\n")) try out.appendSlice(allocator, "\n");
+    }
+}
+
 fn appendFailureOutputHead(out: *std.ArrayList(u8), allocator: Allocator, bytes: []const u8) Allocator.Error!void {
     var trimmed: std.Io.Writer.Allocating = .init(allocator);
     defer trimmed.deinit();
@@ -171,13 +220,23 @@ fn formatFailureBody(
         }
         if (has_text) {
             out.appendSlice(allocator, "\n\nPartial output before failure:\n") catch break :blk;
-            appendFailureOutputHead(&out, allocator, partial.?.text) catch break :blk;
+            if (partial.?.text_item_ends.len > 1) {
+                var formatted: std.ArrayList(u8) = .empty;
+                defer formatted.deinit(allocator);
+                appendTextOutput(&formatted, allocator, partial.?.text, partial.?.text_item_ends) catch break :blk;
+                const formatted_text = if (std.mem.endsWith(u8, formatted.items, "\n")) formatted.items[0 .. formatted.items.len - 1] else formatted.items;
+                appendFailureOutputHead(&out, allocator, formatted_text) catch break :blk;
+            } else {
+                appendFailureOutputHead(&out, allocator, partial.?.text) catch break :blk;
+            }
             appendCaptureCapMarker(&out, allocator, partial.?.text_dropped_bytes) catch break :blk;
         }
         if (has_console) {
-            out.appendSlice(allocator, "\n\nConsole output before failure:\n") catch break :blk;
+            out.appendSlice(allocator, "\n\nConsole output before failure:\n<console_output>\n") catch break :blk;
             appendFailureOutputHead(&out, allocator, partial.?.console) catch break :blk;
             appendCaptureCapMarker(&out, allocator, partial.?.console_dropped_bytes) catch break :blk;
+            if (!std.mem.endsWith(u8, out.items, "\n")) out.appendSlice(allocator, "\n") catch break :blk;
+            out.appendSlice(allocator, "</console_output>") catch break :blk;
         }
         return out.toOwnedSlice(allocator) catch break :blk;
     }
@@ -199,17 +258,21 @@ fn failureBody(
     return body;
 }
 
-/// Appends the success body output: console, then text, then the
-/// completion value when the script called neither text() nor console.log
-/// ("1 + 1" must answer "2", not an empty output the model reads as
-/// silence and retries against). When the capture cap dropped bytes, one
-/// shared marker line rides at the end so the model knows even the stored
-/// copy is missing them.
-fn appendSuccessOutput(out: *std.ArrayList(u8), allocator: Allocator, console: []const u8, text: []const u8, value: []const u8, capture_dropped_bytes: usize) Allocator.Error!void {
-    try out.appendSlice(allocator, console);
-    if (console.len > 0 and !std.mem.endsWith(u8, console, "\n")) try out.appendSlice(allocator, "\n");
-    try out.appendSlice(allocator, text);
-    if (text.len > 0 and !std.mem.endsWith(u8, text, "\n")) try out.appendSlice(allocator, "\n");
+/// Appends the success body output: text items (with markers when several
+/// text() calls contributed), then console calls in one <console_output>
+/// block, then the completion value when the script called neither text()
+/// nor console.log ("1 + 1" must answer "2", not an empty output the model
+/// reads as silence and retries against). When the capture cap dropped
+/// bytes, one shared marker line rides at the end so the model knows even
+/// the stored copy is missing them.
+fn appendSuccessOutput(out: *std.ArrayList(u8), allocator: Allocator, console: []const u8, text: []const u8, text_item_ends: []const usize, value: []const u8, capture_dropped_bytes: usize) Allocator.Error!void {
+    try appendTextOutput(out, allocator, text, text_item_ends);
+    if (console.len > 0) {
+        try out.appendSlice(allocator, "<console_output>\n");
+        try out.appendSlice(allocator, console);
+        if (!std.mem.endsWith(u8, console, "\n")) try out.appendSlice(allocator, "\n");
+        try out.appendSlice(allocator, "</console_output>\n");
+    }
     if (out.items.len == 0 and value.len > 0 and !std.mem.eql(u8, value, "undefined")) {
         try out.appendSlice(allocator, value);
         try out.appendSlice(allocator, "\n");
@@ -220,19 +283,29 @@ fn appendSuccessOutput(out: *std.ArrayList(u8), allocator: Allocator, console: [
     }
 }
 
-/// Assembles the success body: console, text, then the completion value.
-/// The nested-call list is UI detail (ToolDetailPayload), not model context.
+/// Assembles the success body: text items, console block, then the
+/// completion value. The nested-call list is UI detail (ToolDetailPayload),
+/// not model context.
 fn formatSuccessBody(
     allocator: Allocator,
     console: []const u8,
     text: []const u8,
+    text_item_ends: []const usize,
     value: []const u8,
     capture_dropped_bytes: usize,
 ) Allocator.Error![]u8 {
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(allocator);
-    try appendSuccessOutput(&body, allocator, console, text, value, capture_dropped_bytes);
+    try appendSuccessOutput(&body, allocator, console, text, text_item_ends, value, capture_dropped_bytes);
     return body.toOwnedSlice(allocator);
+}
+
+/// Frees the slices a PartialOutput owns. Empty slices are skipped so a
+/// degraded failure path never frees a static empty slice.
+fn partialOutputDeinit(allocator: Allocator, partial: host_mod.PartialOutput) void {
+    if (partial.text.len > 0) allocator.free(partial.text);
+    if (partial.console.len > 0) allocator.free(partial.console);
+    if (partial.text_item_ends.len > 0) allocator.free(partial.text_item_ends);
 }
 
 /// carries the script call's execution frame, including the runtime context
@@ -260,6 +333,8 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
     // capped at the remaining script wall clock instead of running unbounded.
     state.ambient_budget_ms = input.effective_timeout_ms;
     state.ambient_started_ms = io_mod.milliTimestamp();
+    bridge.publishStartedProgress(state);
+    defer bridge.publishFinishedProgress(state);
 
     // The schema JSON strings live in this arena: they must outlive every
     // eval the sandbox runs and are freed when the call ends. The host
@@ -309,8 +384,7 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
             // The engine keeps the script-visible exception text so the model
             // can correct the script instead of retrying blind.
             const partial = sandbox.host.takePartialOutput();
-            defer ctx.allocator.free(partial.text);
-            defer ctx.allocator.free(partial.console);
+            defer partialOutputDeinit(ctx.allocator, partial);
             const headline = try scriptErrorHeadline(
                 ctx.allocator,
                 sandbox.host.lastExceptionMessage(),
@@ -323,8 +397,7 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
             // source, and the @options fix. Non-Timeout errors keep the
             // plain error-name headline below.
             const partial = sandbox.host.takePartialOutput();
-            defer ctx.allocator.free(partial.text);
-            defer ctx.allocator.free(partial.console);
+            defer partialOutputDeinit(ctx.allocator, partial);
             const now_ms = io_mod.milliTimestamp();
             const started = state.ambient_started_ms orelse now_ms;
             const headline = try timeoutHeadline(ctx.allocator, now_ms - started, input.effective_timeout_ms, input.timeout_from_options);
@@ -336,8 +409,7 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
             // can never settle. This is not a spent budget, and reporting it
             // as one would be a lie the model cannot act on.
             const partial = sandbox.host.takePartialOutput();
-            defer ctx.allocator.free(partial.text);
-            defer ctx.allocator.free(partial.console);
+            defer partialOutputDeinit(ctx.allocator, partial);
             const headline = try ctx.allocator.dupe(
                 u8,
                 "codemode script stalled: a pending promise can never settle because the sandbox has no timers or I/O; resolve it from a nested tool call, or finish the script without awaiting it",
@@ -346,8 +418,7 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
         },
         else => {
             const partial = sandbox.host.takePartialOutput();
-            defer ctx.allocator.free(partial.text);
-            defer ctx.allocator.free(partial.console);
+            defer partialOutputDeinit(ctx.allocator, partial);
             const headline = try ctx.allocator.print("codemode script failed: {s}", .{@errorName(err)});
             return .{ .failure = failureBody(ctx.allocator, headline, partial, state.nested_output_excerpt) };
         },
@@ -375,6 +446,7 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
         ctx.allocator,
         result.console,
         result.text,
+        result.text_item_ends,
         result.value,
         result.text_dropped_bytes + result.console_dropped_bytes,
     ) catch return error.OutOfMemory;
@@ -471,6 +543,48 @@ test "decode rejects a misplaced header and an unsupported field" {
     }
 }
 
+test "decode accepts code as an alias for script" {
+    const allocator = std.testing.allocator;
+    const decoded = try decode(.{ .allocator = allocator }, "{\"code\":\"1+1\"}");
+    switch (decoded) {
+        .input => |input| {
+            defer input.deinit(allocator);
+            const script_input: *Input = input.as(Input);
+            try std.testing.expectEqualStrings("1+1", script_input.script);
+        },
+        .failure => |body| {
+            defer allocator.free(body);
+            return error.TestUnexpectedResult;
+        },
+    }
+}
+
+test "decode rejects unknown top-level fields and both script aliases" {
+    const allocator = std.testing.allocator;
+    const unknown = try decode(.{ .allocator = allocator }, "{\"script\":\"1+1\",\"timeout\":5}");
+    switch (unknown) {
+        .input => |input| {
+            input.deinit(allocator);
+            return error.TestUnexpectedResult;
+        },
+        .failure => |body| {
+            defer allocator.free(body);
+            try std.testing.expect(std.mem.find(u8, body, "has no field \"timeout\"") != null);
+        },
+    }
+    const both = try decode(.{ .allocator = allocator }, "{\"script\":\"1\",\"code\":\"1\"}");
+    switch (both) {
+        .input => |input| {
+            input.deinit(allocator);
+            return error.TestUnexpectedResult;
+        },
+        .failure => |body| {
+            defer allocator.free(body);
+            try std.testing.expect(std.mem.find(u8, body, "not both") != null);
+        },
+    }
+}
+
 test "failure body without output or calls matches the plain one-liner" {
     const body = try formatFailureBody(std.testing.allocator, "codemode script failed: ScriptError: boom", null, .{});
     defer std.testing.allocator.free(body);
@@ -552,7 +666,9 @@ test "failure body keeps partial text and console" {
             "found 3 files\n" ++
             "\n" ++
             "Console output before failure:\n" ++
-            "logged line",
+            "<console_output>\n" ++
+            "logged line\n" ++
+            "</console_output>",
         body,
     );
 }
@@ -599,7 +715,9 @@ test "failure body without an excerpt stays byte-identical to today" {
             "found 3 files\n" ++
             "\n" ++
             "Console output before failure:\n" ++
-            "logged line",
+            "<console_output>\n" ++
+            "logged line\n" ++
+            "</console_output>",
         body,
     );
 }
@@ -650,35 +768,90 @@ test "failure body appends capture cap markers only when bytes dropped" {
 test "success body appends the capture cap marker only when bytes dropped" {
     const allocator = std.testing.allocator;
 
-    const plain = try formatSuccessBody(allocator, "logged\n", "", "", 0);
+    const plain = try formatSuccessBody(allocator, "logged\n", "", &.{}, "", 0);
     defer allocator.free(plain);
-    try std.testing.expectEqualStrings("logged\n", plain);
+    try std.testing.expectEqualStrings("<console_output>\nlogged\n</console_output>\n", plain);
 
-    const capped = try formatSuccessBody(allocator, "logged\n", "", "", 268);
+    const capped = try formatSuccessBody(allocator, "logged\n", "", &.{}, "", 268);
     defer allocator.free(capped);
     // The capture cap marker rides at the end of the body and names the
     // bytes even the stored copy is missing.
-    try std.testing.expectEqualStrings("logged\n\n...[268 bytes omitted]...\n", capped);
+    try std.testing.expectEqualStrings("<console_output>\nlogged\n</console_output>\n\n...[268 bytes omitted]...\n", capped);
 }
 
 test "success body's four output forms" {
     const allocator = std.testing.allocator;
 
-    const console_only = try formatSuccessBody(allocator, "logged\n", "", "", 0);
+    const console_only = try formatSuccessBody(allocator, "logged\n", "", &.{}, "", 0);
     defer allocator.free(console_only);
-    try std.testing.expectEqualStrings("logged\n", console_only);
+    try std.testing.expectEqualStrings("<console_output>\nlogged\n</console_output>\n", console_only);
 
-    const text_only = try formatSuccessBody(allocator, "", "result", "", 0);
+    const text_only = try formatSuccessBody(allocator, "", "result", &.{}, "", 0);
     defer allocator.free(text_only);
     try std.testing.expectEqualStrings("result\n", text_only);
 
-    const value_only = try formatSuccessBody(allocator, "", "", "42", 0);
+    const value_only = try formatSuccessBody(allocator, "", "", &.{}, "42", 0);
     defer allocator.free(value_only);
     try std.testing.expectEqualStrings("42\n", value_only);
 
-    const empty = try formatSuccessBody(allocator, "", "", "", 0);
+    const empty = try formatSuccessBody(allocator, "", "", &.{}, "", 0);
     defer allocator.free(empty);
     try std.testing.expectEqualStrings("", empty);
+}
+
+test "success body separates several text items and wraps console" {
+    const allocator = std.testing.allocator;
+    const body = try formatSuccessBody(
+        allocator,
+        "log 1\nlog 2\n",
+        "one\n{\"two\":2}\nthree",
+        &.{ 4, 14, 19 },
+        "",
+        0,
+    );
+    defer allocator.free(body);
+    try std.testing.expectEqualStrings(
+        "==> text 1/3 <==\n" ++
+            "one\n" ++
+            "==> text 2/3 <==\n" ++
+            "{\"two\":2}\n" ++
+            "==> text 3/3 <==\n" ++
+            "three\n" ++
+            "<console_output>\n" ++
+            "log 1\nlog 2\n" ++
+            "</console_output>\n",
+        body,
+    );
+}
+
+test "failure body marks several partial text items and wraps console" {
+    const allocator = std.testing.allocator;
+    const text = try allocator.dupe(u8, "first\nsecond");
+    defer allocator.free(text);
+    const console = try allocator.dupe(u8, "logged line\n");
+    defer allocator.free(console);
+    const body = try formatFailureBody(
+        allocator,
+        "codemode script failed: ScriptError: boom",
+        .{ .text = text, .console = console, .text_item_ends = &.{ 6, 12 } },
+        .{},
+    );
+    defer allocator.free(body);
+    try std.testing.expectEqualStrings(
+        "codemode script failed: ScriptError: boom\n" ++
+            "\n" ++
+            "Partial output before failure:\n" ++
+            "==> text 1/2 <==\n" ++
+            "first\n" ++
+            "==> text 2/2 <==\n" ++
+            "second\n" ++
+            "\n" ++
+            "Console output before failure:\n" ++
+            "<console_output>\n" ++
+            "logged line\n" ++
+            "</console_output>",
+        body,
+    );
 }
 
 // Plan v2 group 3: capacity holds 32 records; past it the overflow flag
@@ -707,12 +880,12 @@ test "success body returns the built body under allocation pressure" {
     var fail_index: usize = 0;
     while (fail_index < 64) : (fail_index += 1) {
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
-        const body = formatSuccessBody(failing.allocator(), "logged\n", "", "", 0) catch |err| switch (err) {
+        const body = formatSuccessBody(failing.allocator(), "logged\n", "", &.{}, "", 0) catch |err| switch (err) {
             // The body itself could not be built; there is nothing to return.
             error.OutOfMemory => continue,
         };
         defer std.testing.allocator.free(body);
-        try std.testing.expectEqualStrings("logged\n", body);
+        try std.testing.expectEqualStrings("<console_output>\nlogged\n</console_output>\n", body);
     }
 }
 
@@ -728,7 +901,7 @@ test "externalized success result keeps the script output visible" {
     );
     defer capability.deinit();
 
-    const body = try formatSuccessBody(allocator, "", "", "done", 0);
+    const body = try formatSuccessBody(allocator, "", "", &.{}, "done", 0);
     defer allocator.free(body);
     // Pad past the externalization threshold so the store externalizes and
     // the model sees only the head preview.

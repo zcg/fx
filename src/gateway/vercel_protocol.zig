@@ -193,15 +193,6 @@ pub fn buildGatewayRequiredToolRequestBodyWithOptionsAndBudget(
     );
 }
 
-pub fn buildGatewayRequiredToolRequestBodyWithMaxOutputTokens(
-    alloc: std.mem.Allocator,
-    tools_json: []const u8,
-    messages: []const ChatMessage,
-    max_output_tokens: u32,
-) ![]u8 {
-    return buildGatewayRequestBodyWithSettings(alloc, tools_json, messages, .{}, "required", max_output_tokens);
-}
-
 /// `follow_up` holds the reviewer's own read turns. They follow the placeholder
 /// results for the pending call, and the whole history must still validate.
 pub fn buildGatewayPendingToolReviewRequestBodyWithMaxOutputTokens(
@@ -289,7 +280,7 @@ pub fn expandPendingToolReviewMessages(
 /// Returns the review messages without the pending assistant call, after the
 /// checks `expandPendingToolReviewMessages` runs. The result borrows
 /// `messages`. The exact action and its call ID still reach the reviewer as
-/// text in the review instruction.
+/// text in the user message.
 pub fn pendingToolReviewContext(
     alloc: std.mem.Allocator,
     messages: []const ChatMessage,
@@ -425,10 +416,10 @@ fn buildGatewayRequestBodyValidated(
             budget,
             verified_images,
             &ids,
-            // A marker belongs only to a request that asks the Gateway to
-            // cache; helpers on provider defaults send none. A context note
-            // never carries one.
-            if (options.prompt_caching and !message.context_note) options.cache_markers else .none,
+            // A marker belongs only to a request that asks for caching
+            // (Gateway auto caching or explicit prefix-only caching); helpers
+            // on provider defaults send none. A context note never carries one.
+            if ((options.prompt_caching or options.explicit_prefix_caching) and !message.context_note) options.cache_markers else .none,
         );
         if (budget) |active| try active.check();
         i += 1;
@@ -541,8 +532,10 @@ pub fn writeProviderOptions(writer: *std.Io.Writer, options: model_capabilities.
     }
     const gateway_options = options.fast or options.ultrafast or options.prompt_caching or routing;
     const openai_compaction = options.compaction == .openai;
-    const anthropic_options = options.compaction == .anthropic;
-    const openai_options = options.ultrafast or options.skip_cache_writes or openai_compaction;
+    const anthropic_compaction = options.compaction == .anthropic;
+    const anthropic_options = anthropic_compaction or options.progress_updates;
+    const openai_explicit_cache = options.explicit_prefix_caching and options.cache_markers == .openai;
+    const openai_options = options.ultrafast or openai_explicit_cache or openai_compaction;
     if (!gateway_options and !openai_options and !anthropic_options and options.parallel_tool_calls == null) return;
 
     try writer.writeAll(",\"providerOptions\":{");
@@ -576,19 +569,25 @@ pub fn writeProviderOptions(writer: *std.Io.Writer, options: model_capabilities.
         if (gateway_options) try writer.writeByte(',');
         try writer.writeAll("\"openai\":{");
         if (options.ultrafast) try writer.writeAll("\"serviceTier\":\"ultrafast\"");
-        if (options.skip_cache_writes) {
+        if (openai_explicit_cache) {
             if (options.ultrafast) try writer.writeByte(',');
             try writer.writeAll("\"promptCacheOptions\":{\"mode\":\"explicit\"}");
         }
         if (openai_compaction) {
-            if (options.ultrafast or options.skip_cache_writes) try writer.writeByte(',');
+            if (options.ultrafast or openai_explicit_cache) try writer.writeByte(',');
             try writer.writeAll("\"compactionTrigger\":true");
         }
         try writer.writeByte('}');
     }
     if (anthropic_options) {
         if (gateway_options or openai_options) try writer.writeByte(',');
-        try writer.writeAll("\"anthropic\":{\"compaction\":{\"type\":\"summarize\"}}");
+        try writer.writeAll("\"anthropic\":{");
+        if (anthropic_compaction) try writer.writeAll("\"compaction\":{\"type\":\"summarize\"}");
+        if (options.progress_updates) {
+            if (anthropic_compaction) try writer.writeByte(',');
+            try writer.writeAll("\"thinking\":{\"type\":\"adaptive\",\"display\":\"updates\"}");
+        }
+        try writer.writeByte('}');
     }
     if (options.parallel_tool_calls) |parallel_tool_calls| {
         if (gateway_options or openai_options or anthropic_options) try writer.writeByte(',');
@@ -607,7 +606,7 @@ test "a compaction request asks the provider for its own compaction block" {
 
     var openai: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer openai.deinit();
-    try writeProviderOptions(&openai.writer, .{ .compaction = .openai, .skip_cache_writes = true, .prompt_caching = true });
+    try writeProviderOptions(&openai.writer, .{ .compaction = .openai, .explicit_prefix_caching = true, .cache_markers = .openai, .prompt_caching = true });
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, openai.written()[",\"providerOptions\":".len..], .{});
     defer parsed.deinit();
     const options = parsed.value.object.get("openai").?.object;
@@ -617,15 +616,37 @@ test "a compaction request asks the provider for its own compaction block" {
     try std.testing.expect(parsed.value.object.get("anthropic") == null);
 }
 
-test "skipping cache writes asks OpenAI for explicit caching with no breakpoints" {
+test "a request for progress updates asks Anthropic for them beside its other options" {
     var alone: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer alone.deinit();
-    try writeProviderOptions(&alone.writer, .{ .skip_cache_writes = true });
+    try writeProviderOptions(&alone.writer, .{ .progress_updates = true });
+    try std.testing.expectEqualStrings(",\"providerOptions\":{\"anthropic\":{\"thinking\":{\"type\":\"adaptive\",\"display\":\"updates\"}}}", alone.written());
+
+    var compacting: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer compacting.deinit();
+    try writeProviderOptions(&compacting.writer, .{ .progress_updates = true, .compaction = .anthropic, .prompt_caching = true });
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, compacting.written()[",\"providerOptions\":".len..], .{});
+    defer parsed.deinit();
+    const anthropic = parsed.value.object.get("anthropic").?.object;
+    try std.testing.expectEqualStrings("summarize", anthropic.get("compaction").?.object.get("type").?.string);
+    try std.testing.expectEqualStrings("updates", anthropic.get("thinking").?.object.get("display").?.string);
+    try std.testing.expect(parsed.value.object.get("gateway") != null);
+}
+
+test "explicit prefix caching asks OpenAI for explicit mode and leaves other families without gateway auto caching" {
+    var alone: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer alone.deinit();
+    try writeProviderOptions(&alone.writer, .{ .explicit_prefix_caching = true, .cache_markers = .openai });
     try std.testing.expectEqualStrings(",\"providerOptions\":{\"openai\":{\"promptCacheOptions\":{\"mode\":\"explicit\"}}}", alone.written());
+
+    var anthropic: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer anthropic.deinit();
+    try writeProviderOptions(&anthropic.writer, .{ .explicit_prefix_caching = true, .cache_markers = .anthropic });
+    try std.testing.expectEqualStrings("", anthropic.written());
 
     var combined: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer combined.deinit();
-    try writeProviderOptions(&combined.writer, .{ .ultrafast = true, .skip_cache_writes = true, .parallel_tool_calls = false });
+    try writeProviderOptions(&combined.writer, .{ .ultrafast = true, .explicit_prefix_caching = true, .cache_markers = .openai, .parallel_tool_calls = false });
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, combined.written()[",\"providerOptions\":".len..], .{});
     defer parsed.deinit();
     const openai = parsed.value.object.get("openai").?.object;
@@ -762,6 +783,7 @@ test "non-object provider-owned arguments retain their Gateway representation" {
 
 test "non-object function arguments cannot enter a Gateway request" {
     for ([_][]const u8{ "[]", "42", "null", "true", "\"text\"" }) |arguments| {
+        errdefer std.debug.print("failed case: arguments {s}\n", .{arguments});
         const calls = [_]ToolCall{.{ .id = "call", .name = "read_file", .arguments_json = arguments }};
         const messages = [_]ChatMessage{
             .{ .role = .user, .content = "read" },
@@ -1028,6 +1050,8 @@ pub fn selectReplayParts(
     if (parsed.value != .array) return error.InvalidProviderState;
     var selected: std.ArrayList(std.json.Value) = .empty;
     defer selected.deinit(arena);
+    // A part rewritten below makes the selection differ even at the same count.
+    var changed = false;
     for (parsed.value.array.items) |part| {
         if (part != .object) return error.InvalidProviderState;
         const kind = part.object.get("type") orelse return error.InvalidProviderState;
@@ -1039,14 +1063,42 @@ pub fn selectReplayParts(
             if (id != .string) return error.InvalidProviderState;
             break :blk findToolCallIndex(calls, id.string) != null;
         } else return error.InvalidProviderState;
-        if (keep) try selected.append(arena, part);
+        const shows_text = std.mem.eql(u8, kind.string, "reasoning") and (try replayTextSpan(part)) != null;
+        if (keep and shows_text and !include_text) {
+            try selected.append(arena, try withoutTextSpan(arena, part));
+            changed = true;
+        } else if (keep) {
+            try selected.append(arena, part);
+        } else if (shows_text and include_text) {
+            // A progress update without its signed block is the reply's own words.
+            try selected.append(arena, try textPartFor(arena, (try replayTextSpan(part)).?));
+            changed = true;
+        }
     }
     if (selected.items.len == 0) return null;
-    if (selected.items.len == parsed.value.array.items.len) return source;
+    if (!changed and selected.items.len == parsed.value.array.items.len) return source;
     var out: std.Io.Writer.Allocating = .init(arena);
     errdefer out.deinit();
     try text_utils.writeJsonCompact(selected.items, &out.writer);
     return .{ .source = source.source, .parts_json = try out.toOwnedSlice() };
+}
+
+/// A copy of a reasoning part without the span of text it showed, for a unit
+/// that sends no text. Allocates the copy in `arena`.
+fn withoutTextSpan(arena: std.mem.Allocator, part: std.json.Value) !std.json.Value {
+    var copy = try part.object.clone(arena);
+    _ = copy.orderedRemove("offset");
+    _ = copy.orderedRemove("length");
+    return .{ .object = copy };
+}
+
+/// A text part over `span` of the message's content, in `arena`.
+fn textPartFor(arena: std.mem.Allocator, span: ReplayTextSpan) !std.json.Value {
+    var part: std.json.ObjectMap = .empty;
+    try part.put(arena, "type", .{ .string = "text" });
+    try part.put(arena, "offset", .{ .integer = std.math.cast(i64, span.offset) orelse return error.ProviderStateTooLarge });
+    try part.put(arena, "length", .{ .integer = std.math.cast(i64, span.length) orelse return error.ProviderStateTooLarge });
+    return .{ .object = part };
 }
 
 test "split provider completion retains metadata with each canonical assistant unit" {
@@ -1112,7 +1164,10 @@ test "only one provider compaction block counts as a block" {
         "[{\"type\":\"reasoning\",\"text\":\"r\",\"providerOptions\":{\"anthropic\":{\"signature\":\"s\"}}}]",
         "[{\"type\":\"custom\",\"kind\":\"openai.other\",\"providerOptions\":{\"openai\":{\"itemId\":\"x\"}}}]",
         "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"a\"}}},{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"b\"}}}]",
-    }) |parts| try std.testing.expect(!holdsCompactionBlock(std.testing.allocator, parts));
+    }) |parts| {
+        errdefer std.debug.print("failed case: {s}\n", .{parts});
+        try std.testing.expect(!holdsCompactionBlock(std.testing.allocator, parts));
+    }
 }
 
 test "a provider compaction block fx accepts goes back whole on fuzzed parts" {
@@ -1128,9 +1183,13 @@ test "a provider compaction block fx accepts goes back whole on fuzzed parts" {
     });
 }
 
-test "every saved input of the provider_compaction_block fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").provider_compaction_block);
+test "every saved input of the provider_compaction_block fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").provider_compaction_block, provider_compaction_block_buffer_bytes);
 }
+
+/// The most bytes of an input that `fuzzCompactionBlock` reads. A saved input past it
+/// reads as empty.
+const provider_compaction_block_buffer_bytes = 2048;
 
 /// A reply fx takes for a block goes back to its provider as that block,
 /// with the identity the provider gave it, or fx refuses the parts as it
@@ -1139,7 +1198,7 @@ fn fuzzCompactionBlock(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var buffer: [2048]u8 = undefined;
+    var buffer: [provider_compaction_block_buffer_bytes]u8 = undefined;
     const parts = buffer[0..@intCast(smith.slice(&buffer))];
     if (!holdsCompactionBlock(arena, parts)) return;
     const block = (try std.json.parseFromSliceLeaky(std.json.Value, arena, parts, .{})).array.items[0].object;
@@ -1175,6 +1234,65 @@ fn fuzzCompactionBlock(_: void, smith: *std.testing.Smith) anyerror!void {
         if (sent_id == .string and std.mem.eql(u8, sent_id.string, id)) return;
     }
     return error.TestUnexpectedResult;
+}
+
+test "a progress update replays as its signed block once, and as plain text when its reasoning is left out" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const parts_json =
+        "[{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{\"anthropic\":{\"signature\":\"sig-think\"}}}," ++
+        "{\"type\":\"reasoning\",\"text\":\"The build is green.\\n\\n\",\"offset\":0,\"length\":21,\"providerOptions\":{\"anthropic\":{\"signature\":\"sig-note\"}}}," ++
+        "{\"type\":\"text\",\"offset\":21,\"length\":11}," ++
+        "{\"type\":\"tool-call\",\"toolCallId\":\"toolu_1\"}]";
+    const replay = types.ProviderReplay{ .source = .{ .provider = .gateway, .model = "anthropic/claude-opus-5.5" }, .parts_json = parts_json };
+    const calls = [_]ToolCall{.{ .id = "toolu_1", .name = "ask_user_question", .arguments_json = "{}" }};
+    const content = "The build is green.\n\nWhich next?";
+
+    const Sent = struct {
+        fn parts(arena_alloc: std.mem.Allocator, message: ChatMessage) ![]std.json.Value {
+            const messages = [_]ChatMessage{
+                .{ .role = .user, .content = "go" },
+                message,
+                .{ .role = .tool, .tool_call_id = "toolu_1", .tool_name = "ask_user_question", .content = "answer" },
+            };
+            const body = try buildGatewayRequestBody(arena_alloc, "[]", &messages);
+            const sent = try std.json.parseFromSliceLeaky(std.json.Value, arena_alloc, body, .{});
+            return sent.object.get("prompt").?.array.items[1].object.get("content").?.array.items;
+        }
+
+        fn text(parts_sent: []const std.json.Value) ![]const u8 {
+            var out: std.ArrayList(u8) = .empty;
+            for (parts_sent) |part| {
+                if (std.mem.eql(u8, part.object.get("type").?.string, "text")) try out.appendSlice(std.testing.allocator, part.object.get("text").?.string);
+            }
+            return out.toOwnedSlice(std.testing.allocator);
+        }
+    };
+
+    // Whole: the note goes back as its signed block, and only the text after it as text.
+    const whole = try Sent.parts(alloc, .{ .role = .assistant, .content = content, .tool_calls = &calls, .provider_replay = replay });
+    try std.testing.expectEqual(@as(usize, 4), whole.len);
+    try std.testing.expectEqualStrings("reasoning", whole[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("sig-note", whole[1].object.get("providerOptions").?.object.get("anthropic").?.object.get("signature").?.string);
+    try std.testing.expect(whole[1].object.get("offset") == null);
+    const whole_text = try Sent.text(whole);
+    defer std.testing.allocator.free(whole_text);
+    try std.testing.expectEqualStrings("Which next?", whole_text);
+
+    // Without its reasoning, the note is the reply's own words.
+    const without_reasoning = try selectReplayParts(alloc, replay, &calls, true, false);
+    const plain = try Sent.parts(alloc, .{ .role = .assistant, .content = content, .tool_calls = &calls, .provider_replay = without_reasoning });
+    const plain_text = try Sent.text(plain);
+    defer std.testing.allocator.free(plain_text);
+    try std.testing.expectEqualStrings(content, plain_text);
+    for (plain) |part| try std.testing.expect(!std.mem.eql(u8, part.object.get("type").?.string, "reasoning"));
+
+    // Without its text, the signed blocks go back with no span into text the unit lacks.
+    const without_text = try selectReplayParts(alloc, replay, &calls, false, true);
+    const blocks = try Sent.parts(alloc, .{ .role = .assistant, .tool_calls = &calls, .provider_replay = without_text });
+    try std.testing.expectEqual(@as(usize, 3), blocks.len);
+    try std.testing.expectEqualStrings("sig-note", blocks[1].object.get("providerOptions").?.object.get("anthropic").?.object.get("signature").?.string);
 }
 
 test "an OpenAI compaction block replays as the custom part it came as" {
@@ -1230,16 +1348,21 @@ fn writeReplayContent(
         if (std.mem.eql(u8, kind.string, "reasoning")) {
             const text_value = part.object.get("text") orelse return error.InvalidProviderState;
             if (text_value != .string) return error.InvalidProviderState;
+            // A progress update the reply showed: its block goes back signed,
+            // and the bytes it showed are not sent again as text.
+            if (try replayTextSpan(part)) |span| {
+                if (span.offset > content.len or span.length > content.len - span.offset) return error.InvalidProviderState;
+                if (span.offset != text_end and !separatesReplayText(content, text_end, span.offset)) return error.InvalidProviderState;
+                text_end = span.offset + span.length;
+            }
             try writer.writeAll("{\"type\":\"reasoning\",\"text\":");
             try text_utils.writeJsonCompact(text_value.string, writer);
             try writeReplayMetadata(writer, metadata);
             try writer.writeByte('}');
         } else if (std.mem.eql(u8, kind.string, "text")) {
-            const offset_value = part.object.get("offset") orelse return error.InvalidProviderState;
-            const length_value = part.object.get("length") orelse return error.InvalidProviderState;
-            if (offset_value != .integer or length_value != .integer) return error.InvalidProviderState;
-            const offset = std.math.cast(usize, offset_value.integer) orelse return error.InvalidProviderState;
-            const length = std.math.cast(usize, length_value.integer) orelse return error.InvalidProviderState;
+            const span = try replayTextSpan(part) orelse return error.InvalidProviderState;
+            const offset = span.offset;
+            const length = span.length;
             if (offset > content.len or length > content.len - offset) return error.InvalidProviderState;
             if (offset != text_end and !separatesReplayText(content, text_end, offset)) return error.InvalidProviderState;
             text_end = offset + length;
@@ -1280,6 +1403,22 @@ fn writeReplayContent(
         wrote_part = true;
     }
     try writer.writeByte(']');
+}
+
+const ReplayTextSpan = struct { offset: usize, length: usize };
+
+/// The span of the message's content a replay part covers, from its `offset`
+/// and `length`, or null when it names none.
+fn replayTextSpan(part: std.json.Value) error{InvalidProviderState}!?ReplayTextSpan {
+    const offset_value = part.object.get("offset");
+    const length_value = part.object.get("length");
+    if (offset_value == null and length_value == null) return null;
+    if (offset_value == null or length_value == null) return error.InvalidProviderState;
+    if (offset_value.? != .integer or length_value.? != .integer) return error.InvalidProviderState;
+    return .{
+        .offset = std.math.cast(usize, offset_value.?.integer) orelse return error.InvalidProviderState,
+        .length = std.math.cast(usize, length_value.?.integer) orelse return error.InvalidProviderState,
+    };
 }
 
 /// Separator-joined messages replay as their own text, without the separator.
@@ -1667,21 +1806,23 @@ test "writeChatMessageJson maps tool result status to the Vercel output variant"
     const review_hold = "{\"error\":{\"type\":\"tool_review_held\",\"reason\":\"review_caution\"}}";
     const malformed_denial = "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"review_caution\"}}";
     const cases = [_]struct {
+        name: []const u8,
         status: ?types.PersistedToolStatus,
         content: []const u8,
         output_type: []const u8,
         content_field: []const u8,
     }{
-        .{ .status = null, .content = "untyped result", .output_type = "text", .content_field = "value" },
-        .{ .status = .success, .content = "successful result", .output_type = "text", .content_field = "value" },
-        .{ .status = .failure, .content = "ordinary failure", .output_type = "error-text", .content_field = "value" },
-        .{ .status = .failure, .content = denial, .output_type = "execution-denied", .content_field = "reason" },
-        .{ .status = .failure, .content = review_hold, .output_type = "execution-denied", .content_field = "reason" },
-        .{ .status = .success, .content = denial, .output_type = "text", .content_field = "value" },
-        .{ .status = .failure, .content = malformed_denial, .output_type = "error-text", .content_field = "value" },
+        .{ .name = "no status", .status = null, .content = "untyped result", .output_type = "text", .content_field = "value" },
+        .{ .name = "a success", .status = .success, .content = "successful result", .output_type = "text", .content_field = "value" },
+        .{ .name = "an ordinary failure", .status = .failure, .content = "ordinary failure", .output_type = "error-text", .content_field = "value" },
+        .{ .name = "a permission denial", .status = .failure, .content = denial, .output_type = "execution-denied", .content_field = "reason" },
+        .{ .name = "a review hold", .status = .failure, .content = review_hold, .output_type = "execution-denied", .content_field = "reason" },
+        .{ .name = "a denial marked as a success", .status = .success, .content = denial, .output_type = "text", .content_field = "value" },
+        .{ .name = "a denial with the wrong error type", .status = .failure, .content = malformed_denial, .output_type = "error-text", .content_field = "value" },
     };
 
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer out.deinit();
 
@@ -1755,13 +1896,14 @@ test "Gateway request replays separated messages as their own text" {
     try std.testing.expectEqualStrings("Done.", parts[1].object.get("text").?.string);
     try std.testing.expectEqualStrings("final_answer", parts[1].object.get("providerOptions").?.object.get("openai").?.object.get("phase").?.string);
 
-    for ([_]struct { content: []const u8, parts_json: []const u8 }{
+    for ([_]struct { name: []const u8, content: []const u8, parts_json: []const u8 }{
         // Only the exact separator may sit between replayed spans.
-        .{ .content = "Checking.\nDone.", .parts_json = "[{\"type\":\"text\",\"offset\":0,\"length\":9},{\"type\":\"text\",\"offset\":10,\"length\":5}]" },
-        .{ .content = "Checking.xxDone.", .parts_json = "[{\"type\":\"text\",\"offset\":0,\"length\":9},{\"type\":\"text\",\"offset\":11,\"length\":5}]" },
+        .{ .name = "a one-byte separator", .content = "Checking.\nDone.", .parts_json = "[{\"type\":\"text\",\"offset\":0,\"length\":9},{\"type\":\"text\",\"offset\":10,\"length\":5}]" },
+        .{ .name = "a separator that is not the exact one", .content = "Checking.xxDone.", .parts_json = "[{\"type\":\"text\",\"offset\":0,\"length\":9},{\"type\":\"text\",\"offset\":11,\"length\":5}]" },
         // A separator never precedes the first message.
-        .{ .content = "\n\nDone.", .parts_json = "[{\"type\":\"text\",\"offset\":2,\"length\":5}]" },
+        .{ .name = "a separator before the first message", .content = "\n\nDone.", .parts_json = "[{\"type\":\"text\",\"offset\":2,\"length\":5}]" },
     }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         const invalid = [_]ChatMessage{.{ .role = .assistant, .content = case.content, .provider_replay = .{
             .source = .{ .provider = .gateway, .model = "test" },
             .parts_json = case.parts_json,
@@ -1944,7 +2086,7 @@ test "required gateway request serializes required tool choice and max output" {
         .{ .role = .user, .content = "question" },
     };
 
-    const body = try buildGatewayRequiredToolRequestBodyWithMaxOutputTokens(alloc, "[]", &messages, 4096);
+    const body = try buildGatewayRequiredToolRequestBodyWithOptionsAndOutputLimit(alloc, "[]", &messages, .{}, 4096);
     defer alloc.free(body);
 
     try std.testing.expectEqualStrings(
@@ -1962,7 +2104,7 @@ test "required gateway request validates history" {
 
     try std.testing.expectError(
         error.InvalidGatewayHistory,
-        buildGatewayRequiredToolRequestBodyWithMaxOutputTokens(alloc, "[]", &messages, 4096),
+        buildGatewayRequiredToolRequestBodyWithOptionsAndOutputLimit(alloc, "[]", &messages, .{}, 4096),
     );
 }
 
@@ -2105,7 +2247,8 @@ test "pending review and model requests enforce the same prompt lanes" {
         .{ .role = .system, .content = "rules", .provider_replay = .{ .source = .{ .provider = .gateway, .model = "test" }, .parts_json = "{}" } },
         .{ .role = .system, .content = "rules", .permission_feedback = true },
     };
-    for (invalid) |instruction| {
+    for (invalid, 0..) |instruction, index| {
+        errdefer std.debug.print("failed case: {d}\n", .{index});
         const request = stream_provider.RequestData{
             .model = "review-model",
             .instructions = &.{instruction},
@@ -2206,15 +2349,16 @@ test "pending tool review context leaves out the pending call and keeps its shap
         .{ .id = "run", .name = "run_command", .arguments_json = "{}" },
         .{ .id = "run", .name = "read_file", .arguments_json = "{}" },
     } } };
-    const cases = [_]struct { messages: []const ChatMessage, target: []const u8 }{
-        .{ .messages = &.{}, .target = "run" },
-        .{ .messages = &no_pending, .target = "run" },
-        .{ .messages = &no_calls, .target = "run" },
-        .{ .messages = &one_call, .target = "missing" },
-        .{ .messages = &one_call, .target = "" },
-        .{ .messages = &shared, .target = "run" },
+    const cases = [_]struct { name: []const u8, messages: []const ChatMessage, target: []const u8 }{
+        .{ .name = "no messages", .messages = &.{}, .target = "run" },
+        .{ .name = "no pending assistant message", .messages = &no_pending, .target = "run" },
+        .{ .name = "a pending message with no calls", .messages = &no_calls, .target = "run" },
+        .{ .name = "a target call that is not there", .messages = &one_call, .target = "missing" },
+        .{ .name = "an empty target id", .messages = &one_call, .target = "" },
+        .{ .name = "two calls with the target id", .messages = &shared, .target = "run" },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         try std.testing.expectError(
             error.InvalidGatewayHistory,
             pendingToolReviewContext(std.testing.allocator, case.messages, case.target, deadline, &cancel),
@@ -2374,6 +2518,7 @@ test "a model that takes one system message gets the leading instructions joined
         .{ .role = .tool, .content = "ok", .tool_call_id = "call_1", .tool_name = "read_file" },
     };
     for ([_]bool{ true, false }) |single| {
+        errdefer std.debug.print("failed case: single {}\n", .{single});
         const body = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, .{ .single_system_message = single }, .auto);
         defer alloc.free(body);
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
@@ -2403,6 +2548,7 @@ test "Gateway request marks flagged system messages in the requested syntax only
     };
 
     for ([_]model_capabilities.CacheMarkers{ .anthropic, .openai, .bedrock }) |markers| {
+        errdefer std.debug.print("failed case: {t}\n", .{markers});
         const cached = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, .{ .prompt_caching = true, .cache_markers = markers }, .auto);
         defer alloc.free(cached);
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, cached, .{});
@@ -2433,15 +2579,33 @@ test "Gateway request marks flagged system messages in the requested syntax only
     // No syntax, or no caching request, writes no marker in any syntax.
     for ([_]model_capabilities.ResolvedProviderOptions{
         .{ .prompt_caching = true },
+        .{ .explicit_prefix_caching = true },
         .{ .cache_markers = .anthropic },
         .{ .cache_markers = .openai },
         .{ .cache_markers = .bedrock },
-    }) |options| {
+    }, 0..) |options, index| {
+        errdefer std.debug.print("failed case: {d}\n", .{index});
         const body = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, options, .auto);
         defer alloc.free(body);
         try std.testing.expect(std.mem.find(u8, body, "cacheControl") == null);
         try std.testing.expect(std.mem.find(u8, body, "promptCacheBreakpoint") == null);
         try std.testing.expect(std.mem.find(u8, body, "cachePoint") == null);
+    }
+
+    // Explicit prefix caching marks flagged system messages without Gateway auto tail caching.
+    for ([_]model_capabilities.CacheMarkers{ .anthropic, .openai, .bedrock }) |markers| {
+        errdefer std.debug.print("failed case: {t}\n", .{markers});
+        const prefix_only = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, .{ .explicit_prefix_caching = true, .cache_markers = markers }, .auto);
+        defer alloc.free(prefix_only);
+        try std.testing.expect(std.mem.find(u8, prefix_only, "\"caching\"") == null);
+        try std.testing.expectEqual(markers == .openai, std.mem.find(u8, prefix_only, "\"promptCacheOptions\":{\"mode\":\"explicit\"}") != null);
+        const needle = switch (markers) {
+            .anthropic => "cacheControl",
+            .openai => "promptCacheBreakpoint",
+            .bedrock => "cachePoint",
+            .none => unreachable,
+        };
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, prefix_only, needle));
     }
 }
 
@@ -2535,6 +2699,7 @@ test "grouped tool results retain images and individual error status" {
         .{ .id = "labels", .name = "read_labels", .arguments_json = "{}" },
     };
     for ([_]types.PersistedToolStatus{ .success, .failure }) |status| {
+        errdefer std.debug.print("failed case: {t}\n", .{status});
         const messages = [_]ChatMessage{
             .{ .role = .assistant, .tool_calls = &calls },
             .{ .role = .tool, .tool_call_id = source_id, .tool_name = "capture", .content = "capture", .tool_result_status = status, .tool_result_memory = .{ .tool_images = &images } },

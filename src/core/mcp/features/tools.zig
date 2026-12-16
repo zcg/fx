@@ -5,6 +5,7 @@ const json_depth = @import("../../shared/json_depth.zig");
 const tool_arguments_json = @import("../../shared/tool_arguments_json.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const json_number = @import("../json_number.zig");
+const tool_repair = @import("../../tool_repair/tool_repair.zig");
 const mcp_contract = @import("../mcp_contract.zig");
 const server_json_depth = @import("../server_json_depth.zig");
 const mem_utils = @import("../../shared/mem_utils.zig");
@@ -289,28 +290,16 @@ fn singleRepairType(property: std.json.Value) ?RepairType {
 }
 
 /// `text` as a value of `json_type`, or null when it is not exactly one.
+/// The rule is the tool input repair's, shared with built-in tools.
 fn decodeAs(arena: Allocator, text: []const u8, json_type: RepairType) Allocator.Error!?std.json.Value {
-    switch (json_type) {
-        .number, .integer => {
-            const number = json_number.Number.parse(arena, text, .{}) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return null,
-            };
-            if (json_type == .integer and !number.isInteger()) return null;
-            return .{ .number_string = text };
-        },
-        .boolean => {
-            if (std.mem.eql(u8, text, "true")) return .{ .bool = true };
-            if (std.mem.eql(u8, text, "false")) return .{ .bool = false };
-            return null;
-        },
-        .array, .object => {
-            const decoded = try parseRepairInput(arena, text) orelse return null;
-            const wanted: std.meta.Tag(std.json.Value) = if (json_type == .array) .array else .object;
-            if (std.meta.activeTag(decoded) != wanted) return null;
-            return decoded;
-        },
-    }
+    const expected: tool_repair.Expected = switch (json_type) {
+        .number => .number,
+        .integer => .integer,
+        .boolean => .boolean,
+        .array => .array,
+        .object => .object,
+    };
+    return tool_repair.textAsType(arena, text, expected);
 }
 
 fn prepareSchema(schema: std.json.Value, object_root: bool) Error!void {
@@ -1022,11 +1011,15 @@ const fuzz_repair_pieces = [_][]const u8{
     "[]", "[1,\"a\"]", "{}",  "{\"a\":1}", "[",   "{",    "null", "\"x\"", "NaN",  "123456789012345678901234567890", "[[[[1]]]]", "",
 };
 
+/// The most bytes of an input that `fuzzArgumentRepair` reads. A saved input past it
+/// reads as empty.
+const mcp_argument_repair_buffer_bytes = 512;
+
 fn fuzzArgumentRepair(_: void, smith: *std.testing.Smith) !void {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var raw: [512]u8 = undefined;
+    var raw: [mcp_argument_repair_buffer_bytes]u8 = undefined;
     const text = raw[0..smith.slice(&raw)];
     // The bytes as the arguments, and as a schema.
     try expectRepairLaws(arena, fuzz_repair_schema, text);
@@ -1119,8 +1112,8 @@ test "MCP argument repair keeps its laws on fuzzed schemas and arguments" {
     try std.testing.fuzz({}, fuzzArgumentRepair, .{ .corpus = &(seeds ++ @import("fuzz_corpus").mcp_argument_repair.*) });
 }
 
-test "every saved input of the mcp_argument_repair fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_argument_repair);
+test "every saved input of the mcp_argument_repair fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_argument_repair, mcp_argument_repair_buffer_bytes);
 }
 
 // A server's JSON is written again by `std.json.Stringify`, which holds 256 levels in a safe build, so a
@@ -1313,10 +1306,14 @@ const DepthScript = struct {
     }
 };
 
+/// The most bytes of an input that `fuzzJsonDepth` reads. A saved input past it
+/// reads as empty.
+const mcp_json_depth_buffer_bytes = 8;
+
 /// A fuzzed server JSON of a chosen site, shape and depth reaches its entry point. Whatever depth it has, the
 /// entry returns, never aborts, refuses it past 128 levels as nested too deep, and keeps it up to 128.
 fn fuzzJsonDepth(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [8]u8 = undefined;
+    var buffer: [mcp_json_depth_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     var script: DepthScript = .{ .bytes = buffer[0..len] };
     const alloc = std.testing.allocator;
@@ -1362,8 +1359,8 @@ test "a server's JSON is refused past 128 levels and kept up to it, whatever its
     });
 }
 
-test "every saved input of the mcp_json_depth fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_json_depth);
+test "every saved input of the mcp_json_depth fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_json_depth, mcp_json_depth_buffer_bytes);
 }
 
 test "an error's data nested past the limit is left out and the error is kept, whatever its shape" {

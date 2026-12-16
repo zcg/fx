@@ -3,6 +3,7 @@ const agents = @import("../agents/agents.zig");
 const session_codec = @import("../session/session_codec.zig");
 const builtin = @import("builtin");
 const model_provider = @import("../config/model_provider.zig");
+const configured_provider = @import("../config/configured_provider.zig");
 const http_pool = @import("../shared/http_pool.zig");
 
 const Allocator = std.mem.Allocator;
@@ -15,6 +16,10 @@ pub const Runtime = struct {
     model: std.ArrayList(u8) = .empty,
     definitions: @import("../config/configured_provider.zig").Registry = .{},
     model_requests_blocked: bool = false,
+    /// Counts the person's provider choices, so work a choice started can
+    /// tell when a later one replaced it. A change fx makes on its own, such
+    /// as Token Pass's start model, is no choice.
+    choice_generation: u64 = 0,
     /// Process-long pooled HTTP client for gateway chat traffic. Heap-allocated
     /// so the pointer stays stable when this Runtime is copied by value; null
     /// when allocation failed (requests then dial per attempt, as before).
@@ -29,7 +34,7 @@ pub const Runtime = struct {
     pub fn ensureGatewayHttpPool(self: *Self) void {
         if (self.gateway_http_pool != null) return;
         const pool = self.alloc.create(http_pool.HttpPool) catch return;
-        pool.* = http_pool.HttpPool.init(self.alloc);
+        pool.init(self.alloc);
         self.gateway_http_pool = pool;
     }
 
@@ -76,6 +81,12 @@ pub const Runtime = struct {
         self.model = .fromOwnedSlice(owned_model.*);
         owned_model.* = &.{};
         self.active_provider = target_provider;
+    }
+
+    /// A provider choice counts even when it leaves the selection as it was,
+    /// such as one fx refuses or a pick of the provider already in use.
+    pub fn noteChoice(self: *Self) void {
+        self.choice_generation +%= 1;
     }
 };
 
@@ -142,6 +153,15 @@ fn subagentPreferencesMut(app: anytype, agent: anytype) ?*session_codec.DurableS
     if (agent == &app.main_agent) return null;
     if (agent.session_persistence.session_preferences) |*preferences| return preferences;
     return null;
+}
+
+/// The definition of the custom connection `provider` names, when `app` holds it.
+/// Null for a built-in provider, and for an app without a provider selection.
+pub fn configuredDefinition(app: anytype, id: model_provider.ProviderId) ?*const configured_provider.Definition {
+    const App = @TypeOf(app.*);
+    if (comptime !@hasField(App, "provider_selection")) return null;
+    if (id != .configured) return null;
+    return app.provider_selection.definitions.get(id.label());
 }
 
 /// The provider of the agent on screen, for main-loop screen code.

@@ -124,10 +124,65 @@ fn readRequestHead(zio: std.Io, stream: std.Io.net.Stream, captured: ?*AnswerSer
                 @memcpy(kept.buf[0..len], head[0..len]);
                 kept.len = len;
             }
+            // Read the request's body too: a server that closes with it
+            // unread resets the connection under the answer.
+            try reader.interface.discardAll(contentLength(head[0..len]));
             return;
         }
     }
     return error.TestRequestTooLarge;
+}
+
+fn contentLength(head: []const u8) usize {
+    var lines = std.mem.splitSequence(u8, head, "\r\n");
+    while (lines.next()) |line| {
+        const colon = std.mem.findScalar(u8, line, ':') orelse continue;
+        if (!std.ascii.eqlIgnoreCase(line[0..colon], "content-length")) continue;
+        return std.fmt.parseUnsigned(usize, std.mem.trim(u8, line[colon + 1 ..], " \t"), 10) catch 0;
+    }
+    return 0;
+}
+
+/// A JSON error body that quotes `secret` the way a server that echoes the
+/// key it refused does: once as it is and once JSON-escaped, so a parse of it
+/// decodes a copy, then `pad` bytes, so a reader of it grows its buffer. The
+/// caller frees it.
+pub fn echoingErrorBody(alloc: std.mem.Allocator, secret: []const u8, pad: usize) ![]u8 {
+    const filler = try alloc.alloc(u8, pad);
+    defer alloc.free(filler);
+    @memset(filler, 'x');
+    return alloc.print("{{\"error\":{{\"message\":\"refused {s}\",\"code\":\"\\u{x:0>4}{s}\",\"detail\":\"{s}\"}}}}", .{ secret, secret[0], secret[1..], filler });
+}
+
+/// The message of an error event that quotes `secret` from byte `at` of the
+/// message: `x` filler, a space, the secret, a space, and `trailing` bytes of
+/// `y`. With `escaped`, the secret's first byte is a JSON `\u` escape, so
+/// only a parse decodes the secret. Ready to go inside a JSON string. The
+/// caller frees it.
+pub fn messageQuotingAt(alloc: std.mem.Allocator, secret: []const u8, at: usize, escaped: bool, trailing: usize) ![]u8 {
+    const filler = try alloc.alloc(u8, at - 1);
+    defer alloc.free(filler);
+    @memset(filler, 'x');
+    const after = try alloc.alloc(u8, trailing);
+    defer alloc.free(after);
+    @memset(after, 'y');
+    if (escaped) return alloc.print("{s} \\u{x:0>4}{s} {s}", .{ filler, secret[0], secret[1..], after });
+    return alloc.print("{s} {s} {s}", .{ filler, secret, after });
+}
+
+/// A Responses stream that ends on an error event whose detail reads
+/// `invalid_api_key: <message>`, with the message of `messageQuotingAt`. The
+/// caller frees it.
+pub fn responsesErrorQuotingAt(alloc: std.mem.Allocator, secret: []const u8, at: usize, escaped: bool, trailing: usize) ![]u8 {
+    const message = try messageQuotingAt(alloc, secret, at, escaped, trailing);
+    defer alloc.free(message);
+    return alloc.print("data: {{\"type\":\"error\",\"code\":\"invalid_api_key\",\"message\":\"{s}\"}}\n\n", .{message});
+}
+
+/// A whole HTTP answer with `status_line`, such as `401 Unauthorized`, and
+/// `body`. The caller frees it.
+pub fn httpAnswer(alloc: std.mem.Allocator, status_line: []const u8, body: []const u8) ![]u8 {
+    return alloc.print("HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ status_line, body.len, body });
 }
 
 /// Environment overrides for one test. They replace the process environment

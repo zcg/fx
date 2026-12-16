@@ -686,6 +686,7 @@ const HeldPreconnectProbe = struct {
 };
 
 test "an idle callback connection keeps its deadline while signals interrupt the wait" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var handles: [2]std.posix.fd_t = undefined;
     if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &handles) != 0) return error.SocketPairFailed;
     defer for (handles) |fd| {

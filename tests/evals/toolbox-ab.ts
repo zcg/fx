@@ -13,12 +13,14 @@
  * - many: run one tool of an MCP server with 100 tools.
  *
  * A recording proxy in front of AI Gateway keeps every request and the usage
- * its stream reports. The main agent's requests are the ones whose tools
- * include read_file, so auto mode's reviewer and title requests are left out.
- * Per conversation it reports how many different tool lists the requests
- * sent (1 means the tools never changed), the input of every request after
- * the first and how much of it was read from the cache, the request count,
- * the bytes of the first request's tools, and whether the answer is right.
+ * its stream reports. The main agent's requests are the ones that send
+ * tools, but auto mode's reviewer's, so the reviewer and title requests are
+ * left out. Per conversation it reports how many different tool lists the
+ * requests sent (1 means the tools never changed), the input of every request
+ * after the first and how much of it was read from the cache, the request
+ * count, the bytes of the first request's tools, and whether the answer is
+ * right. A conversation with no main-agent request, or with a request whose
+ * stream reported no usage, is no evidence, and the live check fails on it.
  *
  * It compares two explicit fx binaries on the same models. Results vary
  * between runs. It makes billed calls and is not a pull request check.
@@ -30,7 +32,7 @@ import { join, resolve } from "node:path";
 import { startManyMcpHttpServers } from "../e2e/fixtures/mcp-many";
 import { TmuxSession } from "../e2e/tmux-helpers";
 import { requireAbsoluteExecutableBinary } from "./agent-quality-ab";
-import { fxChildEnv, runTeardown } from "./eval-helpers";
+import { CREDENTIAL_ENV_KEYS, fxChildEnv, plainEnv, runTeardown } from "./eval-helpers";
 import { DEFAULT_UPSTREAM, startRecordingProxy, type RecordedRequest } from "./prompt-cache-ab";
 
 const MCP_FIXTURE = resolve(import.meta.dirname, "../e2e/fixtures/mcp-modern-stdio.mjs");
@@ -87,9 +89,19 @@ interface Body {
   tools?: Array<{ name?: string }>;
 }
 
-/** The main agent's requests: those whose tools include read_file. */
+/** The tool only auto mode's safety reviewer sends (src/core/permissions/auto_classifier.zig). */
+const REVIEWER_TOOL = "permission_decision";
+
+/**
+ * The main agent's requests: those that send tools, but the safety
+ * reviewer's. Title requests send none. No built-in tool's name marks the
+ * main agent, since a tool placement can move any of them behind toolbox.
+ */
 export function mainAgentRequests(requests: RecordedRequest[]): RecordedRequest[] {
-  return requests.filter((r) => ((r.body as Body | null)?.tools ?? []).some((tool) => tool.name === "read_file"));
+  return requests.filter((r) => {
+    const tools = (r.body as Body | null)?.tools ?? [];
+    return tools.length > 0 && !tools.some((tool) => tool.name === REVIEWER_TOOL);
+  });
 }
 
 export interface ConversationSummary {
@@ -130,6 +142,34 @@ export function summarizeConversation(
     laterCacheRead: later.reduce((sum, r) => sum + (r.usage?.cacheRead ?? 0), 0),
     usageMissing: agent.filter((r) => r.usage === null).length,
   };
+}
+
+/**
+ * Why a conversation is no evidence for the comparison: the proxy saw no
+ * request of the main agent, so the task never ran there, or a request's
+ * stream reported no usage, so its cache numbers are unknown. Empty when it
+ * is evidence.
+ */
+export function missingEvidence(summary: ConversationSummary): string[] {
+  const missing: string[] = [];
+  if (summary.requests === 0) missing.push("no main-agent request reached the proxy");
+  if (summary.usageMissing > 0) {
+    missing.push(`${summary.usageMissing} main-agent request${summary.usageMissing === 1 ? "" : "s"} reported no usage`);
+  }
+  return missing;
+}
+
+/**
+ * Why a candidate conversation fails: it is no evidence, its answer is wrong,
+ * fx did not exit cleanly, or the main agent's tools changed. Empty when it
+ * passes.
+ */
+export function candidateFailures(summary: ConversationSummary): string[] {
+  const failures = missingEvidence(summary);
+  if (!summary.answerRight) failures.push("the answer is wrong");
+  if (!summary.exitedCleanly) failures.push("fx did not exit cleanly");
+  if (summary.toolLists > 1) failures.push(`the main agent sent ${summary.toolLists} tool lists`);
+  return failures;
 }
 
 export interface SideTotals {
@@ -213,7 +253,7 @@ function runAsk(
   opts: { cwd: string; env: Record<string, string | undefined>; timeoutMs: number },
 ): Promise<{ code: number | null; stdout: string }> {
   return new Promise((done) => {
-    const child = spawn(binary, args, { cwd: opts.cwd, env: opts.env, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(binary, args, { cwd: opts.cwd, env: plainEnv(opts.env), stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     child.stdout.on("data", (chunk: Buffer) => (stdout += chunk.toString()));
     child.stderr.resume();
@@ -236,6 +276,30 @@ function finalOutput(stdout: string): string {
   }
 }
 
+/**
+ * The environment each kind of task gives fx, from the task's own names.
+ * TmuxSession adds the rest of the environment itself and writes every name
+ * it gets but the credentials into the pane's launch script in the temp
+ * folder, so the TUI task gets only its own names, `FX_PERMISSION_MODE`, and
+ * the shell's credentials, which a live model needs. A credential that the
+ * task sets itself wins over the shell's, as it does for fx ask. fx ask
+ * starts through node's spawn, so it gets fxChildEnv's environment.
+ */
+export function taskEnvs(
+  own: Record<string, string>,
+  inherited: Record<string, string | undefined> = process.env,
+): { tui: Record<string, string>; ask: Record<string, string | undefined> } {
+  const credentials: Record<string, string> = {};
+  for (const key of CREDENTIAL_ENV_KEYS) {
+    const value = inherited[key];
+    if (value !== undefined) credentials[key] = value;
+  }
+  return {
+    tui: { ...credentials, ...own, FX_PERMISSION_MODE: "auto" },
+    ask: fxChildEnv(own, { keepCredentials: true, inherited }),
+  };
+}
+
 /** Runs one task with `binary` and `model` in a fresh profile and folder. */
 export async function runTask(
   task: Task,
@@ -250,7 +314,7 @@ export async function runTask(
   try {
     const { home, workspace } = writeTaskFixture(root, { mcp: task.name !== "added", manyUrl: task.name === "many" ? opts.manyUrl : undefined });
     proxy = startRecordingProxy(opts.upstream ?? DEFAULT_UPSTREAM);
-    const env: Record<string, string | undefined> = fxChildEnv({
+    const env = taskEnvs({
       HOME: home,
       NO_COLOR: "1",
       FX_SOUND: "0",
@@ -259,9 +323,9 @@ export async function runTask(
       FX_MODEL: opts.model,
       FX_GATEWAY_BASE_URL: proxy.url,
       FX_GATEWAY_CHAT_URL: `${proxy.url}/v4/ai/language-model`,
-    }, { keepCredentials: true });
+    });
     if (task.name === "added") {
-      const session = await TmuxSession.create({ cmd: opts.binary, cwd: workspace, env: { ...env, FX_PERMISSION_MODE: "auto" }, width: 150, height: 50, isolated: true });
+      const session = await TmuxSession.create({ cmd: opts.binary, cwd: workspace, env: env.tui, width: 150, height: 50, isolated: true });
       let sessionFailed = false;
       try {
         await session.waitForComposer(60_000);
@@ -281,7 +345,7 @@ export async function runTask(
         await runTeardown([["session.kill", () => session.kill()]], sessionFailed);
       }
     } else {
-      const result = await runAsk(opts.binary, ["ask", "--json", "--auto", "--no-save", "--", task.prompts[0]], { cwd: workspace, env, timeoutMs: opts.timeoutMs });
+      const result = await runAsk(opts.binary, ["ask", "--json", "--auto", "--no-save", "--", task.prompts[0]], { cwd: workspace, env: env.ask, timeoutMs: opts.timeoutMs });
       exitedCleanly = result.code === 0;
       answer = finalOutput(result.stdout);
     }

@@ -76,24 +76,30 @@ pub const Result = struct {
     text_dropped_bytes: usize,
     console_dropped_bytes: usize,
     capture_limit_bytes: usize,
+    /// End offset in `text` of each text() item that contributed bytes, in
+    /// call order. The tool result formatter uses these to mark multiple
+    /// text() outputs without guessing from the text's contents.
+    text_item_ends: []const usize,
     allocator: Allocator,
 
     pub fn deinit(self: *Result) void {
         self.allocator.free(self.value);
         self.allocator.free(self.text);
         self.allocator.free(self.console);
+        self.allocator.free(self.text_item_ends);
         self.* = undefined;
     }
 };
 
 /// The captured script-facing output moved out of the host buffers.
-/// The caller owns both slices and frees them with the host allocator.
+/// The caller owns the slices and frees them with the host allocator.
 pub const PartialOutput = struct {
     text: []const u8 = "",
     console: []const u8 = "",
     text_dropped_bytes: usize = 0,
     console_dropped_bytes: usize = 0,
     capture_limit_bytes: usize = 0,
+    text_item_ends: []const usize = &.{},
 };
 
 /// A single-threaded QuickJS host. The runtime is created on the first eval so
@@ -145,6 +151,8 @@ pub const Host = struct {
     /// writes, which reach the session only after the script succeeds.
     store: store_mod.Store,
     text_buf: std.ArrayList(u8) = .empty,
+    /// End offset in `text_buf` after each text() call that appended bytes.
+    text_item_ends: std.ArrayList(usize) = .empty,
     console_buf: std.ArrayList(u8) = .empty,
     /// Bytes the capture cap dropped from each stream during the current
     /// eval. Reset with the buffers at eval start; reported on Result and
@@ -168,6 +176,7 @@ pub const Host = struct {
         }
         self.store.deinit();
         self.text_buf.deinit(self.allocator);
+        self.text_item_ends.deinit(self.allocator);
         self.console_buf.deinit(self.allocator);
         if (self.last_script_error) |message| self.allocator.free(message);
         self.last_script_error = null;
@@ -180,9 +189,11 @@ pub const Host = struct {
     pub fn takePartialOutput(self: *Host) PartialOutput {
         const text = self.text_buf.toOwnedSlice(self.allocator) catch "";
         const console = self.console_buf.toOwnedSlice(self.allocator) catch "";
+        const text_item_ends = self.text_item_ends.toOwnedSlice(self.allocator) catch &.{};
         return .{
             .text = text,
             .console = console,
+            .text_item_ends = text_item_ends,
             .text_dropped_bytes = self.text_dropped_bytes,
             .console_dropped_bytes = self.console_dropped_bytes,
             .capture_limit_bytes = self.options.output_buffer_bytes,
@@ -253,6 +264,7 @@ pub const Host = struct {
 
         try self.store.reset(self.store_initial);
         self.text_buf.clearRetainingCapacity();
+        self.text_item_ends.clearRetainingCapacity();
         self.console_buf.clearRetainingCapacity();
         self.text_dropped_bytes = 0;
         self.console_dropped_bytes = 0;
@@ -398,6 +410,8 @@ pub const Host = struct {
         errdefer self.allocator.free(rendered);
         const text = try self.text_buf.toOwnedSlice(self.allocator);
         errdefer self.allocator.free(text);
+        const text_item_ends = try self.text_item_ends.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(text_item_ends);
         const console = try self.console_buf.toOwnedSlice(self.allocator);
 
         return .{
@@ -407,6 +421,7 @@ pub const Host = struct {
             .text_dropped_bytes = self.text_dropped_bytes,
             .console_dropped_bytes = self.console_dropped_bytes,
             .capture_limit_bytes = self.options.output_buffer_bytes,
+            .text_item_ends = text_item_ends,
             .allocator = self.allocator,
         };
     }
@@ -855,11 +870,17 @@ fn textCallback(ctx: ?*c.JSContext, _: c.JSValue, argc: c_int, argv: [*c]c.JSVal
         var len: usize = 0;
         const ptr = renderCValue(host, context, argv[0], &len) orelse return js_exception;
         defer c.JS_FreeCString(context, ptr);
-        switch (appendCapped(host, &host.text_buf, &host.text_dropped_bytes, ptr[0..len])) {
-            .complete => {},
-            .truncated => return js_false,
+        const before = host.text_buf.items.len;
+        const complete = switch (appendCapped(host, &host.text_buf, &host.text_dropped_bytes, ptr[0..len])) {
+            .complete => true,
+            .truncated => false,
             .out_of_memory => return c.JS_ThrowOutOfMemory(context),
+        };
+        if (host.text_buf.items.len > before) {
+            host.text_item_ends.append(host.allocator, host.text_buf.items.len) catch
+                return c.JS_ThrowOutOfMemory(context);
         }
+        if (!complete) return js_false;
     }
     return js_undefined;
 }

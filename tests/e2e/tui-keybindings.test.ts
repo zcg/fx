@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  lastComposerLine,
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
@@ -55,10 +56,11 @@ describe.skipIf(!tmuxAvailable())("tui: key bindings", () => {
       await new Promise((r) => setTimeout(r, 2_000));
 
       await session.sendKeys("Up");
-      await new Promise((r) => setTimeout(r, 500));
-
-      const pane = await session.capturePane();
-      expect(pane).toContain("test-history-recall");
+      const pane = await session.waitForPane(
+        (pane) => lastComposerLine(pane) === "┃ test-history-recall",
+        5_000,
+      );
+      expect(lastComposerLine(pane)).toBe("┃ test-history-recall");
     },
     TIMEOUT,
   );

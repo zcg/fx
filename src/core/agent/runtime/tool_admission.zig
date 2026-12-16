@@ -9,6 +9,8 @@ const permissions = @import("../../permissions/permissions.zig");
 const types = @import("../../shared/types.zig");
 const pathing = @import("../../workspace/pathing.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
+const json_depth = @import("../../shared/json_depth.zig");
+const sort_utils = @import("../../shared/sort_utils.zig");
 const file_mutation_contract = @import("../../tooling/file_mutation_contract.zig");
 const tooling_tool_admission = @import("../../tooling/tool_admission.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
@@ -35,6 +37,7 @@ const ToolExecutionResult = runtime_tool_contracts.ToolExecutionResult;
 
 const TerminalValidationDigest = [std.crypto.hash.sha2.Sha256.digest_length]u8;
 const PermissionActionId = [std.crypto.hash.sha2.Sha256.digest_length]u8;
+const RetryIdentity = [std.crypto.hash.sha2.Sha256.digest_length]u8;
 /// Room for every action one turn may judge. A turn can call more tools than
 /// the runtime holds executions at once, so this tracks the larger of the
 /// two rather than a hand-picked number below it: running out here would
@@ -163,7 +166,8 @@ pub const ReviewWaitLine = struct {
     /// bullet blinks (`types.RouteRecoveryStatus.fromRecovery`).
     fn show(raw: *anyopaque, planned: permission_auto_classifier.ReviewStatus, attempt: usize) void {
         const self: *ReviewWaitLine = @ptrCast(@alignCast(raw));
-        const line = types.RouteRecoveryStatus.fromRecovery(planned, attempt) orelse return clear(raw);
+        var line = types.RouteRecoveryStatus.fromRecovery(planned, attempt) orelse return clear(raw);
+        line.safety_review = true;
         self.deps.push_route_recovery_status(self.deps.ctx, line) catch |err|
             debug_trace.logf("permission", "event=auto_review_wait_status_dropped attempt={d} err={s}", .{ attempt, @errorName(err) });
     }
@@ -201,6 +205,88 @@ fn argumentsCarryNothing(alloc: Allocator, arguments_json: []const u8) bool {
         if (entry.value_ptr.* != .null) return false;
     }
     return true;
+}
+
+/// A call's identity for retry accounting only: its tool and its arguments
+/// as parsed JSON, each object's keys sorted, so the same call with its
+/// fields in another order or other spacing has one identity
+/// (`tests/tla/shell_command/FailureStreak.tla` Identity "parsed").
+/// Arguments that do not parse, or nest deeper than JSON output may, count
+/// by their exact bytes. Permissions and history keep the call as sent.
+fn retryIdentity(alloc: Allocator, domain: []const u8, call: ToolCall) Allocator.Error!RetryIdentity {
+    var buffer: [256]u8 = undefined;
+    var hashing: std.Io.Writer.Hashing(std.crypto.hash.sha2.Sha256) = .init(&buffer);
+    if (try hashParsedCall(alloc, &hashing.writer, domain, call)) return hashing.hasher.finalResult();
+    var raw = std.crypto.hash.sha2.Sha256.init(.{});
+    raw.update(domain);
+    raw.update("raw\x00");
+    raw.update(call.name);
+    raw.update("\x00");
+    raw.update(call.arguments_json);
+    return raw.finalResult();
+}
+
+/// Writes `call` to `out` with its arguments' keys sorted, and returns false
+/// when its arguments are not JSON fx parses, so the caller counts them by
+/// their bytes instead.
+fn hashParsedCall(alloc: Allocator, out: *std.Io.Writer, domain: []const u8, call: ToolCall) Allocator.Error!bool {
+    if (json_depth.exceedsDepth(call.arguments_json, json_depth.stringify_max_depth)) return false;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, call.arguments_json, tool_arguments_json.parse_options) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    defer parsed.deinit();
+    writeParsedCall(parsed.arena.allocator(), out, domain, call.name, parsed.value) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // A hashing writer never fails to write; if it did, the bytes count.
+        error.WriteFailed => return false,
+    };
+    return true;
+}
+
+fn writeParsedCall(
+    arena: Allocator,
+    out: *std.Io.Writer,
+    domain: []const u8,
+    name: []const u8,
+    arguments: std.json.Value,
+) (Allocator.Error || std.Io.Writer.Error)!void {
+    try out.writeAll(domain);
+    try out.writeAll("json\x00");
+    try out.writeAll(name);
+    try out.writeAll("\x00");
+    try writeSortedJson(arena, out, arguments);
+    try out.flush();
+}
+
+fn writeSortedJson(arena: Allocator, out: *std.Io.Writer, value: std.json.Value) (Allocator.Error || std.Io.Writer.Error)!void {
+    switch (value) {
+        .object => |object| {
+            const keys = try arena.dupe([]const u8, object.keys());
+            sort_utils.sort([]const u8, keys, {}, struct {
+                fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
+                    return std.mem.order(u8, lhs, rhs) == .lt;
+                }
+            }.lessThan);
+            try out.writeByte('{');
+            for (keys, 0..) |key, index| {
+                if (index > 0) try out.writeByte(',');
+                try text_utils.writeJsonCompact(key, out);
+                try out.writeByte(':');
+                try writeSortedJson(arena, out, object.get(key).?);
+            }
+            try out.writeByte('}');
+        },
+        .array => |array| {
+            try out.writeByte('[');
+            for (array.items, 0..) |item, index| {
+                if (index > 0) try out.writeByte(',');
+                try writeSortedJson(arena, out, item);
+            }
+            try out.writeByte(']');
+        },
+        else => try text_utils.writeJsonCompact(value, out),
+    }
 }
 
 const TerminalValidationDigestDecision = struct {
@@ -391,7 +477,8 @@ pub const TerminalValidationRetryState = struct {
 const max_unchanged_shell_failure_steps: u32 = 3;
 
 /// Ends a turn when the same shell call keeps failing while nothing changes.
-/// A shell call is the same when its arguments are. A step that changes a
+/// A shell call is the same when its `retryIdentity` is: the same arguments,
+/// in any field order. A step that changes a
 /// file starts every streak over, because rerunning a command after an edit
 /// is a new attempt, not a repeat
 /// (`tests/tla/shell_command/FailureStreak.tla` EditedRetryContinues,
@@ -426,10 +513,7 @@ pub const ShellExecutionFailureRetryState = struct {
         if (!std.mem.eql(u8, call.name, "shell") or execution.status != .failure) {
             return;
         }
-        var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        hash.update("fx.shell-execution-failure.v1\x00");
-        hash.update(call.arguments_json);
-        const digest = hash.finalResult();
+        const digest = try retryIdentity(alloc, "fx.shell-execution-failure.v2\x00", call);
         if (findStreak(self.current.items, digest) != null) return;
         try self.current.append(alloc, .{ .digest = digest, .steps = 0 });
     }
@@ -461,7 +545,7 @@ pub const ShellExecutionFailureRetryState = struct {
     }
 };
 
-/// Turn-scoped tracker that detects the same tool call (name + arguments)
+/// Turn-scoped tracker that detects the same tool call (its `retryIdentity`)
 /// failing repeatedly. The batch-scoped retry states above cannot see
 /// degenerate loops that alternate single-call steps (a read between two
 /// identical failing edits never produces an all-failed batch), so repeat
@@ -479,17 +563,8 @@ pub const IdenticalFailureEscalationState = struct {
         self.* = .{};
     }
 
-    fn failureDigest(call: ToolCall) [32]u8 {
-        var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        hash.update("fx.identical-failure.v1\x00");
-        hash.update(call.name);
-        hash.update("\x00");
-        hash.update(call.arguments_json);
-        return hash.finalResult();
-    }
-
-    /// Records a failed execution and returns how many times this exact call
-    /// has failed this turn, including the current one. Successes and
+    /// Records a failed execution and returns how many times this call has
+    /// failed this turn, including the current one. Successes and
     /// provider-supplied results return 0: they never escalate and never
     /// disturb an existing count.
     pub fn observe(
@@ -500,7 +575,7 @@ pub const IdenticalFailureEscalationState = struct {
     ) Allocator.Error!u32 {
         if (call.provider_result != null) return 0;
         if (!failed) return 0;
-        const digest = failureDigest(call);
+        const digest = try retryIdentity(alloc, "fx.identical-failure.v2\x00", call);
         for (self.counts.items) |*item| {
             if (std.mem.eql(u8, item.digest[0..], digest[0..])) {
                 item.count += 1;
@@ -556,6 +631,30 @@ pub const MalformedArgumentsRetryState = struct {
         return self.consecutive_malformed_batches == max_consecutive_malformed_argument_batches;
     }
 };
+
+/// A retry limit that ends the turn at a step's end.
+pub const RetryLimit = enum { malformed_arguments, terminal_validation, shell_execution_failure };
+
+/// Ends the step in every retry tracker, also when one of them reached its
+/// limit or steering takes the turn on, so each streak counts every step and
+/// none outlives a step that broke it
+/// (`tests/tla/shell_command/FailureStreak.tla` EditedRetryContinues).
+/// Returns the first limit the step reached, in the order the turn reports
+/// them. `files_changed` is whether the step wrote or edited a file.
+pub fn finishRetryBatches(
+    malformed_arguments: *MalformedArgumentsRetryState,
+    terminal_validation: *TerminalValidationRetryState,
+    shell_execution_failure: *ShellExecutionFailureRetryState,
+    files_changed: bool,
+) ?RetryLimit {
+    const malformed_limit = malformed_arguments.finishBatch();
+    const terminal_limit = terminal_validation.finishBatch();
+    const shell_limit = shell_execution_failure.finishBatch(files_changed);
+    if (malformed_limit) return .malformed_arguments;
+    if (terminal_limit) return .terminal_validation;
+    if (shell_limit) return .shell_execution_failure;
+    return null;
+}
 
 test "non-object arguments use the existing bounded invalid-argument retry budget" {
     var state = MalformedArgumentsRetryState{};
@@ -855,6 +954,58 @@ test "identical failure escalation counts exact repeats within one turn" {
     var next_turn: IdenticalFailureEscalationState = .{};
     defer next_turn.deinit(alloc);
     try std.testing.expectEqual(@as(u32, 1), try next_turn.observe(alloc, edit_call, true));
+}
+
+test "FXC-4149: a shell call with its fields in another order keeps the same failure streak" {
+    const alloc = std.testing.allocator;
+    const spellings = [_][]const u8{
+        "{\"action\":\"run\",\"command\":\"exit 7\"}",
+        "{\"command\":\"exit 7\",\"action\":\"run\"}",
+        "{ \"action\" : \"run\", \"command\" : \"exit 7\" }",
+    };
+    const failed = ToolExecutionResult{ .status = .failure, .model_output = "exit 7" };
+    var state: ShellExecutionFailureRetryState = .{};
+    defer state.deinit(alloc);
+    for (spellings, [_]bool{ false, false, true }) |arguments, stops| {
+        state.beginBatch();
+        try state.observe(alloc, .{ .id = "c", .name = "shell", .arguments_json = arguments }, failed);
+        try std.testing.expectEqual(stops, state.finishBatch(false));
+    }
+}
+
+test "FXC-4149: the identical failure count reads arguments as parsed JSON" {
+    const alloc = std.testing.allocator;
+    var state: IdenticalFailureEscalationState = .{};
+    defer state.deinit(alloc);
+    const call = struct {
+        fn of(name: []const u8, arguments: []const u8) ToolCall {
+            return .{ .id = "c", .name = name, .arguments_json = arguments };
+        }
+    }.of;
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, call("read_file", "{\"path\":\"x\",\"range\":{\"a\":1,\"b\":[1,2]}}"), true));
+    // Keys sorted at every level, spacing and escapes read, are the same call.
+    try std.testing.expectEqual(@as(u32, 2), try state.observe(alloc, call("read_file", "{\"range\":{\"b\":[1,2],\"a\":1}, \"path\":\"\\u0078\"}"), true));
+    // An array's order, a value, and the tool name still tell calls apart.
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, call("read_file", "{\"path\":\"x\",\"range\":{\"a\":1,\"b\":[2,1]}}"), true));
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, call("read_file", "{\"path\":\"y\",\"range\":{\"a\":1,\"b\":[1,2]}}"), true));
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, call("grep_files", "{\"path\":\"x\",\"range\":{\"a\":1,\"b\":[1,2]}}"), true));
+    // Arguments that are not JSON count by their bytes.
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, call("read_file", "{\"path\":"), true));
+    try std.testing.expectEqual(@as(u32, 2), try state.observe(alloc, call("read_file", "{\"path\":"), true));
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, call("read_file", "{ \"path\":"), true));
+    // So do arguments nested past the JSON output depth.
+    const deep = "{\"a\":" ++ text_utils.repeat("[", json_depth.stringify_max_depth) ++ text_utils.repeat("]", json_depth.stringify_max_depth) ++ "}";
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, call("read_file", deep), true));
+    try std.testing.expectEqual(@as(u32, 2), try state.observe(alloc, call("read_file", deep), true));
+}
+
+test "FXC-4149: the retry identity frees what it parsed when an allocation fails" {
+    const Sweep = struct {
+        fn run(alloc: Allocator) !void {
+            _ = try retryIdentity(alloc, "test\x00", .{ .id = "c", .name = "shell", .arguments_json = "{\"command\":\"ls\",\"env\":{\"B\":\"2\",\"A\":\"1\"},\"action\":\"run\"}" });
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
 }
 
 test "identical failure escalation suffix preserves the failure and forbids unchanged retry" {
@@ -1300,9 +1451,34 @@ fn permissionDecisionName(decision: ToolPermissionDecision) []const u8 {
     return @tagName(decision);
 }
 
+/// Adds `grant` unless one already there covers it. An MCP tool's grant, and
+/// an open's (`mcp_select_tool`), names an exact identity, and a server or
+/// tool name can hold any byte, so it is covered only by the same grant
+/// (`permissions.mcpGrantMatch`), never by one read as a pattern.
 fn appendLocalGrant(arena: Allocator, grants: *std.ArrayList(PermissionGrant), grant: PermissionGrant) !void {
-    if (permissions.sessionGrantAllowed(grants.items, grant.tool_name, grant.target_path)) return;
+    const covered = if (types.isMcpToolName(grant.tool_name))
+        permissions.mcpGrantMatch(grants.items, grant.tool_name, grant.target_path) != null
+    else
+        permissions.sessionGrantAllowed(grants.items, grant.tool_name, grant.target_path);
+    if (covered) return;
     try grants.append(arena, grant);
+}
+
+test "an MCP grant is kept beside another whose identity would match it as a pattern" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var grants: std.ArrayList(PermissionGrant) = .empty;
+    // Server `s`'s tools `*` and `_` share the permission name mcp_s__; `1:s*` would match `1:s_` as a pattern.
+    try appendLocalGrant(arena, &grants, .{ .tool_name = @constCast("mcp_s__"), .target_path = @constCast("1:s*"), .shell_epoch = 0 });
+    try appendLocalGrant(arena, &grants, .{ .tool_name = @constCast("mcp_s__"), .target_path = @constCast("1:s_"), .shell_epoch = 0 });
+    try appendLocalGrant(arena, &grants, .{ .tool_name = @constCast("mcp_s__"), .target_path = @constCast("1:s_"), .shell_epoch = 0 });
+    try std.testing.expectEqual(@as(usize, 2), grants.items.len);
+    try std.testing.expect(permissions.mcpGrantMatch(grants.items, "mcp_s__", "1:s_") != null);
+    // Opens are kept the same way.
+    try appendLocalGrant(arena, &grants, .{ .tool_name = @constCast("mcp_select_tool"), .target_path = @constCast("1:s*"), .shell_epoch = 0 });
+    try appendLocalGrant(arena, &grants, .{ .tool_name = @constCast("mcp_select_tool"), .target_path = @constCast("1:s_"), .shell_epoch = 0 });
+    try std.testing.expectEqual(@as(usize, 4), grants.items.len);
 }
 
 /// The grants keep `shell_epoch`, the epoch the answer was given in, not the
@@ -1312,10 +1488,15 @@ pub fn applyInitialSessionGrants(
     arena: Allocator,
     local_grants: *std.ArrayList(PermissionGrant),
     workspace_root: []const u8,
-    call: ToolCall,
+    asked_call: ToolCall,
+    mcp_permission: ?types.McpPermission,
     target_path: []const u8,
     shell_epoch: u64,
 ) !void {
+    // The grant names an MCP tool by the permission name admission judged
+    // it by (`PermissionOutcome.mcp_permission`), never its alias.
+    var call = asked_call;
+    if (call.mcp_permission == null) call.mcp_permission = mcp_permission;
     const grants = try tooling_tool_admission.suggestedSessionGrantsForCall(
         workspace_root,
         hooks.tool_registry,
@@ -1397,11 +1578,46 @@ fn fileMutationToolName(input: file_mutation_contract.FileMutationInput) []const
 
 fn propagateGrant(hooks: *const AgentRuntimeDeps, grant: PermissionGrant) !void {
     try hooks.propagate_grant(hooks.ctx, grant.tool_name, grant.target_path, grant.shell_epoch);
-    try hooks.push_event(hooks.ctx, .{ .session_grant = .{
-        .tool_name = try std.heap.c_allocator.dupe(u8, grant.tool_name),
-        .target_path = try std.heap.c_allocator.dupe(u8, grant.target_path),
-        .shell_epoch = grant.shell_epoch,
-    } });
+    try pushGrantEvent(hooks, std.heap.c_allocator, grant);
+}
+
+/// Pushes a copy of `grant` as a worker event. `alloc` is the allocator
+/// `push_event` frees the event with.
+fn pushGrantEvent(hooks: *const AgentRuntimeDeps, alloc: Allocator, grant: PermissionGrant) !void {
+    try hooks.push_event(hooks.ctx, .{ .session_grant = try types.dupePermissionGrant(alloc, grant) });
+}
+
+test "a grant event frees what it copied when an allocation fails" {
+    // From #5517's and #5767's deep reviews: when the target path's copy
+    // failed, the tool name's copy was never freed, and no test drove the
+    // push itself.
+    const support = @import("tests/support.zig");
+    const worker_runtime = @import("../worker_runtime.zig");
+    const Sweep = struct {
+        var event_alloc: Allocator = undefined;
+        var pushes: usize = 0;
+
+        fn push(_: *anyopaque, event: worker_runtime.WorkerEvent) anyerror!void {
+            defer worker_runtime.freeWorkerEvent(event_alloc, event);
+            pushes += 1;
+            try std.testing.expectEqualStrings("read_file", event.session_grant.tool_name);
+            try std.testing.expectEqualStrings("/tmp/a", event.session_grant.target_path);
+            try std.testing.expectEqual(@as(u64, 3), event.session_grant.shell_epoch);
+        }
+
+        fn run(alloc: Allocator) !void {
+            event_alloc = alloc;
+            pushes = 0;
+            var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+            defer fake.deinit();
+            var deps = fake.deps();
+            deps.push_event = push;
+            const grant: PermissionGrant = .{ .tool_name = @constCast("read_file"), .target_path = @constCast("/tmp/a"), .shell_epoch = 3 };
+            try pushGrantEvent(&deps, alloc, grant);
+            try std.testing.expectEqual(@as(usize, 1), pushes);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
 }
 
 pub fn registeredToolValidationFailure(hooks: *const AgentRuntimeDeps, arena: Allocator, call: ToolCall) !?ToolExecutionResult {

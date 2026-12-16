@@ -21,6 +21,7 @@ const builtin = @import("builtin");
 const io_mod = @import("io.zig");
 const signal_storm = @import("testing_signal_storm.zig");
 const debug_trace = @import("debug_trace.zig");
+const input_loop_guard = @import("input_loop_guard.zig");
 const tls_roots = @import("tls_roots.zig");
 const net_connect = @import("net_connect.zig");
 const poll_once = @import("poll_once.zig");
@@ -364,6 +365,7 @@ pub fn open(
     uri: std.Uri,
     options: std.http.Client.RequestOptions,
 ) OpenError!std.http.Client.Request {
+    input_loop_guard.noteBlockingWork(.request_open);
     close_latch.holdWhileClosing("request");
     if (options.connection != null) return ipv6_loopback.request(client, method, uri, options);
     const protocol = Protocol.fromUri(uri) orelse return ipv6_loopback.request(client, method, uri, options);
@@ -538,6 +540,7 @@ const ByteWait = struct {
     const Error = error{ ReplyTimedOut, ReadFailed } || std.Io.Cancelable;
 
     fn wait(w: ByteWait) Error!void {
+        if (comptime !net_connect.tunnels_supported) return error.ReadFailed;
         const timeout_ms = w.timeout.toMilliseconds();
         while (true) {
             try w.io.checkCancel();
@@ -787,8 +790,12 @@ test "proxy URL: plain HTTP uses std's absolute-form request, never std's CONNEC
     try std.testing.expect(!route.proxy.supports_connect);
 }
 
+/// The most bytes of an input that `fuzzProxyUrl` reads. A saved input past it
+/// reads as empty.
+const proxy_url_buffer_bytes = max_proxy_url_bytes + 64;
+
 fn fuzzProxyUrl(_: void, smith: *std.testing.Smith) anyerror!void {
-    var buffer: [max_proxy_url_bytes + 64]u8 = undefined;
+    var buffer: [proxy_url_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const value = buffer[0..len];
     var route: Route = .{};
@@ -830,12 +837,16 @@ test "a proxy URL parses into a route or is refused on fuzzed bytes" {
     });
 }
 
-test "every saved input of the proxy_url fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").proxy_url);
+test "every saved input of the proxy_url fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").proxy_url, proxy_url_buffer_bytes);
 }
 
+/// The most bytes of an input that `fuzzProxyNoProxy` reads. A saved input past it
+/// reads as empty.
+const proxy_no_proxy_buffer_bytes = max_no_proxy_bytes + 64;
+
 fn fuzzProxyNoProxy(_: void, smith: *std.testing.Smith) anyerror!void {
-    var list_buffer: [max_no_proxy_bytes + 64]u8 = undefined;
+    var list_buffer: [proxy_no_proxy_buffer_bytes]u8 = undefined;
     const list_len: usize = @intCast(smith.slice(&list_buffer));
     var host_buffer: [64]u8 = undefined;
     const host_len: usize = @intCast(smith.slice(&host_buffer));
@@ -891,12 +902,16 @@ test "a NO_PROXY value cuts only at a comma and never adds a bypass on fuzzed by
     try std.testing.fuzz({}, fuzzProxyNoProxy, .{ .corpus = &(seeds ++ @import("fuzz_corpus").proxy_no_proxy.*) });
 }
 
-test "every saved input of the proxy_no_proxy fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").proxy_no_proxy);
+test "every saved input of the proxy_no_proxy fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").proxy_no_proxy, proxy_no_proxy_buffer_bytes);
 }
 
+/// The most bytes of an input that `fuzzProxyConnectReply` reads. A saved input past it
+/// reads as empty.
+const proxy_connect_reply_buffer_bytes = max_reply_head_bytes + 64;
+
 fn fuzzProxyConnectReply(_: void, smith: *std.testing.Smith) anyerror!void {
-    var buffer: [max_reply_head_bytes + 64]u8 = undefined;
+    var buffer: [proxy_connect_reply_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const bytes = buffer[0..len];
     var reader: std.Io.Reader = .fixed(bytes);
@@ -922,8 +937,8 @@ test "a CONNECT reply head is read to its blank line or refused on fuzzed bytes"
     });
 }
 
-test "every saved input of the proxy_connect_reply fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").proxy_connect_reply);
+test "every saved input of the proxy_connect_reply fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").proxy_connect_reply, proxy_connect_reply_buffer_bytes);
 }
 
 test "CONNECT head: the credentials go only in Proxy-Authorization, and none are sent without them" {
@@ -968,6 +983,7 @@ fn testClient() std.http.Client {
 }
 
 test "once a close saved, a request holds before it connects, and connects only when the hold ends" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.single_threaded or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const io = std.testing.io;
     close_latch.resetForTest();

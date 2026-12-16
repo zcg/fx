@@ -85,9 +85,11 @@ fn directOutliving(_: ?*anyopaque, io: std.Io, options: std.process.SpawnOptions
 
 /// For a program about to exit. Sends SIGTERM to every server's process
 /// group and returns at once; a server that starts afterwards gets it as it
-/// starts. Their stdin closes when the program exits. Safe from any thread.
+/// starts. Their stdin closes when the program exits. Each server gets one
+/// SIGTERM, however many of the exit's steps ask for it. Safe from any
+/// thread.
 pub fn signalAllForExit(io: std.Io) void {
-    everyone.exiting.store(true, .seq_cst);
+    if (everyone.exiting.swap(true, .seq_cst)) return;
     everyone.mutex.lockUncancelable(io);
     defer everyone.mutex.unlock(io);
     var it = everyone.list.first;
@@ -95,6 +97,22 @@ pub fn signalAllForExit(io: std.Io) void {
         const p: *Process = @fieldParentPtr("node", node);
         p.signal(.term);
     }
+}
+
+/// How many servers still run, not yet reaped: after `signalAllForExit`, the
+/// ones that have not ended on their own yet.
+pub fn runningForExit(io: std.Io) usize {
+    everyone.mutex.lockUncancelable(io);
+    defer everyone.mutex.unlock(io);
+    var running: usize = 0;
+    var it = everyone.list.first;
+    while (it) |node| : (it = node.next) {
+        const p: *Process = @fieldParentPtr("node", node);
+        p.pid_lock.lockUncancelable(io);
+        defer p.pid_lock.unlock(io);
+        if (p.pid != null) running += 1;
+    }
+    return running;
 }
 
 /// The helper that stops what is left of the servers once the program is
@@ -1072,6 +1090,11 @@ fn expectStderr(p: *Process, line: []const u8) !void {
 /// the system's first process, so the test refuses them before it signals anything. `testing_pid.check`, in
 /// `src/core/shared/`, holds the same rule for the core tests; this folder imports only `std` and its own files.
 fn reportedChildPid(text: []const u8) !std.posix.pid_t {
+    if (comptime builtin.target.os.tag == .windows) {
+        const number = try std.fmt.parseInt(u32, text, 10);
+        if (number <= 1) return error.TestUnexpectedResult;
+        return @ptrFromInt(@as(usize, number));
+    }
     const pid = try std.fmt.parseInt(std.posix.pid_t, text, 10);
     if (pid <= 1) return error.TestUnexpectedResult;
     return pid;
@@ -1717,18 +1740,22 @@ test "a timed wait starts no task, so it works where none can run" {
 }
 
 test "a server wait that a signal interrupted asks again" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     try testing.expectEqual(Process.WaitStep.retry, Process.classifyWait(7, -1, .INTR));
 }
 
 test "a server wait that finds no child to wait for counts the server gone" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     try testing.expectEqual(Process.WaitStep.gone, Process.classifyWait(7, -1, .CHILD));
 }
 
 test "a server wait that finds the server still running keeps it" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     try testing.expectEqual(Process.WaitStep.running, Process.classifyWait(7, 0, .SUCCESS));
 }
 
 test "a server wait that reaps the server counts it exited" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     try testing.expectEqual(Process.WaitStep.exited, Process.classifyWait(7, 7, .SUCCESS));
 }
 
@@ -1757,6 +1784,7 @@ const FakeWaiter = struct {
 };
 
 test "reaping a killed server that a signal interrupted waits again before the helper is told" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var fake = FakeWaiter{ .replies = &.{
         .{ .result = -1, .err = .INTR },
         .{ .result = 7, .err = .SUCCESS },

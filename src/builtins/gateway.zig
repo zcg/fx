@@ -15,6 +15,7 @@ const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
 const http_pool = @import("../core/shared/http_pool.zig");
 const gateway_client = @import("../gateway/client.zig");
 const gateway_base_url = @import("../core/shared/gateway_base_url.zig");
+const gateway_endpoint = @import("../core/gateway_endpoint/gateway_endpoint.zig");
 const catalog_fetch_failure = @import("../gateway/catalog_fetch_failure.zig");
 const raw_answer_testing = @import("../gateway/raw_answer_testing.zig");
 const chat_completions_protocol = @import("../gateway/chat_completions_protocol.zig");
@@ -206,6 +207,7 @@ pub fn buildAgentRequest(
     var provider_options = request.provider_options;
     provider_options.cache_markers = vercel_model_policy.cacheMarkers(request.model);
     provider_options.single_system_message = vercel_model_policy.singleSystemMessage(request.model);
+    provider_options.progress_updates = vercel_model_policy.writesProgressUpdates(request.model);
     // An effort update is an OpenAI message: no other model gets one, even
     // when the caller left the anchor's options on (D106).
     if (!vercel_model_policy.effortUpdates(request.model)) provider_options.effort_updates = null;
@@ -459,6 +461,44 @@ test "agent request builder keeps default reasoning silent and emits output limi
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
     defer parsed.deinit();
     try std.testing.expect(parsed.value.object.get("providerOptions") == null);
+}
+
+test "agent requests ask a Claude model that writes progress updates to send them as text" {
+    const alloc = std.testing.allocator;
+    const messages = [_]shared_types.ChatMessage{.{ .role = .user, .content = "question" }};
+    for ([_]struct { model: []const u8, asks: bool }{
+        .{ .model = "anthropic/claude-opus-5.5", .asks = true },
+        .{ .model = "anthropic/claude-sonnet-5.5", .asks = true },
+        .{ .model = "anthropic/claude-fable-5", .asks = true },
+        .{ .model = "anthropic/claude-mythos-5.1", .asks = true },
+        .{ .model = "anthropic/claude-opus-4.8", .asks = false },
+        .{ .model = "anthropic/claude-haiku-5.5", .asks = false },
+        .{ .model = "openai/gpt-6.1-sol", .asks = false },
+    }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.model});
+        const body = try buildAgentRequest(alloc, .{
+            .model = case.model,
+            .instructions = &.{},
+            .messages = &messages,
+            .tool_choice = .auto,
+            .provider_options = resolveGatewayProviderOptions(case.model, .auto, false),
+        });
+        defer alloc.free(body);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer parsed.deinit();
+        const options = parsed.value.object.get("providerOptions") orelse {
+            try std.testing.expect(!case.asks);
+            continue;
+        };
+        const anthropic = options.object.get("anthropic") orelse {
+            try std.testing.expect(!case.asks);
+            continue;
+        };
+        try std.testing.expect(case.asks);
+        const thinking = anthropic.object.get("thinking").?.object;
+        try std.testing.expectEqualStrings("adaptive", thinking.get("type").?.string);
+        try std.testing.expectEqualStrings("updates", thinking.get("display").?.string);
+    }
 }
 
 test "agent request builder sends effort updates only to a model that takes them (D106)" {
@@ -771,8 +811,10 @@ fn streamAgentCompletion(
         .delivery = request.delivery,
         .admission = request.admission,
         .on_reasoning_chunk = agent_stream_provider_contract.EventSink.onReasoningChunk,
+        .on_reasoning_start = agent_stream_provider_contract.EventSink.onReasoningStart,
         .on_tool_input_chunk = agent_stream_provider_contract.EventSink.onToolInputChunk,
         .on_tool_input_progress = agent_stream_provider_contract.EventSink.onToolInputProgress,
+        .on_provider_tool_result = agent_stream_provider_contract.EventSink.onProviderToolResult,
         .provider_attempt_owner = switch (request.provider_attempt_owner) {
             .transport => .transport,
             .agent => .agent,
@@ -799,35 +841,41 @@ fn streamAgentCompletion(
             agent_stream_provider_contract.EventSink.onToolStart,
             request.cancel_flag,
         )) catch |err| {
-        request.attempt_evidence.network_failure = gateway_client.networkFailureEvidence(
-            err,
-            request.delivery.load(),
-        );
+        const network_failure = gateway_client.networkFailureEvidence(err, request.delivery.load());
+        request.attempt_evidence.network_failure = network_failure;
+        if (network_failure) |evidence| if (evidence.cause == .connectivity_lost) {
+            request.attempt_evidence.unreachable_text = gateway_endpoint.unreachableText(stream_request.chat_url);
+        };
         return err;
     };
-    const diagnostics = if (result.status == .ok)
-        vercel_failure_diagnostics.FailureDiagnostics{}
-    else
-        vercel_failure_diagnostics.collect(alloc, payload, result.err_body);
-    if (result.status != .ok) return .{
-        .failed = .{
-            .kind = gatewayFailureKind(alloc, result.status, result.err_body),
+    if (result.status != .ok) {
+        // The body can echo the credential it refused. Only the kind is read
+        // from the raw body, on `Wiping`; the detail and every diagnostic are
+        // made from the masked body, so no copy of the key outlives the masker.
+        const kind = gatewayFailureKind(alloc, result.status, result.err_body);
+        const detail = if (result.err_body) |body| try chat_completions_protocol.redactOwnedErrorBody(alloc, body, request.credential.secret() orelse "") else null;
+        const diagnostics = vercel_failure_diagnostics.collect(alloc, payload, detail);
+        return .{ .failed = .{
+            .kind = kind,
             .http_status = result.status,
-            // The body can echo the credential it refused, and it reaches the
-            // screen and the trace.
-            .detail = if (result.err_body) |body| try chat_completions_protocol.redactOwnedErrorBody(alloc, body, request.credential.secret() orelse "") else null,
+            .detail = detail,
             .diagnostics = .{
                 .schema = diagnostics.schema,
                 .request_shape = diagnostics.request_shape,
             },
             .retry_after_seconds = result.retry_after_seconds,
             .ownership = .owned,
-        },
-    };
-    return .{ .completed = .{
+        } };
+    }
+    var completed: agent_stream_provider_contract.Result = .{ .completed = .{
         .completion = result.completion,
         .ownership = .owned,
     } };
+    chat_completions_protocol.redactCompletionFailureDetail(alloc, &completed.completed.completion, request.credential.secret()) catch |err| {
+        completed.deinit(alloc);
+        return err;
+    };
+    return completed;
 }
 
 /// Gateway reports the last provider it tried, so a provider's size rejection
@@ -860,6 +908,241 @@ test "Gateway 429 naming a used-up quota is not a rate limit" {
     try std.testing.expectEqual(agent_stream_provider_contract.FailureKind.forbidden, gatewayFailureKind(alloc, .forbidden, quota_body));
 }
 
+test "a Gateway 400 that quotes the key in its schema fields keeps no key in its diagnostics, and wipes every block" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { body: []const u8, schema: []const u8 }{
+        .{
+            .body =
+            \\{"error":{"message":"Invalid input","param":["prompt",0,"SECRET_MARK"],"expected":"string","received":"SECRET_MARK"}}
+            ,
+            .schema = "path=prompt.0._ expected=string received=_",
+        },
+        .{
+            .body =
+            \\{"error":{"message":"Invalid input","param":"\u0053ECRET_MARK","received":"\u0053ECRET_MARK"}}
+            ,
+            .schema = "path=_ received=_",
+        },
+        .{
+            .body =
+            \\{"error":{"message":"Invalid input: expected SECRET_MARK, received SECRET_MARK","param":["prompt",0,"content"]}}
+            ,
+            .schema = "path=prompt.0.content",
+        },
+    };
+    const Ignore = struct {
+        fn event(_: *anyopaque, _: agent_stream_provider_contract.Event) void {}
+        fn admit(_: *anyopaque) anyerror!void {}
+    };
+    for (cases) |case| {
+        const answer = try raw_answer_testing.httpAnswer(alloc, "400 Bad Request", case.body);
+        defer alloc.free(answer);
+        var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+        const url = try server.url(alloc, "/chat");
+        defer alloc.free(url);
+        const env = try raw_answer_testing.Env.install(alloc, &.{.{ chat_url_env, url }});
+        defer env.deinit();
+
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var cancelled: std.atomic.Value(bool) = .init(false);
+        var delivery: agent_stream_provider_contract.DeliveryCertainty = .{};
+        var evidence: agent_stream_provider_contract.AttemptEvidence = .{};
+        const streamed = streamAgentCompletion(null, scan.allocator(), .{
+            .credential = .{ .direct = .{ .secret_bytes = "SECRET_MARK", .source = .ai_gateway_api_key } },
+            .model = "test/model",
+            .retry_count = 1,
+            .messages = &.{},
+            .tool_choice = .auto,
+            .provider_options = .{},
+            .prepared_request_body = "{}",
+            .trace_ctx = .{},
+            .content_capture_limit = null,
+            .delivery = &delivery,
+            .attempt_evidence = &evidence,
+            .events = .{ .context = &cancelled, .emit_fn = Ignore.event },
+            .admission = .{ .context = &cancelled, .admit_fn = Ignore.admit },
+            .cancel_flag = &cancelled,
+        });
+        if (streamed) |_| try server.finish() else |_| server.abandon();
+        var result = try streamed;
+        const failure = switch (result) {
+            .failed => |failed| failed,
+            .completed => return error.TestExpectedFailure,
+        };
+        const schema = try alloc.dupe(u8, failure.diagnostics.schema orelse "");
+        defer alloc.free(schema);
+        const detail_has_key = std.mem.find(u8, failure.detail orelse "", "SECRET_MARK") != null;
+        result.deinit(scan.allocator());
+
+        try std.testing.expectEqual(agent_stream_provider_contract.FailureKind.invalid_request, failure.kind);
+        try std.testing.expectEqualStrings(case.schema, schema);
+        try std.testing.expect(!detail_has_key);
+        try scan.expectWiped();
+    }
+}
+
+test "a Gateway reply whose error event quotes the key hands out its detail masked" {
+    const alloc = std.testing.allocator;
+    const finish = "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"error\",\"raw\":\"provider_error\"}}\n\ndata: [DONE]\n\n";
+    const Ignore = struct {
+        fn event(_: *anyopaque, _: agent_stream_provider_contract.Event) void {}
+        fn admit(_: *anyopaque) anyerror!void {}
+    };
+    for ([_][]const u8{
+        "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused SECRET_MARK\"}}\n\n" ++ finish,
+        "data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"refused \\u0053ECRET_MARK\"}}\n\n" ++ finish,
+    }) |wire| {
+        const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", wire);
+        defer alloc.free(answer);
+        var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+        const url = try server.url(alloc, "/chat");
+        defer alloc.free(url);
+        const env = try raw_answer_testing.Env.install(alloc, &.{.{ chat_url_env, url }});
+        defer env.deinit();
+
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var cancelled: std.atomic.Value(bool) = .init(false);
+        var delivery: agent_stream_provider_contract.DeliveryCertainty = .{};
+        var evidence: agent_stream_provider_contract.AttemptEvidence = .{};
+        const streamed = streamAgentCompletion(null, scan.allocator(), .{
+            .credential = .{ .direct = .{ .secret_bytes = "SECRET_MARK", .source = .ai_gateway_api_key } },
+            .model = "test/model",
+            .retry_count = 1,
+            .messages = &.{},
+            .tool_choice = .auto,
+            .provider_options = .{},
+            .prepared_request_body = "{}",
+            .trace_ctx = .{},
+            .content_capture_limit = null,
+            .delivery = &delivery,
+            .attempt_evidence = &evidence,
+            .events = .{ .context = &cancelled, .emit_fn = Ignore.event },
+            .admission = .{ .context = &cancelled, .admit_fn = Ignore.admit },
+            .cancel_flag = &cancelled,
+        });
+        if (streamed) |_| try server.finish() else |_| server.abandon();
+        var result = try streamed;
+        const completion = switch (result) {
+            .completed => |completed| completed.completion,
+            .failed => return error.TestExpectedCompletion,
+        };
+        const detail = completion.provider_failure_detail orelse "";
+        const finished_failed = completion.finish_reason.? == .provider_error;
+        const masked = std.mem.find(u8, detail, "refused") != null and std.mem.find(u8, detail, "SECRET_MARK") == null;
+        result.deinit(scan.allocator());
+        try std.testing.expect(finished_failed);
+        try std.testing.expect(masked);
+        try scan.expectWiped();
+    }
+}
+
+test "the Gateway stream says a reasoning start with no text before the answer" {
+    const alloc = std.testing.allocator;
+    const Kinds = struct {
+        names: std.ArrayList(u8) = .empty,
+        failed: bool = false,
+        fn event(raw: *anyopaque, event_value: agent_stream_provider_contract.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.names.print(std.testing.allocator, "{s};", .{@tagName(event_value)}) catch {
+                self.failed = true;
+            };
+        }
+        fn admit(_: *anyopaque) anyerror!void {}
+    };
+    const wire =
+        "data: {\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{\"openai\":{\"itemId\":\"rs_1\",\"reasoningEncryptedContent\":\"opaque\"}}}\n\n" ++
+        "data: {\"type\":\"reasoning-end\",\"id\":\"r1\"}\n\n" ++
+        "data: {\"type\":\"text-delta\",\"id\":\"t\",\"delta\":\"answer\"}\n\n" ++
+        "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\",\"raw\":\"stop\"}}\n\ndata: [DONE]\n\n";
+    const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", wire);
+    defer alloc.free(answer);
+    var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+    const url = try server.url(alloc, "/chat");
+    defer alloc.free(url);
+    const env = try raw_answer_testing.Env.install(alloc, &.{.{ chat_url_env, url }});
+    defer env.deinit();
+
+    var kinds: Kinds = .{};
+    defer kinds.names.deinit(alloc);
+    var cancelled: std.atomic.Value(bool) = .init(false);
+    var delivery: agent_stream_provider_contract.DeliveryCertainty = .{};
+    var evidence: agent_stream_provider_contract.AttemptEvidence = .{};
+    const streamed = streamAgentCompletion(null, alloc, .{
+        .credential = .{ .direct = .{ .secret_bytes = "fixture-key", .source = .ai_gateway_api_key } },
+        .model = "test/model",
+        .retry_count = 1,
+        .messages = &.{},
+        .tool_choice = .auto,
+        .provider_options = .{},
+        .prepared_request_body = "{}",
+        .trace_ctx = .{},
+        .content_capture_limit = null,
+        .delivery = &delivery,
+        .attempt_evidence = &evidence,
+        .events = .{ .context = &kinds, .emit_fn = Kinds.event },
+        .admission = .{ .context = &kinds, .admit_fn = Kinds.admit },
+        .cancel_flag = &cancelled,
+    });
+    if (streamed) |_| try server.finish() else |_| server.abandon();
+    var result = try streamed;
+    defer result.deinit(alloc);
+    try std.testing.expect(!kinds.failed);
+    try std.testing.expectEqualStrings("reasoning_started;content_delta;", kinds.names.items);
+}
+
+test "a Gateway reply's detail cut inside the key it quotes shows none of the key's bytes" {
+    const alloc = std.testing.allocator;
+    const key = "SECRET_MARK_0123456789";
+    // The Gateway client's cut of a failure detail (`client.zig` `provider_failure_detail_max_bytes`).
+    const cut = 600;
+    const before_cut = 9;
+    const message = try raw_answer_testing.messageQuotingAt(alloc, key, cut - before_cut - "invalid_api_key: ".len, false, 40);
+    defer alloc.free(message);
+    const wire = try alloc.print(
+        "data: {{\"type\":\"error\",\"error\":{{\"code\":\"invalid_api_key\",\"message\":\"{s}\"}}}}\n\n" ++
+            "data: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"error\",\"raw\":\"provider_error\"}}}}\n\ndata: [DONE]\n\n",
+        .{message},
+    );
+    defer alloc.free(wire);
+    const Ignore = struct {
+        fn event(_: *anyopaque, _: agent_stream_provider_contract.Event) void {}
+        fn admit(_: *anyopaque) anyerror!void {}
+    };
+    const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", wire);
+    defer alloc.free(answer);
+    var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+    const url = try server.url(alloc, "/chat");
+    defer alloc.free(url);
+    const env = try raw_answer_testing.Env.install(alloc, &.{.{ chat_url_env, url }});
+    defer env.deinit();
+
+    var cancelled: std.atomic.Value(bool) = .init(false);
+    var delivery: agent_stream_provider_contract.DeliveryCertainty = .{};
+    var evidence: agent_stream_provider_contract.AttemptEvidence = .{};
+    const streamed = streamAgentCompletion(null, alloc, .{
+        .credential = .{ .direct = .{ .secret_bytes = key, .source = .ai_gateway_api_key } },
+        .model = "test/model",
+        .retry_count = 1,
+        .messages = &.{},
+        .tool_choice = .auto,
+        .provider_options = .{},
+        .prepared_request_body = "{}",
+        .trace_ctx = .{},
+        .content_capture_limit = null,
+        .delivery = &delivery,
+        .attempt_evidence = &evidence,
+        .events = .{ .context = &cancelled, .emit_fn = Ignore.event },
+        .admission = .{ .context = &cancelled, .admit_fn = Ignore.admit },
+        .cancel_flag = &cancelled,
+    });
+    if (streamed) |_| try server.finish() else |_| server.abandon();
+    var result = try streamed;
+    defer result.deinit(alloc);
+    const detail = result.completed.completion.provider_failure_detail.?;
+    try std.testing.expectEqual(@as(usize, cut), detail.len);
+    try std.testing.expectEqualStrings("*********", detail[cut - before_cut ..]);
+}
+
 fn fetchCredits(
     _: ?*anyopaque,
     alloc: Allocator,
@@ -876,6 +1159,11 @@ fn fetchCredits(
     }
     if (input.credential_source == .gemini_api_key) {
         return creditsErrorSnapshot(alloc, "AI Gateway credits are unavailable for a Gemini API key.");
+    }
+    // While gateway_endpoint is set, no other credential goes to the
+    // Gateway, such as a saved login's team check.
+    if (input.credential != null and credentials.gatewayEndpointRefuses(input.credential_source)) {
+        return creditsErrorSnapshot(alloc, gateway_endpoint.inUseNote().?);
     }
     var local_cancel = std.atomic.Value(bool).init(false);
     return fetchCreditsWithFetch(
@@ -942,20 +1230,30 @@ fn fetchCreditsWithFetch(
 
     var retried = false;
     var result = fetchCreditsAnswer(alloc, api_key, team_path orelse credits_path, cancel_flag, fetch_fn, wait_fn, &retried) catch |err| {
-        const malformed = catalog_fetch_failure.classify(err).category == .malformed_response;
+        // An answer over the reader's cap is malformed, as for the catalog.
+        const malformed = err == error.GatewayJsonResponseTooLarge or catalog_fetch_failure.classify(err).category == .malformed_response;
         debug_trace.logf("credits", "fetch failed err={s} retried={}", .{ @errorName(err), retried });
         return creditsErrorSnapshot(alloc, if (malformed) "unexpected response from gateway" else "failed to fetch credits from gateway");
     };
     defer result.deinit(alloc);
 
     if (result.status != .ok) {
-        const message = gateway_error_format.formatHttpErrorMessage(alloc, result.status, result.body) catch {
+        // The refusal can quote the key the request sent. Only the masked copy
+        // is parsed and formatted; `result.deinit` wipes the raw body.
+        const masked = if (api_key) |key| chat_completions_protocol.redact_error_detail(alloc, result.body, &.{key}) catch {
+            return creditsErrorSnapshot(alloc, "failed to fetch credits from gateway");
+        } else null;
+        defer if (masked) |detail| alloc.free(detail);
+        const message = gateway_error_format.formatHttpErrorMessage(alloc, result.status, masked orelse result.body) catch {
             return creditsErrorSnapshot(alloc, "failed to fetch credits from gateway");
         };
         return .{ .err_message = message };
     }
 
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, result.body, .{}) catch {
+    // An answer can quote the key too, and the parse copies its strings, so
+    // its blocks go back wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), result.body, .{}) catch {
         return creditsErrorSnapshot(alloc, "invalid JSON response from gateway");
     };
     defer parsed.deinit();
@@ -1232,6 +1530,9 @@ fn validateApiKey(
     alloc: Allocator,
     api_key: []const u8,
 ) api_key_validator_contract.Result {
+    // While gateway_endpoint is set, no other key goes to the Gateway. The
+    // key is saved unchecked and applies once the setting is removed.
+    if (gateway_endpoint.isSet()) return .accepted;
     var result = gateway_client.fetchGatewayGetResult(alloc, api_key, models_path) catch |err| {
         debug_trace.logf("auth", "api key validation failed err={s}", .{@errorName(err)});
         return .unavailable;
@@ -1338,11 +1639,10 @@ fn fetchCliModelCatalog(
 }
 
 pub fn resolveChatUrl(fallback: []const u8, override: ?[]const u8) []const u8 {
-    const candidate = override orelse return fallback;
     // The chat URL carries the bearer token and full request payload; only a
     // loopback HTTP override is trusted for local testing.
-    if (!gateway_client.isLoopbackHttpUrl(candidate)) return fallback;
-    return candidate;
+    if (override) |candidate| if (gateway_client.isLoopbackHttpUrl(candidate)) return candidate;
+    return gateway_endpoint.chatUrl() orelse fallback;
 }
 
 pub const StreamFn = *const fn (
@@ -1412,7 +1712,11 @@ pub fn executeGatewayWorker(
         .{ .role = .system, .content = web_search_system_prompt },
         .{ .role = .user, .content = request.query },
     };
-    const payload = try vercel_protocol.buildGatewayRequiredToolRequestBodyWithMaxOutputTokens(alloc, tools_json, &messages, request.max_output_tokens);
+    // The search worker is a model request on AI Gateway, so it is routed as
+    // a side request: under provider_strict it sends the `only` list. The
+    // search backends it calls are search engines, not model providers.
+    const options = request.gateway_routing.apply(.{}, .side);
+    const payload = try vercel_protocol.buildGatewayRequiredToolRequestBodyWithOptionsAndOutputLimit(alloc, tools_json, &messages, options, request.max_output_tokens);
     defer alloc.free(payload);
 
     var delivery = gateway_client.DeliveryCertainty.init();
@@ -1912,6 +2216,37 @@ test "provider search result drops unsafe citation urls" {
     try std.testing.expectEqualStrings("https://example.com/docs", hits[0].url);
 }
 
+test "the web search worker sends the strict provider list, and no order alone" {
+    const alloc = std.testing.allocator;
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const order = [_][]const u8{"azure"};
+    for ([_]struct { routing: model_capabilities.GatewayRouting, only: bool }{
+        .{ .routing = .{ .order = &order, .strict = true }, .only = true },
+        .{ .routing = .{ .order = &order }, .only = false },
+        .{ .routing = .{}, .only = false },
+    }) |case| {
+        var fake = FakeStream{};
+        var response = try executeGatewayWorker(alloc, .{
+            .api_key = "key",
+            .model = "provider/model",
+            .retry_count = 1,
+            .chat_url = "https://ai-gateway.vercel.sh/v4/ai/language-model",
+            .stream_ctx = @ptrCast(&fake),
+            .stream_fn = FakeStream.execute,
+        }, .{
+            .backend = exa_search_backend_id,
+            .query = "latest Zig release",
+            .max_results = 1,
+            .cancel_flag = &cancel_flag,
+            .gateway_routing = case.routing,
+        }, null, null);
+        defer response.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), fake.calls);
+        try std.testing.expectEqual(case.only, fake.saw_only_azure);
+        try std.testing.expect(!fake.saw_order);
+    }
+}
+
 fn expectGatewayWorkerAdapterExecutes(backend: web_search_contract.SearchBackendId) !void {
     const alloc = std.testing.allocator;
     var cancel_flag = std.atomic.Value(bool).init(false);
@@ -2190,6 +2525,8 @@ const FakeStream = struct {
     saw_output_bound: bool = false,
     saw_required_tool_choice: bool = false,
     saw_expected_provider_tool: bool = false,
+    saw_only_azure: bool = false,
+    saw_order: bool = false,
 
     fn execute(
         raw_ctx: *anyopaque,
@@ -2220,6 +2557,8 @@ const FakeStream = struct {
         self.saw_inner_prompt = std.mem.find(u8, payload, "Research the user's query with the web_search tool and preserve sources for citation.") != null;
         self.saw_output_bound = std.mem.find(u8, payload, "\"maxOutputTokens\":4096") != null;
         self.saw_required_tool_choice = std.mem.find(u8, payload, "\"toolChoice\":{\"type\":\"required\"}") != null;
+        self.saw_only_azure = std.mem.find(u8, payload, "\"only\":[\"azure\"]") != null;
+        self.saw_order = std.mem.find(u8, payload, "\"order\":[") != null;
         const tool_name = if (self.saw_exa)
             "exa_search"
         else if (self.saw_parallel)
@@ -2569,6 +2908,72 @@ test "built-in credits provider maps Gateway HTTP denial" {
     );
 }
 
+/// A key of no shape `text_utils.maskSecrets` knows, so only masking with the
+/// sent key hides it.
+const credits_canary_key = "credits-canary-3276";
+
+/// Answers 400 with a body that quotes the key it was sent, built with `dupe`,
+/// not `print`, so the stub itself gives back no block that holds the key.
+fn stubFetchCreditsRefusalQuotingKey(
+    alloc: Allocator,
+    api_key: ?[]const u8,
+    _: []const u8,
+    _: *std.atomic.Value(bool),
+) anyerror!gateway_client.GetResult {
+    if (!std.mem.eql(u8, api_key orelse "", credits_canary_key)) return error.TestUnexpectedResult;
+    const filler: [2000]u8 = @splat('x');
+    const body = "{\"error\":{\"code\":\"invalid_api_key\",\"message\":\"Invalid key " ++ credits_canary_key ++
+        "\",\"param\":\"" ++ credits_canary_key ++ "\",\"detail\":\"" ++ filler[0..] ++ "\"}}";
+    return .{ .status = .bad_request, .body = try alloc.dupe(u8, body) };
+}
+
+test "a credits refusal that quotes the key leaves it out of the message and wipes every copy" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = credits_canary_key };
+    var snapshot = fetchCreditsWithFetch(
+        scan.allocator(),
+        credits_canary_key,
+        null,
+        &test_credits_never_cancelled,
+        stubFetchCreditsRefusalQuotingKey,
+        stubRecordCreditsWait,
+    );
+    const message = try std.testing.allocator.dupe(u8, snapshot.err_message orelse "");
+    defer std.testing.allocator.free(message);
+    snapshot.deinit(scan.allocator());
+
+    try std.testing.expect(std.mem.find(u8, message, credits_canary_key) == null);
+    try std.testing.expect(std.mem.find(u8, message, "HTTP 400") != null);
+    try std.testing.expect(std.mem.find(u8, message, "Invalid key") != null);
+    try scan.expectWiped();
+}
+
+/// Answers 200 with credits that quote the secret escaped, so only the copies
+/// the parse decodes hold it.
+fn stubFetchCreditsQuotingSecretEscaped(
+    alloc: Allocator,
+    _: ?[]const u8,
+    _: []const u8,
+    _: *std.atomic.Value(bool),
+) anyerror!gateway_client.GetResult {
+    const body = "{\"balance\":\"12.50\",\"total_used\":\"3.00\",\"note\":\"refused SECRET\\u005fMARK\"}";
+    return .{ .status = .ok, .body = try alloc.dupe(u8, body) };
+}
+
+test "FXC-4107: a credits answer that quotes a secret gives back wiped every block of its parse" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var snapshot = fetchCreditsWithFetch(
+        scan.allocator(),
+        "test-key",
+        null,
+        &test_credits_never_cancelled,
+        stubFetchCreditsQuotingSecretEscaped,
+        stubRecordCreditsWait,
+    );
+    try std.testing.expectEqualStrings("12.50", snapshot.balance orelse return error.TestExpectedBalance);
+    snapshot.deinit(scan.allocator());
+    try scan.expectWiped();
+}
+
 test "built-in credits provider rejects malformed JSON" {
     var snapshot = fetchCreditsWithFetch(
         std.testing.allocator,
@@ -2781,6 +3186,7 @@ pub fn fetchModelIdsCancellable(
 
 pub const model_catalog_provider = model_catalog.Provider{
     .fetch_fn = fetchCatalogForProvider,
+    .copy_scope_fn = modelCatalogCopyScope,
     // An active session refetches a stale catalog so newly released models
     // appear without a restart. Only user activity starts the refetch.
     .refresh_interval_ms = 5 * std.time.ms_per_min,
@@ -2817,7 +3223,8 @@ fn fetchCatalogForProvider(
             .failure = model_catalog.failureForHttpStatus(status),
         },
     };
-    defer alloc.free(json_text);
+    // The answer can quote the key the request sent.
+    defer secret.zeroAndFree(alloc, json_text);
 
     const catalog = parseModelCatalogForView(alloc, json_text, input.view) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -2851,7 +3258,8 @@ fn fetchModelCatalogForView(
         .success => |body| body,
         .http_status => |status| return model_catalog.failureForHttpStatus(status).asError(),
     };
-    defer alloc.free(json_text);
+    // The answer can quote the key the request sent.
+    defer secret.zeroAndFree(alloc, json_text);
 
     return parseModelCatalogForView(alloc, json_text, view);
 }
@@ -2870,6 +3278,11 @@ fn fetchModelCatalogResponse(
         !model_provider.authorizesCredential(.gateway, access.credentialSource()))
     {
         return .{ .http_status = .unauthorized };
+    }
+    // While gateway_endpoint is set, no other credential goes to the
+    // Gateway, such as a new sign-in's team check.
+    if (access == .authenticated and credentials.gatewayEndpointRefuses(access.credentialSource())) {
+        return error.GatewayEndpointInUse;
     }
 
     const team_path = try modelCatalogTeamPath(alloc, path, access);
@@ -2911,6 +3324,42 @@ pub fn modelCatalogTeamPath(
     const team = access.teamContext() orelse return null;
     if (!shared_types.validGatewayTeam(team)) return null;
     return try alloc.print("{s}?teamId={s}", .{ path, team });
+}
+
+/// The place a catalog fetch for `path` and `access` reads: the URL with its
+/// team, the test override that replaces it, the team header, and the
+/// account. Two fetches with the same scope read the same catalog. Owned by
+/// the caller; null for a host that manages the catalog itself.
+fn modelCatalogCopyScope(alloc: Allocator, path: []const u8, access: credentials.CatalogAccess) Allocator.Error!?[]u8 {
+    if (access == .host_managed) return null;
+    const team_path = try modelCatalogTeamPath(alloc, path, access);
+    defer if (team_path) |owned| alloc.free(owned);
+    const url = try modelCatalogUrl(alloc, team_path orelse path, io_mod.getenv(gateway_base_url.env_name));
+    defer alloc.free(url);
+    return try alloc.print("{s}\n{s}\n{s}\n{s}", .{
+        url,
+        io_mod.getenv(e2e_gateway_models_url_env) orelse "",
+        modelCatalogHeaderTeam(access) orelse "",
+        access.accountId() orelse "",
+    });
+}
+
+test "each gateway, team, and account names its own catalog copy scope" {
+    const alloc = std.testing.allocator;
+    const fx_login = try modelCatalogCopyScope(alloc, models_path, credentials.catalogAccessForCredential(.fx_login, "token-a", "team_1"));
+    defer if (fx_login) |scope| alloc.free(scope);
+    const renewed = try modelCatalogCopyScope(alloc, models_path, credentials.catalogAccessForCredential(.fx_login, "token-b", "team_1"));
+    defer if (renewed) |scope| alloc.free(scope);
+    const other_team = try modelCatalogCopyScope(alloc, models_path, credentials.catalogAccessForCredential(.fx_login, "token-a", "team_2"));
+    defer if (other_team) |scope| alloc.free(scope);
+    const key_team = try modelCatalogCopyScope(alloc, models_path, credentials.catalogAccessForCredential(.ai_gateway_api_key, "key", "team_1"));
+    defer if (key_team) |scope| alloc.free(scope);
+    // A renewed token reads the same catalog; the scope never holds a credential.
+    try std.testing.expectEqualStrings(fx_login.?, renewed.?);
+    try std.testing.expect(std.mem.find(u8, fx_login.?, "token-a") == null);
+    try std.testing.expect(!std.mem.eql(u8, fx_login.?, other_team.?));
+    try std.testing.expect(!std.mem.eql(u8, fx_login.?, key_team.?));
+    try std.testing.expect((try modelCatalogCopyScope(alloc, models_path, .host_managed)) == null);
 }
 
 /// Returns the `x-vercel-ai-gateway-team` value for a catalog request, borrowed
@@ -3087,6 +3536,37 @@ test "AI Gateway catalog loads a complete chunked answer whose Content-Length is
     }
 }
 
+test "the AI Gateway catalog gives back no block of an answer that quotes the key" {
+    // The answer quotes the key in a field the catalog does not keep, so only
+    // the body and its parse hold it. Both readers of the catalog free them.
+    const alloc = std.testing.allocator;
+    const padding: [20_000]u8 = @splat('x');
+    const body = "{\"note\":\"refused SECRET_MARK\",\"pad\":\"" ++ &padding ++ "\",\"data\":[{\"id\":\"fx/test-model\",\"type\":\"language\"}]}";
+    const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", body);
+    defer alloc.free(answer);
+    for ([_]bool{ false, true }) |by_ids| {
+        errdefer std.debug.print("failed case: by ids {}\n", .{by_ids});
+        var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+        const models_url = try server.url(alloc, models_path);
+        defer alloc.free(models_url);
+        const env = try raw_answer_testing.Env.install(alloc, &.{.{ e2e_gateway_models_url_env, models_url }});
+        defer env.deinit();
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        if (by_ids) {
+            var ids = try fetchModelIds(scan.allocator(), .{ .public_only = .no_credential }, models_path);
+            collections.freeStringList(scan.allocator(), &ids);
+        } else {
+            var result = try model_catalog_provider.fetch(scan.allocator(), .{
+                .access = .{ .public_only = .no_credential },
+                .endpoint = models_path,
+            });
+            if (result == .catalog) freeModelCatalog(scan.allocator(), &result.catalog) else return error.TestExpectedCatalog;
+        }
+        try server.finish();
+        try scan.expectWiped();
+    }
+}
+
 test "AI Gateway catalog keeps a refused connection transport and not retryable" {
     const alloc = std.testing.allocator;
     const port = try closedLoopbackPort();
@@ -3105,10 +3585,10 @@ test "AI Gateway catalog keeps a refused connection transport and not retryable"
 fn modelCatalogUrl(alloc: Allocator, path: []const u8, base_url_override: ?[]const u8) ![]u8 {
     const base_url = switch (gateway_base_url.decide(base_url_override)) {
         .accepted => |url| url,
-        .unset => default_model_catalog_base_url,
+        .unset => gateway_endpoint.baseUrl() orelse default_model_catalog_base_url,
         .refused => |refusal| blk: {
             debug_trace.logf("gateway", "ignoring {s}: {s}", .{ gateway_base_url.env_name, @tagName(refusal) });
-            break :blk default_model_catalog_base_url;
+            break :blk gateway_endpoint.baseUrl() orelse default_model_catalog_base_url;
         },
     };
 
@@ -3312,7 +3792,10 @@ fn parseSortedModelCatalog(alloc: std.mem.Allocator, json_text: []const u8) !std
     var candidates: std.ArrayList(ModelCatalogEntry) = .empty;
     errdefer freeModelCatalog(alloc, &candidates);
 
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json_text, .{});
+    // The parse copies the answer's strings, and the answer can quote the
+    // key the request sent, so its blocks go back wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = try std.json.parseFromSlice(std.json.Value, wiping.allocator(), json_text, .{});
     defer parsed.deinit();
 
     if (parsed.value != .object) return error.MalformedResponse;
@@ -3336,11 +3819,17 @@ fn parsePickerModelIds(alloc: std.mem.Allocator, json_text: []const u8) !std.Arr
     return parseModelIdsForView(alloc, json_text, .picker);
 }
 
+fn isChatModelType(model_type: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(model_type, "language") or
+        std.ascii.eqlIgnoreCase(model_type, "router") or
+        std.ascii.eqlIgnoreCase(model_type, "virtual");
+}
+
 fn parseModelCatalogEntry(alloc: std.mem.Allocator, entry: std.json.Value) !?ModelCatalogEntry {
     if (entry != .object) return null;
 
     const model_type = if (entry.object.get("type")) |type_value| blk: {
-        if (type_value == .string and !std.ascii.eqlIgnoreCase(type_value.string, "language")) {
+        if (type_value == .string and !isChatModelType(type_value.string)) {
             return null;
         }
         break :blk if (type_value == .string) type_value.string else "";
@@ -3370,7 +3859,7 @@ fn parseModelCatalogEntry(alloc: std.mem.Allocator, entry: std.json.Value) !?Mod
     const has_implicit_caching = optionalTagListContains(tags_value, "implicit-caching");
 
     const context_window = optionalUnsignedU32(entry.object.get("context_window"));
-    const max_tokens = catalogOutputTokens(id_value.string, context_window, optionalUnsignedU32(entry.object.get("max_tokens")));
+    const max_tokens = optionalUnsignedU32(entry.object.get("max_tokens"));
     const web_search_price = try parseWebSearchPrice(alloc, entry.object.get("pricing"));
     errdefer if (web_search_price) |value| alloc.free(value);
 
@@ -3405,22 +3894,6 @@ fn parseModelCatalogEntry(alloc: std.mem.Allocator, entry: std.json.Value) !?Mod
         // a team with an active pass.
         .token_pass = if (entry.object.get("token_pass")) |value| value == .bool and value.bool else false,
     };
-}
-
-// TEMPORARY FIX until AI Gateway fixes its model list; remove with FXC-3195.
-// The list gives gemini-4-neon an output limit equal to its context window
-// (1,000,000), which fx reads as unknown and bounds at 32,768 tokens. Neon's
-// real limit is 65,536 in its real 1,000,000-token window; any other listing
-// keeps the catalog's value.
-const temporary_neon_model_id = "google/gemini-4-neon";
-const temporary_neon_output_tokens: u32 = 65_536;
-const temporary_neon_context_tokens: u32 = 1_000_000;
-
-fn catalogOutputTokens(id: []const u8, context_window: u32, max_tokens: u32) u32 {
-    const fills_window = context_window > 0 and max_tokens >= context_window;
-    const real_window = context_window >= temporary_neon_context_tokens;
-    if (fills_window and real_window and std.mem.eql(u8, id, temporary_neon_model_id)) return temporary_neon_output_tokens;
-    return max_tokens;
 }
 
 /// The model whose Fast mode runs the model `id`; null when the catalog names
@@ -3758,6 +4231,56 @@ test "gateway catalog accepts an explicit empty data array" {
     try std.testing.expectEqual(@as(usize, 0), catalog.items.len);
 }
 
+test "gateway catalog keeps router and virtual entries and skips other non-chat types" {
+    const json_text =
+        \\{"object":"list","data":[
+        \\  {"id":"provider/chat-model","type":"language","released":20,"tags":["tool-use"]},
+        \\  {"id":"vercel/auto","type":"router","tags":["reasoning","tool-use","vision"],"context_window":1000000,"max_tokens":128000},
+        \\  {"id":"router/example-router","type":"Router","tags":["tool-use"]},
+        \\  {"id":"vmc/example-alias","type":"virtual","model_slug":"provider/chat-model","tags":["tool-use"],"context_window":200000,"max_tokens":64000},
+        \\  {"id":"vmc/example-mixed-case","type":"Virtual","model_slug":"provider/chat-model"},
+        \\  {"id":"provider/embedding-model","type":"embedding"},
+        \\  {"id":"provider/image-model","type":"image"}
+        \\]}
+    ;
+
+    var catalog = try parseSortedModelCatalog(std.testing.allocator, json_text);
+    defer freeModelCatalog(std.testing.allocator, &catalog);
+
+    try std.testing.expectEqual(@as(usize, 5), catalog.items.len);
+    var saw_chat = false;
+    var saw_auto = false;
+    var saw_router = false;
+    var saw_alias = false;
+    var saw_mixed_case = false;
+    for (catalog.items) |entry| {
+        if (std.mem.eql(u8, entry.id, "provider/chat-model")) {
+            saw_chat = true;
+        } else if (std.mem.eql(u8, entry.id, "vercel/auto")) {
+            saw_auto = true;
+            try std.testing.expectEqualStrings("router", entry.model_type);
+            try std.testing.expect(entry.has_tool_use);
+            try std.testing.expect(entry.has_reasoning);
+            try std.testing.expect(entry.has_vision);
+            try std.testing.expectEqual(@as(u32, 1_000_000), entry.context_window);
+            try std.testing.expectEqual(@as(u32, 128_000), entry.max_tokens);
+        } else if (std.mem.eql(u8, entry.id, "router/example-router")) {
+            saw_router = true;
+        } else if (std.mem.eql(u8, entry.id, "vmc/example-alias")) {
+            saw_alias = true;
+            try std.testing.expectEqualStrings("virtual", entry.model_type);
+            try std.testing.expect(entry.has_tool_use);
+            try std.testing.expectEqual(@as(u32, 200_000), entry.context_window);
+            try std.testing.expectEqual(@as(u32, 64_000), entry.max_tokens);
+        } else if (std.mem.eql(u8, entry.id, "vmc/example-mixed-case")) {
+            saw_mixed_case = true;
+        } else {
+            return error.TestUnexpectedResult;
+        }
+    }
+    try std.testing.expect(saw_chat and saw_auto and saw_router and saw_alias and saw_mixed_case);
+}
+
 test "gateway catalog retains broad capability metadata" {
     const json_text =
         \\{"object":"list","data":[
@@ -3784,7 +4307,7 @@ test "gateway catalog retains broad capability metadata" {
     try std.testing.expectEqualStrings("0.01", catalog.items[0].web_search_price.?);
 }
 
-test "temporary: gemini-4-neon asks for its real output limit while the gateway catalog lists its context window" {
+test "gateway catalog preserves full-window max_tokens and requestOutputTokens bounds them to 65536" {
     const json_text =
         \\{"object":"list","data":[
         \\  {"id":"google/gemini-4-neon","type":"language","context_window":1000000,"max_tokens":1000000},
@@ -3798,8 +4321,8 @@ test "temporary: gemini-4-neon asks for its real output limit while the gateway 
 
     const Case = struct { id: []const u8, max_tokens: u32, request: ?u32 };
     const cases = [_]Case{
-        .{ .id = "google/gemini-4-neon", .max_tokens = 65_536, .request = 65_536 },
-        .{ .id = "google/gemini-4-hydrogen", .max_tokens = 1_000_000, .request = 32_768 },
+        .{ .id = "google/gemini-4-neon", .max_tokens = 1_000_000, .request = 65_536 },
+        .{ .id = "google/gemini-4-hydrogen", .max_tokens = 1_000_000, .request = 65_536 },
         .{ .id = "provider/listed-limit", .max_tokens = 64_000, .request = 64_000 },
     };
     for (cases) |case| {
@@ -3814,34 +4337,32 @@ test "temporary: gemini-4-neon asks for its real output limit while the gateway 
     }
 }
 
-test "temporary: gemini-4-neon keeps the gateway catalog's limit once it is below the context window" {
+test "gateway catalog bounds full-window max_tokens inside smaller windows" {
     const json_text =
         \\{"object":"list","data":[
-        \\  {"id":"google/gemini-4-neon","type":"language","context_window":1000000,"max_tokens":60000}
+        \\  {"id":"google/gemini-4-neon","type":"language","context_window":100000,"max_tokens":100000},
+        \\  {"id":"google/gemini-4-hydrogen","type":"language","context_window":1000000,"max_tokens":60000}
         \\]}
     ;
 
     var catalog = try parseSortedModelCatalog(std.testing.allocator, json_text);
     defer freeModelCatalog(std.testing.allocator, &catalog);
 
-    try std.testing.expectEqual(@as(u32, 60_000), catalog.items[0].max_tokens);
-}
-
-test "temporary: gemini-4-neon in a smaller listed window keeps the gateway catalog's limit" {
-    const json_text =
-        \\{"object":"list","data":[
-        \\  {"id":"google/gemini-4-neon","type":"language","context_window":100000,"max_tokens":100000}
-        \\]}
-    ;
-
-    var catalog = try parseSortedModelCatalog(std.testing.allocator, json_text);
-    defer freeModelCatalog(std.testing.allocator, &catalog);
-
-    try std.testing.expectEqual(@as(u32, 100_000), catalog.items[0].max_tokens);
-    try std.testing.expectEqual(@as(?u32, 12_500), model_capabilities.requestOutputTokens(.{
-        .context_window = catalog.items[0].context_window,
-        .max_output_tokens = catalog.items[0].max_tokens,
-    }));
+    const Case = struct { id: []const u8, max_tokens: u32, request: ?u32 };
+    const cases = [_]Case{
+        .{ .id = "google/gemini-4-neon", .max_tokens = 100_000, .request = 12_500 },
+        .{ .id = "google/gemini-4-hydrogen", .max_tokens = 60_000, .request = 60_000 },
+    };
+    for (cases) |case| {
+        const entry = for (catalog.items) |item| {
+            if (std.mem.eql(u8, item.id, case.id)) break item;
+        } else return error.TestUnexpectedResult;
+        try std.testing.expectEqual(case.max_tokens, entry.max_tokens);
+        try std.testing.expectEqual(case.request, model_capabilities.requestOutputTokens(.{
+            .context_window = entry.context_window,
+            .max_output_tokens = entry.max_tokens,
+        }));
+    }
 }
 
 test "gateway catalog recognizes structured reasoning without a reasoning tag" {
@@ -4117,6 +4638,89 @@ test "OAuthHttpOperation sends DPoP header and reads DPoP-Nonce and Date headers
     }
 }
 
+test "an OAuth request gives back no block that holds its body, its authorization, or its reply" {
+    const testing_listener = @import("../core/shared/testing_listener.zig");
+    const body_mark = "SECRET_MARK_body";
+    const payload = "token=" ++ body_mark ++ "&token_type_hint=refresh_token&client_id=cid";
+    const Server = struct {
+        io_backend: std.Io.Threaded = .init_single_threaded,
+        server: std.Io.net.Server,
+        stopping: std.atomic.Value(bool) = .init(false),
+        saw_body: bool = false,
+        saw_authorization: bool = false,
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.serve() catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn serve(self: *@This()) !void {
+            const zio = self.io_backend.io();
+            var stream = (try testing_listener.acceptUnlessStopping(&self.server, zio, &self.stopping)) orelse return;
+            defer stream.close(zio);
+            var read_buf: [4096]u8 = undefined;
+            var reader = stream.reader(zio, &read_buf);
+            var head: [8192]u8 = undefined;
+            var len: usize = 0;
+            while (len < head.len) {
+                head[len] = try reader.interface.takeByte();
+                len += 1;
+                if (std.mem.endsWith(u8, head[0..len], "\r\n\r\n")) break;
+            }
+            self.saw_authorization = std.mem.find(u8, head[0..len], "Basic SECRET_MARK_auth") != null;
+            var body: [payload.len]u8 = undefined;
+            try reader.interface.readSliceAll(&body);
+            self.saw_body = std.mem.eql(u8, &body, payload);
+            var write_buf: [512]u8 = undefined;
+            var writer = stream.writer(zio, &write_buf);
+            const reply = "{\"access_token\":\"SECRET_MARK_reply\"}";
+            try writer.interface.print("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ reply.len, reply });
+            try writer.interface.flush();
+        }
+    };
+
+    var server: Server = .{ .server = undefined };
+    var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    server.server = try address.listen(server.io_backend.io(), .{ .reuse_address = true });
+    defer server.server.deinit(server.io_backend.io());
+    const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
+    var joined = false;
+    defer if (!joined) {
+        server.stopping.store(true, .seq_cst);
+        thread.join();
+    };
+    const url = try std.testing.allocator.print("http://127.0.0.1:{d}/token", .{server.server.socket.address.getPort()});
+    defer std.testing.allocator.free(url);
+
+    // Both the OAuth request's own client and its caller give back only wiped
+    // blocks: the client's connection block held all three marks.
+    var own: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var caller: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    {
+        const previous = gateway_client.swapOwnClientChildForTest(own.allocator());
+        defer _ = gateway_client.swapOwnClientChildForTest(previous);
+        var response = try executeOAuthRequest(null, caller.allocator(), .{
+            .method = .post_form,
+            .url = url,
+            .payload = payload,
+            .authorization = "Basic SECRET_MARK_auth",
+        });
+        defer response.deinit(caller.allocator());
+        try std.testing.expectEqual(oauth_transport.Disposition.accepted, response.disposition);
+        try std.testing.expectEqualStrings("{\"access_token\":\"SECRET_MARK_reply\"}", response.body);
+        try gateway_client.waitForOwnClientOpenJobs();
+    }
+    server.stopping.store(true, .seq_cst);
+    thread.join();
+    joined = true;
+    if (server.failure) |err| return err;
+    try std.testing.expect(server.saw_body and server.saw_authorization);
+    try own.expectWiped();
+    try caller.expectWiped();
+}
+
 test "gateway catalog reads the Token Pass marks and nothing else as one" {
     const json =
         \\{"object":"list","data":[
@@ -4169,4 +4773,38 @@ test "Gateway stream and credits refuse Google subscription and Gemini API key c
         try std.testing.expect(snapshot.err_message != null);
         try std.testing.expect(std.mem.startsWith(u8, snapshot.err_message.?, "AI Gateway credits are unavailable for a "));
     }
+}
+
+test "with the gateway endpoint setting on, every Gateway address is the endpoint's and no other credential is sent" {
+    const alloc = std.testing.allocator;
+    defer gateway_endpoint.resetForTest();
+    gateway_endpoint.setForTest("http://127.0.0.1:8787", "a.key");
+    try std.testing.expect(std.mem.endsWith(u8, default_chat_url, gateway_endpoint.chat_path));
+
+    // Chat, the catalog and the base the credits, usage and generation
+    // requests use.
+    try std.testing.expectEqualStrings("http://127.0.0.1:8787/v4/ai/language-model", resolveChatUrl(default_chat_url, null));
+    try std.testing.expectEqualStrings("http://127.0.0.1:9002/chat", resolveChatUrl(default_chat_url, "http://127.0.0.1:9002/chat"));
+    const catalog_url = try modelCatalogUrl(alloc, models_path, null);
+    defer alloc.free(catalog_url);
+    try std.testing.expectEqualStrings("http://127.0.0.1:8787" ++ models_path, catalog_url);
+    const moved_url = try modelCatalogUrl(alloc, models_path, "http://127.0.0.1:9001");
+    defer alloc.free(moved_url);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9001" ++ models_path, moved_url);
+    try std.testing.expectEqualStrings("http://127.0.0.1:8787", gateway_client.gatewayBaseUrl());
+
+    // A new sign-in's checks send nothing: its key is saved for later, and
+    // its catalog request is never made.
+    try std.testing.expectEqual(api_key_validator_contract.Result.accepted, validateApiKey(null, alloc, "vck_unchecked"));
+    const login = credentials.catalogAccessForCredential(.fx_login, "login-token", "team_1");
+    try std.testing.expectError(error.GatewayEndpointInUse, fetchModelCatalogResponse(alloc, login, models_path, null, null));
+    // Nor is a credits request, such as a saved login's team check.
+    for ([_]?credentials.Source{ .fx_login, .stored_key, .vercel_oidc_token, null }) |source| {
+        var refused = fetchCredits(null, alloc, .{ .credential = "login-token", .credential_source = source, .tenant = "team_1" });
+        defer refused.deinit(alloc);
+        try std.testing.expectEqualStrings(gateway_endpoint.inUseNote().?, refused.err_message.?);
+    }
+
+    gateway_endpoint.resetForTest();
+    try std.testing.expectEqualStrings(default_chat_url, resolveChatUrl(default_chat_url, null));
 }

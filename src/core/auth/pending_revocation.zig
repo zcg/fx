@@ -11,20 +11,25 @@
 //! A sign-out dropped before fx could revoke it for any other reason, past
 //! `max_entries` or `max_record_bytes` or in a record fx could not read, is
 //! counted in the record (`List.dropped`), and the next retry reports the
-//! count once, so its caller can tell the person (`DroppedNotice`).
+//! count, so its caller can tell the person (`DroppedNotice`). The count
+//! stays in the record until that caller says the person was told
+//! (`endDropped`), so an fx that dies first, such as by a closed window's
+//! SIGHUP, leaves it for the next retry (`tests/tla/auth/KeptDropped.tla`
+//! `NeverLost`).
 //!
 //! MCP logins keep theirs the same way, with what their revocation needs
 //! (`mcp_host/kept_sign_outs.zig`), and `fx mcp login` and `fx mcp logout`
 //! retry them.
 //!
 //! Codex and Grok keep theirs in a private file in the profile folder, next to
-//! their logins. The fx login keeps its in the macOS Keychain when its login is
-//! there, and MCP logins keep theirs where their credential store is
-//! (`mcpPlace`), each with a marker file that holds no token, so that a start
-//! with nothing kept reads no Keychain item; otherwise in a private profile
-//! file. Each source's record changes only under its own lock file, which is
-//! held for one read and one write but never across a request to the
-//! provider.
+//! their logins. The fx login, Google, and MCP logins keep theirs in the macOS
+//! Keychain when their login's store is there (`Place.of`, `mcpPlace`), each
+//! with a marker file that holds no token, so that a start with nothing kept
+//! reads no Keychain item; otherwise in a private profile file. On a Keychain
+//! install, an existing plaintext record merges into the Keychain and is removed
+//! only after the Keychain write is verified. Each source's record changes only
+//! under its own lock file, which is held for one read and one write but never
+//! across a request to the provider.
 //!
 //! The fx that sends a sign-out leases it for as long as that can take, so
 //! another fx's retry at the same time does not send it again. A sender whose
@@ -43,6 +48,7 @@ const leased_lock = @import("../shared/leased_lock.zig");
 const process_tree = @import("../execution/process_tree.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const oauth = @import("oauth.zig");
+const google_session = @import("google_session.zig");
 const oauth_session = @import("oauth_session.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const secret = @import("secret.zig");
@@ -62,7 +68,7 @@ pub const Source = enum {
         return switch (self) {
             .codex => .{ .record = "chatgpt-revocations.json", .lock = "chatgpt-revocations.lock", .label = "Codex kept sign-outs" },
             .grok => .{ .record = "grok-revocations.json", .lock = "grok-revocations.lock", .label = "Grok kept sign-outs" },
-            .google => .{ .record = "google-revocations.json", .lock = "google-revocations.lock", .label = "Google kept sign-outs" },
+            .google => .{ .record = "google-revocations.json", .lock = "google-revocations.lock", .label = "Google kept sign-outs", .keychain_marker = "google-revocations.keychain" },
             .fx_login => .{ .record = "auth-revocations.json", .lock = "auth-revocations.lock", .label = "fx login kept sign-outs", .keychain_marker = "auth-revocations.keychain" },
             .mcp => .{ .record = "mcp-revocations.json", .lock = "mcp-revocations.lock", .label = "MCP kept sign-outs", .keychain_marker = "mcp-revocations.keychain" },
         };
@@ -147,6 +153,11 @@ pub const Lease = struct {
     fn mine(source: Source, now_ms: i64) Lease {
         return .{ .pid = processId(), .until_ms = now_ms +| sendBudgetMs(source) };
     }
+
+    /// Whether a live fx, this one included, holds it now.
+    fn live(self: Lease, alloc: Allocator, now_ms: i64) bool {
+        return self.until_ms > now_ms and processAlive(alloc, self.pid);
+    }
 };
 
 /// How long sending one sign-out can take: each of its requests within the
@@ -196,7 +207,7 @@ const Entry = struct {
     /// Whether a live fx, this one included, is sending it now.
     fn beingSent(self: Entry, alloc: Allocator, now_ms: i64) bool {
         const lease = self.lease orelse return false;
-        return lease.until_ms > now_ms and processAlive(alloc, lease.pid);
+        return lease.live(alloc, now_ms);
     }
 
     fn init(alloc: Allocator, saved_at_ms: i64, tokens: Tokens) !Entry {
@@ -222,14 +233,50 @@ const Entry = struct {
     }
 };
 
+/// The part of a record's dropped count that one retry tells the person now,
+/// and the lease of the fx that tells it.
+const Telling = struct {
+    count: u32,
+    lease: Lease,
+};
+
 /// The kept sign-outs of one source, oldest first.
 const List = struct {
     entries: std.ArrayList(Entry) = .empty,
-    /// Sign-outs dropped before fx could revoke them, which no retry has
-    /// reported yet: past `max_entries` or `max_record_bytes`, or in a record
+    /// Sign-outs dropped before fx could revoke them, which nobody told the
+    /// person of yet: past `max_entries` or `max_record_bytes`, or in a record
     /// fx could not read, which counts as one since its count is unknown.
     /// Expired and unusable sign-outs are dropped on purpose and not counted.
     dropped: u32 = 0,
+    /// The part of `dropped` that a retry tells now. Never more than
+    /// `dropped`, so the told end takes out exactly what it held
+    /// (`tests/tla/auth/KeptDropped.tla` `HoldInRecord`).
+    telling: ?Telling = null,
+
+    /// Takes the dropped count for a retry to tell, held with `lease`, and
+    /// returns it: 0 when nothing is dropped, or when another live fx tells
+    /// it now. A hold whose fx died, or whose lease ended, is taken again.
+    fn claimDropped(self: *List, alloc: Allocator, lease: Lease, now_ms: i64) u32 {
+        if (self.dropped == 0) return 0;
+        if (self.telling) |held| if (held.lease.live(alloc, now_ms)) {
+            debug_trace.logf("auth", "dropped kept sign-outs left to the fx that tells them count={d} pid={d}", .{ held.count, held.lease.pid });
+            return 0;
+        };
+        self.telling = .{ .count = self.dropped, .lease = lease };
+        return self.dropped;
+    }
+
+    /// Ends `lease`'s hold on the dropped count, and returns whether the list
+    /// changed. Told takes the held count out; not told leaves it for the next
+    /// retry. A hold that another retry took after `lease` ended stays, and
+    /// that retry tells it too.
+    fn endTelling(self: *List, lease: Lease, end: DroppedEnd) bool {
+        const held = self.telling orelse return false;
+        if (!std.meta.eql(held.lease, lease)) return false;
+        if (end == .told) self.dropped -|= held.count;
+        self.telling = null;
+        return true;
+    }
 
     fn deinit(self: *List, alloc: Allocator) void {
         for (self.entries.items) |*entry| entry.deinit(alloc);
@@ -307,7 +354,9 @@ const List = struct {
 
 /// Reads a record that `stringify` wrote. A sign-out whose refresh token came
 /// earlier is skipped, and past `max_entries` the oldest are dropped and
-/// counted. A record without `dropped`, from an older fx, counts none.
+/// counted. A record without `dropped`, from an older fx, counts none, and one
+/// without `telling` has nobody telling it. An older fx that rewrites the
+/// record leaves `telling` out and tells the whole count itself.
 fn parse(alloc: Allocator, bytes: []const u8) !List {
     if (bytes.len > max_record_bytes) return error.InvalidKeptSignOuts;
     // The parse's arena holds the tokens, so every block it gives back is wiped.
@@ -327,6 +376,14 @@ fn parse(alloc: Allocator, bytes: []const u8) !List {
     var list: List = .{};
     errdefer list.deinit(alloc);
     list.dropped = std.math.cast(u32, try integerField(object, "dropped")) orelse return error.InvalidKeptSignOuts;
+    const telling = std.math.cast(u32, try integerField(object, "telling")) orelse return error.InvalidKeptSignOuts;
+    const teller_pid = try integerField(object, "teller_pid");
+    const telling_until_ms = try integerField(object, "telling_until_ms");
+    // A hold is part of the count; more than the count holds all of it.
+    const held_count = @min(telling, list.dropped);
+    if (held_count != 0 and teller_pid != 0) {
+        list.telling = .{ .count = held_count, .lease = .{ .pid = teller_pid, .until_ms = telling_until_ms } };
+    }
     for (entries.array.items) |item| {
         if (item != .object) return error.InvalidKeptSignOuts;
         const saved_at = item.object.get("saved_at_ms") orelse return error.InvalidKeptSignOuts;
@@ -386,6 +443,9 @@ fn stringify(alloc: Allocator, list: List) ![]u8 {
     }
     try out.writer.writeByte(']');
     if (list.dropped != 0) try out.writer.print(",\"dropped\":{d}", .{list.dropped});
+    if (list.telling) |held| {
+        try out.writer.print(",\"telling\":{d},\"teller_pid\":{d},\"telling_until_ms\":{d}", .{ held.count, held.lease.pid, held.lease.until_ms });
+    }
     try out.writer.writeAll("}\n");
     return out.toOwnedSlice();
 }
@@ -432,6 +492,28 @@ fn nativeKeychainDelete(_: ?*anyopaque, alloc: Allocator) anyerror!void {
     _ = try native_keychain.deleteOAuthPendingRevocations(alloc);
 }
 
+/// Google logins' record, in its own Keychain item.
+const google_keychain_backend: KeychainBackend = .{
+    .load_fn = googleKeychainLoad,
+    .store_fn = googleKeychainStore,
+    .delete_fn = googleKeychainDelete,
+};
+
+fn googleKeychainLoad(_: ?*anyopaque, alloc: Allocator) anyerror!?[]u8 {
+    return native_keychain.loadGooglePendingRevocations(alloc) catch |err| switch (err) {
+        error.KeychainItemNotFound => null,
+        else => err,
+    };
+}
+
+fn googleKeychainStore(_: ?*anyopaque, value: []const u8) anyerror!void {
+    return native_keychain.storeGooglePendingRevocations(value);
+}
+
+fn googleKeychainDelete(_: ?*anyopaque, alloc: Allocator) anyerror!void {
+    _ = try native_keychain.deleteGooglePendingRevocations(alloc);
+}
+
 /// MCP logins' record, in its own Keychain item.
 const mcp_keychain_backend: KeychainBackend = .{
     .load_fn = mcpKeychainLoad,
@@ -470,11 +552,39 @@ pub const Place = struct {
     /// by tests.
     parent: ?std.Io.Dir = null,
 
+    pub fn selectUsesKeychain(source: Source, os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) bool {
+        return switch (source) {
+            .fx_login => oauth_session.selectStoresInKeychain(os_tag, disable_switch),
+            .google => google_session.selectStoresInKeychain(os_tag, disable_switch),
+            .codex, .grok, .mcp => false,
+        };
+    }
+
+    fn keychainBackendFor(source: Source) ?KeychainBackend {
+        return switch (source) {
+            .fx_login => native_keychain_backend,
+            .google => google_keychain_backend,
+            .mcp => mcp_keychain_backend,
+            .codex, .grok => null,
+        };
+    }
+
+    /// Resolves a source's store location from whether its login's store uses
+    /// the Keychain.
+    pub fn ofWithLoginInKeychain(source: Source, login_in_keychain: bool) Place {
+        if (!login_in_keychain) return .{ .source = source };
+        return .{ .source = source, .keychain = keychainBackendFor(source) };
+    }
+
     pub fn of(source: Source) Place {
         // libfx hosts keep logins themselves; the Keychain code is macOS-only.
         if (comptime host_target.is_wasm) return .{ .source = source };
-        const in_keychain = source == .fx_login and oauth_session.storesInKeychain();
-        return .{ .source = source, .keychain = if (in_keychain) native_keychain_backend else null };
+        const login_in_keychain = switch (source) {
+            .fx_login => oauth_session.storesInKeychain(),
+            .google => google_session.storesInKeychain(),
+            .codex, .grok, .mcp => false,
+        };
+        return ofWithLoginInKeychain(source, login_in_keychain);
     }
 
     /// The profile folder, or null when there is none and `open` is `.existing`.
@@ -504,12 +614,72 @@ pub const Place = struct {
         var fx_dir = (try self.openProfile(.existing)) orelse return false;
         defer fx_dir.close();
         const files = self.source.files();
-        const name = if (self.keychain != null) files.keychain_marker else files.record;
-        var current = (try session_presence.openCurrent(fx_dir.dir, name)) orelse return false;
-        current.file.close(io_mod.getIo());
-        return true;
+        if (self.keychain != null and try fileExistsInDir(fx_dir.dir, files.keychain_marker)) {
+            return true;
+        }
+        return fileExistsInDir(fx_dir.dir, files.record);
     }
 };
+
+fn fileExistsInDir(dir: std.Io.Dir, name: []const u8) !bool {
+    if (name.len == 0) return false;
+    var current = (try session_presence.openCurrent(dir, name)) orelse return false;
+    current.file.close(io_mod.getIo());
+    return true;
+}
+
+/// Merges an unmigrated plaintext file record into the Keychain list, preserving
+/// oldest-first order by `saved_at_ms` without duplicating entries already in
+/// the Keychain. Consumes `legacy`.
+fn mergeLegacyIntoKeychain(alloc: Allocator, source: Source, keychain: *List, legacy: *List) !void {
+    const dropped = @max(keychain.dropped, legacy.dropped);
+    var telling = keychain.telling;
+    if (telling == null) {
+        if (legacy.telling) |held| {
+            if (held.count <= dropped) telling = held;
+        }
+    }
+    var merged: List = .{
+        .dropped = dropped,
+        .telling = telling,
+    };
+    errdefer merged.deinit(alloc);
+
+    var ki: usize = 0;
+    var li: usize = 0;
+    while (ki < keychain.entries.items.len or li < legacy.entries.items.len) {
+        if (li < legacy.entries.items.len and keychain.find(legacy.entries.items[li].refresh_token) != null) {
+            li += 1;
+            continue;
+        }
+        const take_keychain = if (ki >= keychain.entries.items.len)
+            false
+        else if (li >= legacy.entries.items.len)
+            true
+        else
+            keychain.entries.items[ki].saved_at_ms <= legacy.entries.items[li].saved_at_ms;
+
+        const entry = if (take_keychain) blk: {
+            const item = keychain.entries.items[ki];
+            ki += 1;
+            break :blk item;
+        } else blk: {
+            const item = legacy.entries.items[li];
+            li += 1;
+            break :blk item;
+        };
+        if (merged.find(entry.refresh_token) != null) continue;
+        var copy = try entry.clone(alloc);
+        errdefer copy.deinit(alloc);
+        try merged.entries.append(alloc, copy);
+    }
+    while (merged.entries.items.len > max_entries) {
+        debug_trace.logf("auth", "kept sign-out dropped reason=limit source={t} limit={d}", .{ source, max_entries });
+        merged.dropOldest(alloc);
+    }
+    keychain.deinit(alloc);
+    keychain.* = merged;
+}
 
 /// A source's record, read and written under its lock.
 const Mutation = struct {
@@ -520,6 +690,10 @@ const Mutation = struct {
     stamp_ms: i64,
     /// Set by `load` when it dropped a record it could not read.
     dropped_unreadable: bool = false,
+    /// Set by `load` when a plaintext record exists on disk while this source
+    /// uses the Keychain, so `save` verifies the Keychain write and removes the
+    /// plaintext file afterward.
+    legacy_file_present: bool = false,
 
     fn begin(place: Place, open: Open) !?Mutation {
         var fx_dir = (try place.openProfile(open)) orelse return null;
@@ -545,8 +719,22 @@ const Mutation = struct {
     /// dropped sign-out; a record that cannot be read now returns the error,
     /// so nothing overwrites it.
     fn load(self: *Mutation, alloc: Allocator) !List {
-        const bytes = (self.readRecord(alloc) catch |err| switch (err) {
-            error.InsecureKeptSignOuts, error.StreamTooLong => return self.dropUnreadable(err),
+        if (self.place.keychain) |keychain| {
+            var list = try self.loadKeychainList(alloc, keychain);
+            errdefer list.deinit(alloc);
+            var legacy = (try self.loadLegacyFileList(alloc)) orelse return list;
+            defer legacy.deinit(alloc);
+            self.legacy_file_present = true;
+            try mergeLegacyIntoKeychain(alloc, self.place.source, &list, &legacy);
+            return list;
+        }
+        return (try self.loadFileList(alloc)) orelse .{};
+    }
+
+    fn loadKeychainList(self: *Mutation, alloc: Allocator, keychain: KeychainBackend) !List {
+        self.restamp();
+        const bytes = (keychain.load_fn(keychain.context, alloc) catch |err| switch (err) {
+            error.StreamTooLong => return self.dropUnreadable(err),
             else => return err,
         }) orelse return .{};
         defer secret.zeroAndFree(alloc, bytes);
@@ -556,22 +744,41 @@ const Mutation = struct {
         };
     }
 
+    fn loadLegacyFileList(self: *Mutation, alloc: Allocator) !?List {
+        const bytes = (self.readFileRecord(alloc) catch |err| switch (err) {
+            error.InsecureKeptSignOuts, error.StreamTooLong => return self.dropUnreadable(err),
+            else => return err,
+        }) orelse return null;
+        defer secret.zeroAndFree(alloc, bytes);
+        return parse(alloc, bytes) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return self.dropUnreadable(err),
+        };
+    }
+
+    fn loadFileList(self: *Mutation, alloc: Allocator) !?List {
+        return self.loadLegacyFileList(alloc);
+    }
+
     fn dropUnreadable(self: *Mutation, err: anyerror) List {
         debug_trace.logf("auth", "kept sign-outs dropped reason=unreadable source={t} err={s}", .{ self.place.source, @errorName(err) });
         self.dropped_unreadable = true;
         return .{ .dropped = 1 };
     }
 
-    fn readRecord(self: *Mutation, alloc: Allocator) !?[]u8 {
-        if (self.place.keychain) |keychain| {
-            self.restamp();
-            return keychain.load_fn(keychain.context, alloc);
-        }
+    fn readFileRecord(self: *Mutation, alloc: Allocator) !?[]u8 {
         var current = (try session_presence.openCurrent(self.fx_dir.dir, self.place.source.files().record)) orelse return null;
         defer current.file.close(io_mod.getIo());
         const stat = current.stat;
         if (!io_mod.isSingleLinkRegularFile(stat.kind, stat.nlink) or io_mod.exposesGroupOrOther(stat.permissions)) return error.InsecureKeptSignOuts;
         return try io_mod.readFileToEnd(alloc, &current.file, max_record_bytes + 1);
+    }
+
+    fn verifyKeychainWrite(self: *Mutation, alloc: Allocator, keychain: KeychainBackend, expected: []const u8) !void {
+        self.restamp();
+        const persisted = (try keychain.load_fn(keychain.context, alloc)) orelse return error.KeptSignOutsKeychainWriteMismatch;
+        defer secret.zeroAndFree(alloc, persisted);
+        if (!std.mem.eql(u8, expected, persisted)) return error.KeptSignOutsKeychainWriteMismatch;
     }
 
     /// Writes `list`, or removes the record when it keeps nothing and has no
@@ -583,7 +790,14 @@ const Mutation = struct {
         if (self.place.keychain) |keychain| {
             self.restamp();
             try keychain.store_fn(keychain.context, text);
+            if (self.legacy_file_present) {
+                try self.verifyKeychainWrite(alloc, keychain, text);
+            }
             try io_mod.durableReplaceVerified(alloc, &self.fx_dir, self.place.source.files().keychain_marker, "1\n");
+            if (self.legacy_file_present) {
+                try self.deleteFile(self.place.source.files().record);
+                self.legacy_file_present = false;
+            }
             return;
         }
         try io_mod.durableReplaceVerified(alloc, &self.fx_dir, self.place.source.files().record, text);
@@ -593,7 +807,12 @@ const Mutation = struct {
         if (self.place.keychain) |keychain| {
             self.restamp();
             try keychain.delete_fn(keychain.context, alloc);
-            return self.deleteFile(self.place.source.files().keychain_marker);
+            try self.deleteFile(self.place.source.files().keychain_marker);
+            if (self.legacy_file_present) {
+                try self.deleteFile(self.place.source.files().record);
+                self.legacy_file_present = false;
+            }
+            return;
         }
         try self.deleteFile(self.place.source.files().record);
     }
@@ -615,7 +834,8 @@ const Mutation = struct {
 /// the store is there (`mcp_host/credentials.zig`). `home` is borrowed.
 pub fn mcpPlace(home: []const u8, keychain: bool) Place {
     if (comptime host_target.is_wasm) return .{ .source = .mcp, .home = home };
-    return .{ .source = .mcp, .home = home, .keychain = if (keychain) mcp_keychain_backend else null };
+    const use_keychain = keychain and native_keychain.mayUseKeychain();
+    return .{ .source = .mcp, .home = home, .keychain = if (use_keychain) mcp_keychain_backend else null };
 }
 
 /// Whether MCP logins may have sign-outs kept under `home`, in the Keychain
@@ -703,27 +923,35 @@ pub fn forgetIn(alloc: Allocator, place: Place, refresh_token: []const u8) void 
     };
 }
 
-/// Puts back `count` dropped sign-outs that a retry took from the record but
-/// nobody told the person about, such as when the TUI quit first, so the next
-/// retry tells them.
-pub fn restoreDropped(alloc: Allocator, source: Source, count: u32) void {
-    restoreDroppedIn(alloc, .of(source), count);
+/// Whether the person was told of the dropped sign-outs a retry reported.
+pub const DroppedEnd = enum { told, not_told };
+
+/// Ends the hold that `outcome`'s retry took on the dropped count it
+/// reported. Told takes that count out of the record; not told, such as
+/// when the terminal hung up or the TUI quit first, leaves it for the next
+/// retry, in this fx too. An fx that dies first ends nothing, and its hold
+/// ends with it (`tests/tla/auth/KeptDropped.tla` `NeverLost`). Without a
+/// dropped count, it reads nothing.
+pub fn endDropped(alloc: Allocator, source: Source, outcome: RetryOutcome, end: DroppedEnd) void {
+    endDroppedIn(alloc, .of(source), outcome, end);
 }
 
-/// `restoreDropped`, at `place`.
-pub fn restoreDroppedIn(alloc: Allocator, place: Place, count: u32) void {
-    if (count == 0) return;
-    restoreDroppedAt(alloc, place, count) catch |err| {
-        debug_trace.logf("auth", "dropped kept sign-outs not put back source={t} count={d} err={s}", .{ place.source, count, @errorName(err) });
+/// `endDropped`, at `place`.
+pub fn endDroppedIn(alloc: Allocator, place: Place, outcome: RetryOutcome, end: DroppedEnd) void {
+    const lease = outcome.dropped_lease orelse return;
+    endDroppedAt(alloc, place, lease, end) catch |err| {
+        // The hold stays until this fx exits or its lease ends; then the
+        // next retry tells the count, once more if it was told.
+        debug_trace.logf("auth", "dropped kept sign-outs hold not ended source={t} count={d} end={t} err={s}", .{ place.source, outcome.dropped, end, @errorName(err) });
     };
 }
 
-fn restoreDroppedAt(alloc: Allocator, place: Place, count: u32) !void {
-    var mutation = (try Mutation.begin(place, .create)) orelse return error.KeptSignOutsUnavailable;
+fn endDroppedAt(alloc: Allocator, place: Place, lease: Lease, end: DroppedEnd) !void {
+    var mutation = (try Mutation.begin(place, .existing)) orelse return;
     defer mutation.deinit();
     var list = try mutation.load(alloc);
     defer list.deinit(alloc);
-    list.dropped +|= count;
+    if (!list.endTelling(lease, end) and !mutation.dropped_unreadable and !mutation.legacy_file_present) return;
     try mutation.save(alloc, &list);
 }
 
@@ -732,7 +960,7 @@ fn forgetAt(alloc: Allocator, place: Place, refresh_token: []const u8) !void {
     defer mutation.deinit();
     var list = try mutation.load(alloc);
     defer list.deinit(alloc);
-    if (!list.remove(alloc, refresh_token) and !mutation.dropped_unreadable) return;
+    if (!list.remove(alloc, refresh_token) and !mutation.dropped_unreadable and !mutation.legacy_file_present) return;
     try mutation.save(alloc, &list);
 }
 
@@ -763,10 +991,13 @@ pub const RetryOutcome = struct {
     revoked: usize = 0,
     /// A revocation failed; it and the ones after it stay kept.
     failed: bool = false,
-    /// Sign-outs dropped before fx could revoke them since a retry last
-    /// reported them (`List.dropped`). The caller tells the person, with
-    /// `DroppedNotice`.
+    /// Sign-outs dropped before fx could revoke them that nobody told the
+    /// person of yet (`List.dropped`). The caller tells the person, with
+    /// `DroppedNotice`, then ends this retry's hold on them with
+    /// `endDropped`.
     dropped: u32 = 0,
+    /// This retry's lease on `dropped` in the record; null when it holds none.
+    dropped_lease: ?Lease = null,
 };
 
 /// What fx tells the person about kept sign-outs it dropped before it could
@@ -796,9 +1027,10 @@ pub const DroppedNotice = struct {
 /// still go. It gives back the lease on the ones a failure leaves kept, so
 /// the next retry, also in this fx, sends them again, such as the one
 /// `fx login` runs once it signed in. Runs `before` once, before the first
-/// request. Reports, once,
-/// how many sign-outs were dropped unrevoked since the last retry; a retry
-/// that fails before it saves the record leaves that count for the next one.
+/// request. Reports how many sign-outs were dropped unrevoked that nobody
+/// told the person of, and holds that count in the record until the caller
+/// ends the hold (`endDropped`); a retry at the same time reports none of
+/// it. A retry that fails before it saves the record reports none.
 pub fn retry(alloc: Allocator, source: Source, revoker: Revoker, before: ?oauth.BeforeRevocation) RetryOutcome {
     return retryIn(alloc, .of(source), revoker, before);
 }
@@ -825,21 +1057,22 @@ fn retryAt(alloc: Allocator, place: Place, now_ms: i64, revoker: Revoker, before
         for (list.entries.items) |*entry| {
             if (entry.beingSent(alloc, now_ms)) continue;
             entry.lease = lease;
-            try claimed.entries.append(alloc, try entry.clone(alloc));
+            // A copy the list could not take holds the tokens, so it is wiped
+            // and freed here (R4.8).
+            var copy = try entry.clone(alloc);
+            errdefer copy.deinit(alloc);
+            try claimed.entries.append(alloc, copy);
             changed = true;
         }
-        // The dropped count moves to this retry, which reports it. Until the
-        // save succeeds, the record still holds it for the next retry.
-        claimed.dropped = list.dropped;
-        list.dropped = 0;
-        if (changed or claimed.dropped != 0) try mutation.save(alloc, &list);
+        // The dropped count stays in the record, held for this retry, so an
+        // fx that dies before its caller tells it leaves it for the next one.
+        claimed.dropped = list.claimDropped(alloc, lease, now_ms);
+        if (changed or claimed.dropped != 0 or mutation.legacy_file_present) try mutation.save(alloc, &list);
         break :blk claimed;
     };
     defer kept.deinit(alloc);
 
-    // From here on the record no longer holds the dropped count, so every
-    // return carries it.
-    var outcome: RetryOutcome = .{ .dropped = kept.dropped };
+    var outcome: RetryOutcome = .{ .dropped = kept.dropped, .dropped_lease = if (kept.dropped != 0) lease else null };
     if (kept.entries.items.len == 0) return outcome;
     if (before) |notice| notice.run(notice.context);
     // The servers that failed this retry, by `server_url`: each one is likely
@@ -917,7 +1150,7 @@ fn releaseLeaseAt(alloc: Allocator, place: Place, lease: Lease, released: Releas
         entry.lease = null;
         changed = true;
     }
-    if (!changed and !mutation.dropped_unreadable) return;
+    if (!changed and !mutation.dropped_unreadable and !mutation.legacy_file_present) return;
     try mutation.save(alloc, &list);
 }
 
@@ -1055,6 +1288,47 @@ test "a kept sign-out is a private record that a confirmed retry removes" {
     try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, "chatgpt-revocations.json"));
 }
 
+test "a retry that runs out of memory at any allocation leaks no copy of a kept sign-out and wipes each one it gives back" {
+    // Safe build modes overwrite every block `free` gives back, so the scan
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const refresh_mark = "SECRET_MARK_REFRESH";
+    const secret_mark = "SECRET_MARK_CLIENT";
+    var long_token: [3000]u8 = @splat('r');
+    @memcpy(long_token[0..refresh_mark.len], refresh_mark);
+    const tokens: Tokens = .{
+        .refresh_token = &long_token,
+        .token_type_hint = "refresh_token",
+        .revocation_endpoint = "https://auth.example.com/revoke",
+        .client_id = "cid",
+        .client_secret = secret_mark ++ "-client-secret",
+        .client_auth = "client_secret_post",
+        .server_url = "https://mcp.example.com/mcp",
+    };
+    for ([_][]const u8{ refresh_mark, secret_mark }) |mark| {
+        errdefer std.debug.print("needle: {s}\n", .{mark});
+        // Each run refuses one allocation, the `fail_index`th, until a run asks
+        // for fewer. The testing allocator's leak check names any copy left
+        // over, and the scan any block given back with the mark still in it.
+        var scan: testing_allocator.ReleaseScan = .{ .needle = mark };
+        var fail_index: usize = 0;
+        while (true) : (fail_index += 1) {
+            var tmp = testing.tmpDir(.{ .iterate = true });
+            defer tmp.cleanup();
+            const place = testPlace(&tmp, .mcp);
+            try keepAt(testing.allocator, place, tokens, 1, null);
+            var fake: FakeRevoker = .{};
+            defer fake.deinit();
+            var once: testing_allocator.OneShotFailure = .{ .child = scan.allocator(), .fail_index = fail_index };
+            // The run fails at the refused allocation; only the checks after it matter.
+            _ = retryAt(once.allocator(), place, 2, fake.revoker(), null) catch {};
+            if (!once.induced) break;
+        }
+        try testing.expect(fail_index > 0);
+        try scan.expectWiped();
+    }
+}
+
 test "a refused retry keeps the sign-out and the ones after it" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1186,6 +1460,7 @@ test "a sign-out dropped past the limit is reported dropped by the next retry, o
     const first = try retryAt(testing.allocator, place, 100, fake.revoker(), null);
     try testing.expectEqual(@as(u32, 1), first.dropped);
     try testing.expect(first.failed);
+    endDroppedIn(testing.allocator, place, first, .told);
     const second = try retryAt(testing.allocator, place, 101, fake.revoker(), null);
     try testing.expectEqual(@as(u32, 0), second.dropped);
     const kept = try keptTokens(testing.allocator, place);
@@ -1203,6 +1478,9 @@ test "a record fx cannot read is reported as one dropped sign-out, once" {
     const first = try retryAt(testing.allocator, place, 1, fake.revoker(), null);
     try testing.expectEqual(@as(u32, 1), first.dropped);
     try testing.expectEqual(@as(usize, 0), fake.sent.items.len);
+    // The count of one stays in a record of its own until the person is told.
+    try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, "chatgpt-revocations.json"));
+    endDroppedIn(testing.allocator, place, first, .told);
     try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, "chatgpt-revocations.json"));
     const second = try retryAt(testing.allocator, place, 2, fake.revoker(), null);
     try testing.expectEqual(@as(u32, 0), second.dropped);
@@ -1215,17 +1493,28 @@ test "a record fx cannot read is reported as one dropped sign-out, once" {
     try testing.expectEqual(@as(usize, 1), third.revoked);
 }
 
-test "a record that holds only a dropped count stays until a retry reports it" {
+/// Saves a record at `place` that keeps no sign-out, only `dropped` and the
+/// hold `telling` on it, as an earlier fx left it.
+fn saveDropped(place: Place, dropped: u32, telling: ?Telling) !void {
+    var mutation = (try Mutation.begin(place, .create)).?;
+    defer mutation.deinit();
+    var list: List = .{ .dropped = dropped, .telling = telling };
+    defer list.deinit(testing.allocator);
+    try mutation.save(testing.allocator, &list);
+}
+
+/// The record at `place` as it reads now. The caller frees it with `deinit`.
+fn loadList(place: Place) !List {
+    var mutation = (try Mutation.begin(place, .existing)).?;
+    defer mutation.deinit();
+    return mutation.load(testing.allocator);
+}
+
+test "a record that holds only a dropped count stays until the person is told" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const place = testPlace(&tmp, .grok);
-    {
-        var mutation = (try Mutation.begin(place, .create)).?;
-        defer mutation.deinit();
-        var list: List = .{ .dropped = 2 };
-        defer list.deinit(testing.allocator);
-        try mutation.save(testing.allocator, &list);
-    }
+    try saveDropped(place, 2, null);
     try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, "grok-revocations.json"));
     // Forgetting a sign-out that is not kept leaves the count.
     try forgetAt(testing.allocator, place, "absent");
@@ -1235,6 +1524,9 @@ test "a record that holds only a dropped count stays until a retry reports it" {
     defer fake.deinit();
     const outcome = try retryAt(testing.allocator, place, 1, fake.revoker(), null);
     try testing.expectEqual(@as(u32, 2), outcome.dropped);
+    // The retry reported it, but fx could still die before it tells.
+    try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, "grok-revocations.json"));
+    endDroppedIn(testing.allocator, place, outcome, .told);
     try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, "grok-revocations.json"));
 }
 
@@ -1308,23 +1600,147 @@ test "the dropped notice says how many, and whose when it names a provider" {
     );
 }
 
-test "dropped sign-outs put back after a retry took them are told by the next retry" {
+test "dropped sign-outs nobody was told of are told by the next retry, in this fx too" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const place = testPlace(&tmp, .codex);
     var fake: FakeRevoker = .{};
     defer fake.deinit();
-    // With no record, the count gets one of its own.
-    restoreDroppedIn(testing.allocator, place, 2);
-    try testing.expect(try place.recordExists());
-    try testing.expectEqual(@as(u32, 2), (try retryAt(testing.allocator, place, 0, fake.revoker(), null)).dropped);
+    try saveDropped(place, 2, null);
+    const missed = try retryAt(testing.allocator, place, 0, fake.revoker(), null);
+    try testing.expectEqual(@as(u32, 2), missed.dropped);
+    endDroppedIn(testing.allocator, place, missed, .not_told);
+    const told = try retryAt(testing.allocator, place, 0, fake.revoker(), null);
+    try testing.expectEqual(@as(u32, 2), told.dropped);
+    endDroppedIn(testing.allocator, place, told, .told);
     try testing.expectEqual(@as(u32, 0), (try retryAt(testing.allocator, place, 0, fake.revoker(), null)).dropped);
-    // Next to a kept sign-out, the count joins it and the sign-out is still sent.
+    try testing.expect(!try place.recordExists());
+
+    // Next to a kept sign-out, the count stays while the sign-out is sent.
     try keepAt(testing.allocator, place, .{ .refresh_token = "kept-refresh" }, 0, null);
-    restoreDroppedIn(testing.allocator, place, 1);
+    {
+        var list = try loadList(place);
+        defer list.deinit(testing.allocator);
+        list.dropped = 1;
+        var mutation = (try Mutation.begin(place, .existing)).?;
+        defer mutation.deinit();
+        try mutation.save(testing.allocator, &list);
+    }
     const outcome = try retryAt(testing.allocator, place, 0, fake.revoker(), null);
     try testing.expectEqual(@as(u32, 1), outcome.dropped);
     try testing.expectEqual(@as(usize, 1), outcome.revoked);
+    try testing.expect(try place.recordExists());
+    endDroppedIn(testing.allocator, place, outcome, .told);
+    try testing.expect(!try place.recordExists());
+}
+
+test "a dropped count whose fx died before it told it is told by the next retry" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const place = testPlace(&tmp, .mcp);
+    var fake: FakeRevoker = .{};
+    defer fake.deinit();
+    // No process has this ID: its fx was killed, such as by a closed
+    // window's SIGHUP, while its retry still sent the sign-outs.
+    const gone: i64 = std.math.maxInt(i32);
+    try saveDropped(place, 3, .{ .count = 3, .lease = .{ .pid = gone, .until_ms = 50_000 } });
+    const outcome = try retryAt(testing.allocator, place, 1_000, fake.revoker(), null);
+    try testing.expectEqual(@as(u32, 3), outcome.dropped);
+    endDroppedIn(testing.allocator, place, outcome, .told);
+    try testing.expect(!try place.recordExists());
+}
+
+test "a retry leaves the dropped count to a live fx that tells it until its lease ends" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const place = testPlace(&tmp, .grok);
+    var fake: FakeRevoker = .{};
+    defer fake.deinit();
+    try saveDropped(place, 2, null);
+    const first = try retryAt(testing.allocator, place, 1_000, fake.revoker(), null);
+    try testing.expectEqual(@as(u32, 2), first.dropped);
+    // Another retry at the same time, in this fx or another, tells nothing.
+    const meanwhile = try retryAt(testing.allocator, place, 1_001, fake.revoker(), null);
+    try testing.expectEqual(@as(u32, 0), meanwhile.dropped);
+    try testing.expectEqual(@as(?Lease, null), meanwhile.dropped_lease);
+    // Once the first one's lease ends, a retry takes the count again and tells it too.
+    const late = try retryAt(testing.allocator, place, first.dropped_lease.?.until_ms, fake.revoker(), null);
+    try testing.expectEqual(@as(u32, 2), late.dropped);
+    // The first one's end leaves alone the hold the late one took.
+    endDroppedIn(testing.allocator, place, first, .told);
+    {
+        var list = try loadList(place);
+        defer list.deinit(testing.allocator);
+        try testing.expectEqual(@as(u32, 2), list.dropped);
+        try testing.expectEqual(late.dropped_lease.?, list.telling.?.lease);
+    }
+    endDroppedIn(testing.allocator, place, late, .told);
+    try testing.expect(!try place.recordExists());
+}
+
+test "a told end takes out only what its retry held, so a drop meanwhile is told next" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const place = testPlace(&tmp, .codex);
+    var fake: FakeRevoker = .{};
+    defer fake.deinit();
+    try keepNumbered(place, max_entries + 1);
+    const outcome = try retryAt(testing.allocator, place, 100, fake.revoker(), null);
+    try testing.expectEqual(@as(u32, 1), outcome.dropped);
+    // Another fx keeps one more than the limit while this one tells.
+    try keepNumbered(place, max_entries + 1);
+    endDroppedIn(testing.allocator, place, outcome, .told);
+    var list = try loadList(place);
+    defer list.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 1), list.dropped);
+    try testing.expectEqual(@as(?Telling, null), list.telling);
+}
+
+test "a retry with nothing dropped holds nothing" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const place = testPlace(&tmp, .codex);
+    var fake: FakeRevoker = .{ .refuse = &.{"kept"} };
+    defer fake.deinit();
+    try keepAt(testing.allocator, place, .{ .refresh_token = "kept" }, 0, null);
+    const outcome = try retryAt(testing.allocator, place, 1, fake.revoker(), null);
+    try testing.expectEqual(@as(u32, 0), outcome.dropped);
+    try testing.expectEqual(@as(?Lease, null), outcome.dropped_lease);
+    var list = try loadList(place);
+    defer list.deinit(testing.allocator);
+    try testing.expectEqual(@as(?Telling, null), list.telling);
+}
+
+test "a hold on the dropped count reads back, older records read with none, and a hold past the count holds all of it" {
+    const alloc = testing.allocator;
+    var held: List = .{ .dropped = 3, .telling = .{ .count = 2, .lease = .{ .pid = 7, .until_ms = 9 } } };
+    const text = try stringify(alloc, held);
+    defer secret.zeroAndFree(alloc, text);
+    try testing.expectEqualStrings("{\"version\":1,\"entries\":[],\"dropped\":3,\"telling\":2,\"teller_pid\":7,\"telling_until_ms\":9}\n", text);
+    var again = try parse(alloc, text);
+    defer again.deinit(alloc);
+    try testing.expectEqual(held.telling, again.telling);
+    held.deinit(alloc);
+
+    // An older fx wrote no hold, or rewrote the record and left it out.
+    var older = try parse(alloc, "{\"version\":1,\"entries\":[],\"dropped\":3}");
+    defer older.deinit(alloc);
+    try testing.expectEqual(@as(?Telling, null), older.telling);
+    var no_pid = try parse(alloc, "{\"version\":1,\"entries\":[],\"dropped\":3,\"telling\":2}");
+    defer no_pid.deinit(alloc);
+    try testing.expectEqual(@as(?Telling, null), no_pid.telling);
+    var past = try parse(alloc, "{\"version\":1,\"entries\":[],\"dropped\":1,\"telling\":5,\"teller_pid\":7,\"telling_until_ms\":9}");
+    defer past.deinit(alloc);
+    try testing.expectEqual(@as(u32, 1), past.telling.?.count);
+    var nothing = try parse(alloc, "{\"version\":1,\"entries\":[],\"telling\":5,\"teller_pid\":7,\"telling_until_ms\":9}");
+    defer nothing.deinit(alloc);
+    try testing.expectEqual(@as(?Telling, null), nothing.telling);
+
+    for ([_][]const u8{ "-1", "4294967296", "1.5", "\"2\"" }) |bad| {
+        var buffer: [96]u8 = undefined;
+        const record = try std.mem.print(&buffer, "{{\"version\":1,\"entries\":[],\"dropped\":3,\"telling\":{s},\"teller_pid\":7}}", .{bad});
+        try testing.expectError(error.InvalidKeptSignOuts, parse(alloc, record));
+    }
 }
 
 test "an empty, cut off, other-version, oversized, or shared record is dropped and replaced" {
@@ -1354,8 +1770,12 @@ test "an empty, cut off, other-version, oversized, or shared record is dropped a
     try writeRecord(&tmp, "chatgpt-revocations.json", big, 0o600);
     var fake: FakeRevoker = .{};
     defer fake.deinit();
-    _ = try retryAt(testing.allocator, testPlace(&tmp, .codex), 1, fake.revoker(), null);
+    const outcome = try retryAt(testing.allocator, testPlace(&tmp, .codex), 1, fake.revoker(), null);
     try testing.expectEqual(@as(usize, 0), fake.sent.items.len);
+    try testing.expectEqual(@as(u32, 1), outcome.dropped);
+    // Only the count of one stays, until the person is told.
+    try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, "chatgpt-revocations.json"));
+    endDroppedIn(testing.allocator, testPlace(&tmp, .codex), outcome, .told);
     try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, "chatgpt-revocations.json"));
 }
 
@@ -1460,6 +1880,260 @@ test "an MCP Keychain record has its own marker, apart from the fx login's" {
     defer fake.deinit();
     _ = try retryAt(testing.allocator, testPlace(&tmp, .fx_login), 2, fake.revoker(), null);
     try testing.expectEqual(@as(usize, 0), fake.sent.items.len);
+}
+
+test "pending revocation backend selection uses profile file when FX_DISABLE_KEYCHAIN is on" {
+    try testing.expect(Place.selectUsesKeychain(.fx_login, .macos, null));
+    try testing.expect(Place.selectUsesKeychain(.fx_login, .macos, "0"));
+    try testing.expect(!Place.selectUsesKeychain(.fx_login, .macos, "1"));
+    try testing.expect(!Place.selectUsesKeychain(.fx_login, .macos, "true"));
+    try testing.expect(!Place.selectUsesKeychain(.fx_login, .linux, null));
+    try testing.expect(!Place.selectUsesKeychain(.codex, .macos, null));
+
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    try testing.expect(mcpPlace("/Users/example", true).keychain == null);
+}
+
+test "google kept sign-outs select Keychain on macOS with switch off and profile file with switch on" {
+    try testing.expect(Place.selectUsesKeychain(.google, .macos, null));
+    try testing.expect(Place.selectUsesKeychain(.google, .macos, "0"));
+    try testing.expect(!Place.selectUsesKeychain(.google, .macos, "1"));
+    try testing.expect(!Place.selectUsesKeychain(.google, .macos, "true"));
+    try testing.expect(!Place.selectUsesKeychain(.google, .linux, null));
+    try testing.expectEqualStrings("google-revocations.keychain", Source.google.files().keychain_marker);
+
+    const kc = Place.ofWithLoginInKeychain(.google, true);
+    try testing.expect(kc.keychain != null);
+    try testing.expectEqual(google_keychain_backend.load_fn, kc.keychain.?.load_fn);
+    try testing.expectEqual(google_keychain_backend.store_fn, kc.keychain.?.store_fn);
+    try testing.expectEqual(google_keychain_backend.delete_fn, kc.keychain.?.delete_fn);
+    try testing.expect(Place.ofWithLoginInKeychain(.google, false).keychain == null);
+    try testing.expect(Place.ofWithLoginInKeychain(.codex, true).keychain == null);
+    try testing.expect(Place.ofWithLoginInKeychain(.grok, true).keychain == null);
+}
+
+fn expectNoTokenInDir(dir: std.Io.Dir, needle: []const u8) !void {
+    var iter = dir.iterate();
+    while (try iter.next(io_mod.getIo())) |entry| {
+        if (entry.kind == .directory) {
+            var child = try dir.openDir(io_mod.getIo(), entry.name, .{ .iterate = true, .follow_symlinks = false });
+            defer child.close(io_mod.getIo());
+            try expectNoTokenInDir(child, needle);
+            continue;
+        }
+        if (entry.kind != .file) continue;
+        const data = try dir.readFileAlloc(io_mod.getIo(), entry.name, testing.allocator, .limited(1024 * 1024));
+        defer testing.allocator.free(data);
+        try testing.expect(std.mem.find(u8, data, needle) == null);
+    }
+}
+
+test "google kept sign-outs migrate plaintext google-revocations.json into Keychain without losing entries" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const file_place = testPlace(&tmp, .google);
+    try keepAt(testing.allocator, file_place, .{ .refresh_token = "1//fxsentinel-k8-legacy-a" }, 10, null);
+    try keepAt(testing.allocator, file_place, .{ .refresh_token = "1//fxsentinel-k8-legacy-b" }, 20, null);
+    try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, "google-revocations.json"));
+
+    var keychain: MemoryKeychain = .{};
+    defer keychain.deinit();
+    const kc_place: Place = .{ .source = .google, .keychain = keychain.backend(), .parent = tmp.dir };
+
+    // A retry whose provider refuses still migrates the plaintext record into the Keychain.
+    var fake: FakeRevoker = .{ .refuse = &.{"1//fxsentinel-k8-legacy-a"} };
+    defer fake.deinit();
+    const outcome = try retryAt(testing.allocator, kc_place, 30, fake.revoker(), null);
+    try testing.expect(outcome.failed);
+    try testing.expectEqual(@as(usize, 0), outcome.revoked);
+    try testing.expect(keychain.value != null);
+    try testing.expect(std.mem.find(u8, keychain.value.?, "1//fxsentinel-k8-legacy-a") != null);
+    try testing.expect(std.mem.find(u8, keychain.value.?, "1//fxsentinel-k8-legacy-b") != null);
+    try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, "google-revocations.keychain"));
+    try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, "google-revocations.json"));
+    // Leak sweep: no refresh token remains in any file under temp HOME after migration.
+    try expectNoTokenInDir(tmp.dir, "fxsentinel-k8-legacy-");
+}
+
+test "google migration keeps every entry across crashes at each step and removes plaintext only after verified write" {
+    const legacy_a = "1//fxsentinel-k8-crash-a";
+    const legacy_b = "1//fxsentinel-k8-crash-b";
+    const kc_c = "1//fxsentinel-k8-crash-c";
+
+    // Step 1: Keychain write fails -> plaintext file stays intact, no marker written.
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const file_place = testPlace(&tmp, .google);
+        try keepAt(testing.allocator, file_place, .{ .refresh_token = legacy_a }, 10, null);
+        try keepAt(testing.allocator, file_place, .{ .refresh_token = legacy_b }, 20, null);
+
+        var keychain: MemoryKeychain = .{ .fail_store = true };
+        defer keychain.deinit();
+        const kc_place: Place = .{ .source = .google, .keychain = keychain.backend(), .parent = tmp.dir };
+        try testing.expectError(error.KeychainWriteFailed, keepAt(testing.allocator, kc_place, .{ .refresh_token = kc_c }, 30, null));
+        try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, "google-revocations.json"));
+        try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, "google-revocations.keychain"));
+        try expectKept(file_place, &.{ legacy_a, legacy_b });
+    }
+
+    // Step 2: Keychain read-back verification mismatches -> plaintext stays intact, no marker written.
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const file_place = testPlace(&tmp, .google);
+        try keepAt(testing.allocator, file_place, .{ .refresh_token = legacy_a }, 10, null);
+
+        var keychain: MemoryKeychain = .{ .corrupt_readback = true };
+        defer keychain.deinit();
+        const kc_place: Place = .{ .source = .google, .keychain = keychain.backend(), .parent = tmp.dir };
+        try testing.expectError(error.KeptSignOutsKeychainWriteMismatch, keepAt(testing.allocator, kc_place, .{ .refresh_token = legacy_b }, 20, null));
+        try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, "google-revocations.json"));
+        try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, "google-revocations.keychain"));
+        try expectKept(file_place, &.{legacy_a});
+    }
+
+    // Step 3: Kill after verified Keychain write and before marker write -> next run merges
+    // idempotently without losing entries or double-counting drops, writes marker, deletes plaintext.
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try writeRecord(
+            &tmp,
+            "google-revocations.json",
+            "{\"version\":1,\"entries\":[{\"saved_at_ms\":10,\"refresh_token\":\"" ++ legacy_a ++ "\"},{\"saved_at_ms\":20,\"refresh_token\":\"" ++ legacy_b ++ "\"}],\"dropped\":2}\n",
+            0o600,
+        );
+        var keychain: MemoryKeychain = .{};
+        defer keychain.deinit();
+        // Simulate state right after verified Keychain store, before marker and before plaintext delete.
+        keychain.value = try testing.allocator.dupe(
+            u8,
+            "{\"version\":1,\"entries\":[{\"saved_at_ms\":10,\"refresh_token\":\"" ++ legacy_a ++ "\"},{\"saved_at_ms\":20,\"refresh_token\":\"" ++ legacy_b ++ "\"},{\"saved_at_ms\":30,\"refresh_token\":\"" ++ kc_c ++ "\"}],\"dropped\":2}\n",
+        );
+        const kc_place: Place = .{ .source = .google, .keychain = keychain.backend(), .parent = tmp.dir };
+
+        var fake: FakeRevoker = .{ .refuse = &.{legacy_a} };
+        defer fake.deinit();
+        const outcome = try retryAt(testing.allocator, kc_place, 40, fake.revoker(), null);
+        try testing.expect(outcome.failed);
+        try testing.expectEqual(@as(u32, 2), outcome.dropped);
+        try expectKept(kc_place, &.{ legacy_a, legacy_b, kc_c });
+        try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, "google-revocations.keychain"));
+        try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, "google-revocations.json"));
+        try expectNoTokenInDir(tmp.dir, "fxsentinel-k8-crash-");
+    }
+
+    // Step 4: Kill after marker write and before plaintext delete -> next run merges idempotently
+    // and deletes plaintext, keeping every entry in oldest-first order.
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const file_place = testPlace(&tmp, .google);
+        try keepAt(testing.allocator, file_place, .{ .refresh_token = legacy_a }, 10, null);
+        try writeRecord(&tmp, "google-revocations.keychain", "1\n", 0o600);
+
+        var keychain: MemoryKeychain = .{};
+        defer keychain.deinit();
+        keychain.value = try testing.allocator.dupe(
+            u8,
+            "{\"version\":1,\"entries\":[{\"saved_at_ms\":25,\"refresh_token\":\"" ++ kc_c ++ "\"}]}\n",
+        );
+        const kc_place: Place = .{ .source = .google, .keychain = keychain.backend(), .parent = tmp.dir };
+
+        var fake: FakeRevoker = .{ .refuse = &.{legacy_a} };
+        defer fake.deinit();
+        const outcome = try retryAt(testing.allocator, kc_place, 30, fake.revoker(), null);
+        try testing.expect(outcome.failed);
+        try expectKept(kc_place, &.{ legacy_a, kc_c });
+        try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, "google-revocations.keychain"));
+        try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, "google-revocations.json"));
+        try expectNoTokenInDir(tmp.dir, "fxsentinel-k8-crash-");
+    }
+
+    // Step 5: Legacy entries all expired on retry -> clear removes Keychain, marker, and plaintext.
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const file_place = testPlace(&tmp, .google);
+        try keepAt(testing.allocator, file_place, .{ .refresh_token = legacy_a }, 10, null);
+
+        var keychain: MemoryKeychain = .{};
+        defer keychain.deinit();
+        const kc_place: Place = .{ .source = .google, .keychain = keychain.backend(), .parent = tmp.dir };
+
+        var fake: FakeRevoker = .{};
+        defer fake.deinit();
+        const outcome = try retryAt(testing.allocator, kc_place, 10 + max_age_ms + 1, fake.revoker(), null);
+        try testing.expectEqual(@as(usize, 0), outcome.revoked);
+        try testing.expect(!outcome.failed);
+        try testing.expect(keychain.value == null);
+        try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, "google-revocations.keychain"));
+        try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, "google-revocations.json"));
+        try expectNoTokenInDir(tmp.dir, "fxsentinel-k8-crash-");
+    }
+}
+
+test "google kept sign-out on Keychain writes zero tokens to temp HOME and wipes migrated heap buffers" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const sentinel = "1//fxsentinel-k8-leak-sweep-secret";
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var keychain: MemoryKeychain = .{};
+    defer keychain.deinit();
+    const kc_place: Place = .{ .source = .google, .keychain = keychain.backend(), .parent = tmp.dir };
+
+    // Fresh keep directly to Keychain: zero token bytes anywhere under temp HOME.
+    try keepAt(testing.allocator, kc_place, .{ .refresh_token = sentinel }, 100, null);
+    try testing.expect(keychain.value != null);
+    try testing.expect(std.mem.find(u8, keychain.value.?, sentinel) != null);
+    try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, "google-revocations.keychain"));
+    try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, "google-revocations.json"));
+    try expectNoTokenInDir(tmp.dir, sentinel);
+
+    // Migrating a 1200-byte plaintext token wipes every heap buffer freed along the way.
+    var tmp_mig = testing.tmpDir(.{ .iterate = true });
+    defer tmp_mig.cleanup();
+    var long: [1200]u8 = @splat('g');
+    const mark = "GOOGLE_MIGRATE_MARK";
+    @memcpy(long[0..mark.len], mark);
+    try keepAt(testing.allocator, testPlace(&tmp_mig, .google), .{ .refresh_token = &long }, 10, null);
+
+    var kc_mig: MemoryKeychain = .{};
+    defer kc_mig.deinit();
+    const mig_place: Place = .{ .source = .google, .keychain = kc_mig.backend(), .parent = tmp_mig.dir };
+    var scan: testing_allocator.ReleaseScan = .{ .needle = mark };
+    try keepAt(scan.allocator(), mig_place, .{ .refresh_token = "1//second-token" }, 20, null);
+    try testing.expectEqual(@as(?u32, null), try recordMode(&tmp_mig, "google-revocations.json"));
+    try expectNoTokenInDir(tmp_mig.dir, mark);
+    try scan.expectWiped();
+}
+
+test "with FX_DISABLE_KEYCHAIN=1 google kept sign-outs stay in google-revocations.json" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const place = Place.of(.google);
+    try testing.expect(place.keychain == null);
+    try keepAt(alloc, place, .{ .refresh_token = "1//fxsentinel-k8-file-mode" }, 10, null);
+    try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, "google-revocations.json"));
+    try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, "google-revocations.keychain"));
+    try expectKept(place, &.{"1//fxsentinel-k8-file-mode"});
 }
 
 test "a sign-out a live fx is sending is left to it until its lease ends" {
@@ -1666,6 +2340,7 @@ const MemoryKeychain = struct {
     value: ?[]u8 = null,
     loads: usize = 0,
     fail_store: bool = false,
+    corrupt_readback: bool = false,
 
     fn backend(self: *MemoryKeychain) KeychainBackend {
         return .{ .context = self, .load_fn = load, .store_fn = store, .delete_fn = delete };
@@ -1679,6 +2354,7 @@ const MemoryKeychain = struct {
         const self: *MemoryKeychain = @ptrCast(@alignCast(context.?));
         self.loads += 1;
         const value = self.value orelse return null;
+        if (self.corrupt_readback and value.len > 1) return try alloc.dupe(u8, value[0 .. value.len - 1]);
         return try alloc.dupe(u8, value);
     }
 
@@ -1858,8 +2534,12 @@ test "keeping and forgetting a sign-out gives back no block that still holds its
     }
 }
 
+/// The most bytes of an input that `fuzzRecord` reads. A saved input past it
+/// reads as empty.
+const kept_sign_outs_buffer_bytes = 4096;
+
 fn fuzzRecord(_: void, smith: *testing.Smith) !void {
-    var buffer: [4096]u8 = undefined;
+    var buffer: [kept_sign_outs_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const alloc = testing.allocator;
     var list = parse(alloc, buffer[0..len]) catch |err| switch (err) {
@@ -1876,6 +2556,8 @@ fn fuzzRecord(_: void, smith: *testing.Smith) !void {
     defer again.deinit(alloc);
     try testing.expectEqual(list.entries.items.len, again.entries.items.len);
     try testing.expectEqual(list.dropped, again.dropped);
+    try testing.expectEqual(list.telling, again.telling);
+    if (list.telling) |held| try testing.expect(held.count != 0 and held.count <= list.dropped);
     for (list.entries.items, again.entries.items) |want, got| {
         try testing.expectEqual(want.saved_at_ms, got.saved_at_ms);
         inline for (field_names) |name| try testing.expectEqualStrings(@field(want, name), @field(got, name));
@@ -1899,12 +2581,14 @@ test "a kept sign-out record parses or is refused on fuzzed bytes, and what pars
             "{\"version\":1,\"entries\":[{\"saved_at_ms\":1,\"refresh_token\":\"r\",\"client_secret\":7}]}",
             "{\"version\":1,\"entries\":[{\"saved_at_ms\":1.5,\"refresh_token\":\"r\"}]}",
             "{\"version\":1,\"entries\":[],\"dropped\":3}",
+            "{\"version\":1,\"entries\":[],\"dropped\":3,\"telling\":2,\"teller_pid\":7,\"telling_until_ms\":9}",
+            "{\"version\":1,\"entries\":[],\"dropped\":1,\"telling\":4294967295,\"teller_pid\":-1,\"telling_until_ms\":-9223372036854775808}",
             "{\"version\":1,\"entries\":[{\"saved_at_ms\":1,\"refresh_token\":\"\\u0000\\ud800\"}]}",
             "[1,2,3]",
         }) ++ @import("fuzz_corpus").kept_sign_outs.*),
     });
 }
 
-test "every saved input of the kept_sign_outs fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").kept_sign_outs);
+test "every saved input of the kept_sign_outs fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").kept_sign_outs, kept_sign_outs_buffer_bytes);
 }

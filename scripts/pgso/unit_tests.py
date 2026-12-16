@@ -15,11 +15,12 @@ import json
 import os
 import pathlib
 import re
+import sys
 from collections.abc import Sequence
 
 from scripts import unit_test_shards
 from scripts.pgso import linux
-from scripts.pgso.model import PgsoError
+from scripts.pgso.model import PgsoError, copy_notes
 from scripts.pgso.pipeline import (
     PROFILE_PREPARATION_PASSES,
     ArtifactSpec,
@@ -33,8 +34,10 @@ from scripts.pgso.pipeline import (
     cleanup_outlined_ir_argv,
     emit_bitcode,
     rewrite_sparse_constants,
+    run_with_zeroext_i16,
+    zeroext_i16_evidence,
 )
-from scripts.pgso.runner import run_checked
+from scripts.pgso.runner import display_line, error_with_notes, run_checked, show
 from scripts.pgso.toolchain import Toolchain
 
 SELECTOR = "unit_tests"
@@ -51,7 +54,14 @@ OPTIMIZE_FLAGS = (
 )
 
 # These passes must run on the unit tests and must not skip the module.
-REQUIRED_PASSES = ("zero-fill-globals", "compact-error-names", "tail-merge-strings", "cold-memops")
+REQUIRED_PASSES = (
+    "zero-fill-globals",
+    "compact-error-names",
+    "tail-merge-strings",
+    "cold-memops",
+    "merge-similar-cold",
+    "compress-cold-rodata",
+)
 
 # This bounds only the run of the prebuilt test binary, which takes about
 # six minutes in CI, so it stays well under CI's limit for compile and run.
@@ -256,6 +266,14 @@ def build_transformed(toolchain: Toolchain, paths: PipelinePaths) -> dict[str, o
     _require_nonempty_file(paths.profile_use_bitcode, "outlined unit test bitcode")
     rewrite_sparse_constants(toolchain, paths)
     passes = {name: require_pass_applied(paths, name) for name in REQUIRED_PASSES}
+    run_with_zeroext_i16(toolchain, paths, lambda staged: _link_transformed(toolchain, staged))
+    zeroext = zeroext_i16_evidence(paths)["fx"]
+    if zeroext is not None:
+        passes["zeroext-i16"] = zeroext
+    return passes
+
+
+def _link_transformed(toolchain: Toolchain, paths: PipelinePaths) -> None:
     run_checked(
         object_argv(toolchain, paths),
         cwd=paths.root,
@@ -277,7 +295,6 @@ def build_transformed(toolchain: Toolchain, paths: PipelinePaths) -> dict[str, o
         raise PgsoError("unit test linker stderr exceeded the capture limit")
     check_link_stderr(link_result.stderr)
     _require_nonempty_file(paths.candidate_binary, "transformed unit test executable")
-    return passes
 
 
 def _run_once(binary: pathlib.Path, repo_root: pathlib.Path, log_path: pathlib.Path) -> dict[str, int]:
@@ -314,17 +331,27 @@ def run_tests(binary: pathlib.Path, repo_root: pathlib.Path, log_path: pathlib.P
     try:
         return {**_run_once(binary, repo_root, log_path), "retried": False}
     except PgsoError as error:
-        first = {"error": str(error), "failed_tests": failed_tests(_logged_stderr(log_path)), "log": str(log_path)}
+        first_error = error
+        first = {"error": error_with_notes(error), "failed_tests": failed_tests(_logged_stderr(log_path)), "log": str(log_path)}
     retry_log = log_path.with_name(f"{log_path.stem}-retry{log_path.suffix}")
     try:
         summary = _run_once(binary, repo_root, retry_log)
     except PgsoError as error:
-        raise PgsoError(
-            f"unit tests failed twice: {first['error']}, failed {first['failed_tests']}; "
+        # Both runs' notes go with the error, which is made from their text.
+        failed_twice = PgsoError(
+            f"unit tests failed twice: {first_error}, failed {first['failed_tests']}; "
             f"retry: {error}, failed {failed_tests(_logged_stderr(retry_log))}; "
             f"logs: {log_path} and {retry_log}"
-        ) from error
-    print(f"::warning title=Unit tests passed only on retry::{', '.join(first['failed_tests']) or first['error']}")
+        )
+        raise copy_notes(error, copy_notes(first_error, failed_twice)) from error
+    # The test names come from the run's stderr and the error from a child,
+    # so both are outside text; display_line() keeps the annotation one line
+    # and starts no "##[" command in it.
+    # The first run's notes follow the test names, or its error when no name
+    # was read, so a note such as a log that stayed is not lost.
+    names = ", ".join(first["failed_tests"])
+    detail = "\n".join([names, *getattr(first_error, "__notes__", ())]) if names else first["error"]
+    show(sys.stdout, f"::warning title=Unit tests passed only on retry::{display_line(detail)}\n")
     return {**summary, "retried": True, "first_attempt": first}
 
 

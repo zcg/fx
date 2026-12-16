@@ -10,6 +10,7 @@ const file_mutation_contract = @import("file_mutation_contract.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const url_reader = @import("../shared/url_reader.zig");
 const shared_theme = @import("../shared/theme.zig");
 const tool_args = @import("tool_args.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
@@ -18,6 +19,7 @@ const terminal_contracts = @import("../terminal/contracts.zig");
 const terminal_client_runtime = @import("../terminal/client.zig");
 const terminal_ui_projection = @import("../terminal/ui_projection.zig");
 const types = @import("../shared/types.zig");
+const mcp_tool_words = @import("../mcp/tool_words.zig");
 const test_builtin_tools = if (builtin.is_test)
     @import("../../builtins/tools.zig")
 else
@@ -34,7 +36,6 @@ pub const ToolActionInput = struct {
     call: ToolCall,
     workspace_root: []const u8 = "",
     display_target: ?[]const u8 = null,
-    is_available_dynamic_mcp_tool: bool = false,
     command_placement: ?types.CommandPlacement = null,
 };
 
@@ -250,7 +251,7 @@ pub fn streamedRunLabelValue(kind: tool_dispatch.LabelArgKind, json: []const u8)
 /// kinds whose value is not such a string.
 fn streamedLabelKey(kind: tool_dispatch.LabelArgKind) ?[]const u8 {
     return switch (kind) {
-        .none, .action, .command, .session_id, .open, .run, .search => null,
+        .none, .action, .command, .session_id, .id, .open, .run, .search => null,
         .name, .path, .pattern, .url, .description, .source, .resource, .query, .server, .selector => @tagName(kind),
     };
 }
@@ -258,17 +259,20 @@ fn streamedLabelKey(kind: tool_dispatch.LabelArgKind) ?[]const u8 {
 /// What a `toolbox` call does, read from its arguments while they still
 /// stream in: the first of its own `run`, `search`, and `open` keys whose
 /// value is a whole string, with no escape in it, as a JSON object with that
-/// one key, so its row can read as the finished call's will. A search with
-/// no words yet may list one server's tools, so it waits. Null until then.
-/// The caller owns the result.
+/// one key, so its row can read as the finished call's will. A search is
+/// never read here: its `server` may stream in after its words and make it
+/// a search of that server's tools, so its row waits for the whole call.
+/// Null until then. The caller owns the result.
 pub fn toolboxStreamedAction(alloc: std.mem.Allocator, json: []const u8) !?[]const u8 {
-    for ([_][]const u8{ "run", "search", "open" }) |key| {
+    for (toolbox_streamed_keys) |key| {
         const value = streamedStringField(json, key, 1, 1) orelse continue;
-        if (std.mem.eql(u8, key, "search") and std.mem.trim(u8, value, " \t\r\n").len == 0) continue;
         return try std.mem.concat(alloc, u8, &.{ "{\"", key, "\":\"", value, "\"}" });
     }
     return null;
 }
+
+/// The toolbox keys whose value alone says what the call does.
+const toolbox_streamed_keys = [_][]const u8{ "run", "open" };
 
 /// The value of `key` in `json` at a depth from `min_depth` to `max_depth`,
 /// read while the JSON still streams in and may stop anywhere. Null until
@@ -500,10 +504,12 @@ test "a streaming toolbox call names its action once its whole value arrives" {
         .{ .json = "{\"run\":\"glob", .action = null },
         .{ .json = "{\"run\":\"glob_files\"", .action = "{\"run\":\"glob_files\"}" },
         .{ .json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{\"te", .action = "{\"run\":\"mcp_fixture_echo\"}" },
+        // A server may follow a search's words and narrow it, so a search
+        // waits for the whole call.
         .{ .json = "{\"search\":\"list fi", .action = null },
-        .{ .json = "{\"search\":\"list files\"", .action = "{\"search\":\"list files\"}" },
-        // An empty search may list one server's tools, so it waits.
+        .{ .json = "{\"search\":\"list files\"", .action = null },
         .{ .json = "{\"search\":\"\",\"ser", .action = null },
+        .{ .json = "{\"server\":\"fixture\",\"search\":\"echo\"", .action = null },
         .{ .json = "{\"open\":\"fixture\",\"res", .action = "{\"open\":\"fixture\"}" },
         // Only the call's own keys count, not ones inside its arguments.
         .{ .json = "{\"arguments\":{\"run\":\"x\"},\"run\":\"gl", .action = null },
@@ -901,9 +907,8 @@ fn expectedStreamedReadings(alloc: Allocator, root: std.json.ObjectMap) !Streame
 }
 
 fn expectedToolboxAction(alloc: Allocator, root: std.json.ObjectMap) !?[]const u8 {
-    for ([_][]const u8{ "run", "search", "open" }) |key| {
+    for (toolbox_streamed_keys) |key| {
         const value = tool_args.optionalStringArg(root, key) orelse continue;
-        if (std.mem.eql(u8, key, "search") and std.mem.trim(u8, value, " \t\r\n").len == 0) continue;
         return try std.mem.concat(alloc, u8, &.{ "{\"", key, "\":\"", value, "\"}" });
     }
     return null;
@@ -1062,8 +1067,12 @@ fn checkRawStreamedArguments(alloc: Allocator, bytes: []const u8) !void {
     try expectSafeToolboxValue(bytes, got.toolbox);
 }
 
+/// The most bytes of an input that `fuzzStreamedArguments` reads. A saved input past it
+/// reads as empty.
+const tool_streamed_arguments_buffer_bytes = 1024;
+
 fn fuzzStreamedArguments(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [1024]u8 = undefined;
+    var buffer: [tool_streamed_arguments_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     var tape: StreamedTape = .{ .bytes = buffer[0..len] };
     const alloc = std.testing.allocator;
@@ -1089,8 +1098,8 @@ test "a streaming call's row shows only a value the whole call will have, for fu
     });
 }
 
-test "every saved input of the tool_streamed_arguments fuzz target starts with the length of the bytes it holds" {
-    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").tool_streamed_arguments);
+test "every saved input of the tool_streamed_arguments fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").tool_streamed_arguments, tool_streamed_arguments_buffer_bytes);
 }
 
 test "subagent rows name the subagents a call concerns when their host listed them" {
@@ -1562,14 +1571,6 @@ pub fn formatRunCommandPermissionLabel(
     return alloc.print("shell.run {s}{s}", .{ encoded.bytes, suffix });
 }
 
-pub fn isAdvertisedDynamicMcpName(registry: tool_dispatch.Registry, name: []const u8, advertised: []const []const u8) bool {
-    if (registry.lookup(name) != null) return false;
-    for (advertised) |advertised_name| {
-        if (std.mem.eql(u8, advertised_name, name)) return true;
-    }
-    return false;
-}
-
 /// What a started call's transcript row says of its command. Every view
 /// that draws rows reads it here (R1.4): the TUI and `fx ask` while a call
 /// runs, and a resumed session from the saved call (`attachCommandDisplay`
@@ -1639,7 +1640,7 @@ fn capturedCommandRow(
     call: ToolCall,
     args: std.json.ObjectMap,
 ) StartedCommandRow {
-    const command = tool_args.optionalStringArg(args, "command") orelse {
+    const command = capturedCommand(args) orelse {
         debug_trace.logf("ui_activity", "command missing call={s}", .{call.id});
         return .unnamed;
     };
@@ -1699,7 +1700,7 @@ pub fn formatRunCommandActivity(
 
     const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch return null;
     if (!isCapturedCommandCall(registry, call, args)) return null;
-    const command = tool_args.optionalStringArg(args, "command") orelse return null;
+    const command = capturedCommand(args) orelse return null;
     const detail = (try formatRunCommandDetailBounded(
         alloc,
         command,
@@ -1729,7 +1730,7 @@ pub fn formatCodemodeActivity(
     var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer mem_utils.deinit_arena(scratch_state);
     const args = tool_args.parseToolArgsObject(scratch_state.allocator(), call.arguments_json) catch return null;
-    const script_value = args.get("script") orelse return null;
+    const script_value = args.get("script") orelse args.get("code") orelse return null;
     if (script_value != .string) return null;
     const script = script_value.string;
 
@@ -1873,13 +1874,14 @@ fn terminalDisplayTargetSessionId(
     return sessionTargetId(scratch, registry, call);
 }
 
-/// The session a call acts on, such as a shell interact or stop or a
-/// monitor stop: its `session_id` argument, read only when the call's
-/// presentation names a session target, as its status line does. Any other
-/// call acts on no session, whatever its arguments hold: a shell `run`
-/// drops a strict-schema model's `"session_id": "null"` before it runs
-/// (src/tools/shell/shell.zig elideKnownNullFields), and a `read_file`
-/// ignores a `session_id` it does not take. Borrows from `scratch`.
+/// The session a call acts on, such as a shell interact or stop: its
+/// `session_id` argument, read only when the call's presentation names a
+/// session target, as its status line does, and never a null placeholder,
+/// which the shell drops before it runs (src/tools/shell/shell.zig
+/// elideKnownNullFields). Any other call acts on no session, whatever its
+/// arguments hold: a shell `run` drops a strict-schema model's
+/// `"session_id": "null"`, a monitor stop names its monitor by `id`, and a
+/// `read_file` ignores a `session_id` it does not take. Borrows from `scratch`.
 pub fn sessionTargetId(
     scratch: Allocator,
     registry: tool_dispatch.Registry,
@@ -1888,7 +1890,7 @@ pub fn sessionTargetId(
     const spec = registry.lookup(call.name) orelse return null;
     const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch return null;
     if (tool_dispatch.presentationForArgs(spec.*, args).label_arg_kind != .session_id) return null;
-    return tool_args.optionalStringArg(args, "session_id");
+    return tool_args.nullablePlaceholderStringArg(args, "session_id");
 }
 
 /// The caller owns the returned allocation and must free it with `alloc`.
@@ -2024,9 +2026,63 @@ fn formatTerminalDisplayTarget(
     return encoded.bytes;
 }
 
-/// The action label of an MCP tool's row while it runs, and once it ran.
-pub const mcp_running_label = "Running MCP";
-pub const mcp_ran_label = "Ran MCP";
+/// The verb of an MCP tool call's line while it runs, and once it ran.
+pub const mcp_using_label = "Using";
+pub const mcp_used_label = "Used";
+/// The verbs of an MCP tool call that ended another way.
+pub const mcp_failed_label = "Couldn't use";
+pub const mcp_cancelled_label = "Cancelled using";
+pub const mcp_unrun_label = "Didn't use";
+/// What splits an unrun MCP call's words from why it did not run.
+pub const mcp_unrun_note_separator = " · ";
+
+/// Where an MCP tool call's line stands: running, done, or ended with the
+/// label a call that did not complete gets, such as "Failed" or "Denied".
+pub const McpCallState = union(enum) {
+    active,
+    completed,
+    ended: []const u8,
+};
+
+/// An MCP tool call's line as a verb and the value after it.
+pub const McpCallLine = struct { label: []const u8, value: []const u8 };
+
+/// The line of a call of the MCP tool that `words` names, as every surface
+/// shows it: "Using Fixture to echo", "Used ...", "Couldn't use ...",
+/// "Cancelled using ...", and for a call that never ran "Didn't use
+/// Fixture to echo · denied", with why after the words. The value lives in
+/// `alloc` or is `words`.
+pub fn mcpCallLine(alloc: Allocator, state: McpCallState, words: []const u8) Allocator.Error!McpCallLine {
+    const label = switch (state) {
+        .active => return .{ .label = mcp_using_label, .value = words },
+        .completed => return .{ .label = mcp_used_label, .value = words },
+        .ended => |label| label,
+    };
+    if (std.mem.eql(u8, label, "Failed")) return .{ .label = mcp_failed_label, .value = words };
+    if (std.mem.eql(u8, label, "Cancelled")) return .{ .label = mcp_cancelled_label, .value = words };
+    // A label that leads into what follows, such as the deferred one, keeps its place.
+    if (std.mem.endsWith(u8, label, ":")) return .{ .label = label, .value = words };
+    const why = try alloc.dupe(u8, label);
+    if (why.len > 0) why[0] = std.ascii.toLower(why[0]);
+    return .{ .label = mcp_unrun_label, .value = try std.mem.concat(alloc, u8, &.{ words, mcp_unrun_note_separator, why }) };
+}
+
+/// The words of the MCP tool `call` runs, directly or through a toolbox run
+/// (`src/core/mcp/tool_words.zig`), from `call.mcp_tool` when a host named
+/// it. A toolbox run, or a call a host named, runs an MCP tool, so it reads
+/// in words; a direct call no host named is only a name the model sent,
+/// which may be no tool fx has, so it reads in words only when its alias
+/// does (`tool_words.guess`). Null for any other call, a toolbox open
+/// included. Lives in `alloc`.
+pub fn mcpRunWords(alloc: Allocator, call: ToolCall) Allocator.Error!?[]const u8 {
+    const alias = try toolbox.mcpToolAlias(alloc, call.name, call.arguments_json) orelse return null;
+    if (call.mcp_tool != null or toolbox.isCall(call.name) or call.carried_by != null) return try mcp_tool_words.words(alloc, alias, call.mcp_tool, "");
+    return mcp_tool_words.guess(alloc, alias, "");
+}
+
+/// The words before the name of a tool fx doesn't have, while the model's
+/// call of it waits. Such a call fails, so its row ends as "Couldn't run".
+pub const unknown_tool_active_label = "Trying a tool fx doesn't have:";
 
 /// A tool row's status line: a bold label, then the value in tool text.
 pub fn formatToolActionValue(alloc: Allocator, label: []const u8, value: []const u8) Allocator.Error![]u8 {
@@ -2036,19 +2092,53 @@ pub fn formatToolActionValue(alloc: Allocator, label: []const u8, value: []const
 /// The label of the row a call made through `fx mcp call` ends with.
 pub fn bridgeCallRowLabel(outcome: types.BridgeCallOutcome) []const u8 {
     return switch (outcome) {
-        .completed => mcp_ran_label,
-        .cancelled => "Cancelled",
-        .failed => "Failed",
+        .completed => mcp_used_label,
+        .cancelled => mcp_cancelled_label,
+        .failed => mcp_failed_label,
     };
 }
 
-/// The status line of a call made through `fx mcp call` once it ended, the
-/// same live and when a resume shows the row again.
-pub fn bridgeCallRowSummary(alloc: Allocator, tool: []const u8, outcome: types.BridgeCallOutcome) Allocator.Error![]u8 {
-    return formatToolActionValue(alloc, bridgeCallRowLabel(outcome), tool);
+/// The status line of a call made through `fx mcp call` of the tool `words`
+/// names, once it ended, the same live and when a resume shows the row again.
+pub fn bridgeCallRowSummary(alloc: Allocator, words: []const u8, outcome: types.BridgeCallOutcome) Allocator.Error![]u8 {
+    return formatToolActionValue(alloc, bridgeCallRowLabel(outcome), words);
 }
 
 /// The caller owns the returned allocation and must free it with `alloc`.
+/// A call's label value as its rows and status lines show it: a URL as
+/// `url_reader.writeDisplay` shows it, since saved sessions, Ctrl+O, ACP and
+/// `fx ask` show these lines (RULES.md R4.8), and any other value as the call
+/// names it. A URL lives in `alloc`; any other value is `value` itself.
+pub fn shownLabelValue(alloc: Allocator, kind: tool_dispatch.LabelArgKind, value: []const u8) Allocator.Error![]const u8 {
+    if (kind != .url) return value;
+    return url_reader.displayAlloc(alloc, value);
+}
+
+/// `shownLabelValue` of the value a call's arguments name. Null when they
+/// name none. A toolbox search or list names what it looks through
+/// (`toolbox.searchTarget`), which lives in `alloc`.
+pub fn statusLabelValue(alloc: Allocator, presentation: tool_dispatch.CallPresentation, args: std.json.ObjectMap) Allocator.Error!?[]const u8 {
+    switch (presentation.label_arg_kind) {
+        .search, .server => return try toolbox.searchTarget(alloc, args),
+        else => {},
+    }
+    const value = tool_dispatch.presentationLabelValue(presentation, args) orelse return null;
+    return try shownLabelValue(alloc, presentation.label_arg_kind, value);
+}
+
+/// `statusLabelValue` as a person's lines show it: a toolbox run or open of
+/// an MCP tool names the tool in words, from `mcp_tool` when a host named
+/// it, never by its alias, which `--json` targets keep. Lives in `alloc`.
+pub fn shownStatusLabelValue(alloc: Allocator, presentation: tool_dispatch.CallPresentation, args: std.json.ObjectMap, mcp_tool: ?types.McpToolName) Allocator.Error!?[]const u8 {
+    switch (presentation.label_arg_kind) {
+        .run, .open => if (tool_dispatch.presentationLabelValue(presentation, args)) |value| {
+            if (types.isMcpToolName(value)) return try mcp_tool_words.words(alloc, value, mcp_tool, "");
+        },
+        else => {},
+    }
+    return statusLabelValue(alloc, presentation, args);
+}
+
 pub fn formatPlainAction(alloc: Allocator, input: ToolActionInput) ![]const u8 {
     var shown_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer shown_state.deinit();
@@ -2059,7 +2149,7 @@ pub fn formatPlainAction(alloc: Allocator, input: ToolActionInput) ![]const u8 {
     }
     if (file_mutation_contract.isToolName(call.name)) {
         const spec = input.tool_registry.lookup(call.name) orelse
-            return alloc.print("Working: {f}", .{text_utils.terminalSafe(call.name)});
+            return alloc.print(unknown_tool_active_label ++ " {f}", .{text_utils.terminalSafe(call.name)});
         return alloc.print(
             "{s} {f}",
             .{ spec.action_label, text_utils.terminalSafe(input.display_target orelse spec.label_arg_default) },
@@ -2099,11 +2189,11 @@ pub fn formatPlainAction(alloc: Allocator, input: ToolActionInput) ![]const u8 {
             };
             return alloc.print("Searching {f}", .{text_utils.terminalSafe(try formatWebSearchActionDetail(scratch, args))});
         }
-        if (input.is_available_dynamic_mcp_tool) return alloc.print("MCP: {f}", .{text_utils.terminalSafe(call.name)});
-        return alloc.print("Working: {f}", .{text_utils.terminalSafe(call.name)});
+        if (try mcpRunWords(scratch, call)) |words| return formatMcpPlainAction(alloc, .active, words);
+        return alloc.print(unknown_tool_active_label ++ " {f}", .{text_utils.terminalSafe(call.name)});
     };
     const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch {
-        return alloc.print("Working: {f}", .{text_utils.terminalSafe(call.name)});
+        return alloc.print("Trying {f} with arguments fx can't read", .{text_utils.terminalSafe(call.name)});
     };
 
     const presentation = tool_dispatch.presentationForArgs(spec.*, args);
@@ -2112,11 +2202,31 @@ pub fn formatPlainAction(alloc: Allocator, input: ToolActionInput) ![]const u8 {
     }
     const value = input.display_target orelse
         call.resolved_display_target orelse
-        tool_dispatch.presentationLabelValue(presentation, args) orelse
+        try shownStatusLabelValue(scratch, presentation, args, call.mcp_tool) orelse
         presentation.label_arg_default;
     // The value is what the model asked for, such as a toolbox open's target,
     // so a control sequence in it is written as visible text.
     return alloc.print("{s} {f}", .{ presentation.action_label, text_utils.terminalSafe(value) });
+}
+
+/// The plain line of a call of the MCP tool `words` names (`mcpCallLine`).
+/// The caller owns the result.
+pub fn formatMcpPlainAction(alloc: Allocator, state: McpCallState, words: []const u8) Allocator.Error![]const u8 {
+    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+    defer scratch_state.deinit();
+    const line = try mcpCallLine(scratch_state.allocator(), state, words);
+    return alloc.print("{s} {s}", .{ line.label, line.value });
+}
+
+/// The plain line of `call` in `state` when it calls an MCP tool, directly
+/// or through a toolbox run (`formatMcpPlainAction`). Null for any other
+/// call. The caller owns the result.
+pub fn formatMcpCallPlainAction(alloc: Allocator, registry: tool_dispatch.Registry, call: ToolCall, state: McpCallState) Allocator.Error!?[]const u8 {
+    if (registry.lookup(call.name) != null and !toolbox.isCall(call.name)) return null;
+    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+    defer scratch_state.deinit();
+    const words = try mcpRunWords(scratch_state.allocator(), call) orelse return null;
+    return try formatMcpPlainAction(alloc, state, words);
 }
 
 /// Returns the short, terminal-safe target string shown in a tool call's header
@@ -2163,7 +2273,7 @@ pub fn formatShortSafeTarget(alloc: Allocator, input: ToolActionInput) ![]const 
     }
     const value = input.display_target orelse
         call.resolved_display_target orelse
-        tool_dispatch.presentationLabelValue(presentation, args) orelse
+        try statusLabelValue(scratch, presentation, args) orelse
         "";
     const abbreviated = if (presentation.label_arg_kind == .path)
         abbreviateWorkspacePath(input.workspace_root, value)
@@ -2223,7 +2333,7 @@ pub fn savedOutputSourceLabel(
         .path, .url => {},
         else => return null,
     }
-    const value = tool_dispatch.presentationLabelValue(presentation, args) orelse return null;
+    const value = try statusLabelValue(scratch_state.allocator(), presentation, args) orelse return null;
     return try encodeSourceLabel(alloc, value);
 }
 
@@ -2234,6 +2344,9 @@ fn encodeSourceLabel(alloc: Allocator, raw: []const u8) ![]const u8 {
 
 /// The caller owns the returned allocation and must free it with `alloc`.
 pub fn formatPermissionLabel(alloc: Allocator, registry: tool_dispatch.Registry, call: ToolCall) ![]const u8 {
+    // A toolbox open or search asks in its row's words, since its own name
+    // says nothing a person knows.
+    if (toolbox.isCall(call.name)) return formatPlainAction(alloc, .{ .tool_registry = registry, .call = call });
     var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer mem_utils.deinit_arena(scratch_state);
     const scratch = scratch_state.allocator();
@@ -2241,11 +2354,12 @@ pub fn formatPermissionLabel(alloc: Allocator, registry: tool_dispatch.Registry,
     if (try runCommandCompatibilitySource(scratch, registry, call)) |source| {
         return alloc.print("{s} {s}", .{ source.tool.name, source.command });
     }
+    if (registry.lookup(call.name) == null) if (try mcpRunWords(scratch, call)) |words| return alloc.dupe(u8, words);
     const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch {
         return try alloc.dupe(u8, call.name);
     };
     if (isCapturedCommandCall(registry, call, args)) {
-        const command = tool_args.optionalStringArg(args, "command") orelse
+        const command = capturedCommand(args) orelse
             return try alloc.dupe(u8, call.name);
         return formatRunCommandPermissionLabel(alloc, command);
     }
@@ -2256,11 +2370,19 @@ pub fn formatPermissionLabel(alloc: Allocator, registry: tool_dispatch.Registry,
             .{ call.name, spec.label_arg_default },
         );
     }
-    const value = tool_dispatch.toolLabelValue(spec.*, args) orelse return try alloc.dupe(u8, call.name);
+    // A monitor call that runs no command, such as a reminder, a list, or a
+    // stop, names what its row names (`monitor.presentation`), never a
+    // `command` it carries that the tool does not run.
+    const presentation = if (std.mem.eql(u8, call.name, "monitor"))
+        tool_dispatch.presentationForArgs(spec.*, args)
+    else
+        tool_dispatch.staticPresentation(spec.*);
+    const label_kind = presentation.label_arg_kind;
+    const value = tool_dispatch.presentationLabelValue(presentation, args) orelse return try alloc.dupe(u8, call.name);
 
-    if (spec.label_arg_kind == .command) {
+    if (label_kind == .command) {
         const suffix = try commandApprovalLabelSuffix(scratch, call.name, value);
-        if (tool_args.optionalStringArg(args, "cwd")) |cwd| {
+        if (tool_args.nullablePlaceholderStringArg(args, "cwd")) |cwd| {
             return alloc.print("{s} {s} @ {s}{s}", .{ call.name, value, cwd, suffix });
         }
         return alloc.print("{s} {s}{s}", .{ call.name, value, suffix });
@@ -2291,24 +2413,48 @@ fn writeWebSearchActionDetail(writer: *std.Io.Writer, args: std.json.ObjectMap) 
 /// The caller owns the returned allocation and must free it with `alloc`.
 pub fn formatWebSearchProgressPlain(alloc: Allocator, progress: types.WebSearchProgress) ![]u8 {
     var query_buf: [160]u8 = undefined;
-    return switch (progress) {
-        .query_started => |query| alloc.print(
-            "Searching {s}",
-            .{text_utils.clippedLabel(&query_buf, query, 120)},
-        ),
-        .results_received => |entry| alloc.print(
-            "Found {d} result{s} for {s}",
-            .{ entry.result_count, if (entry.result_count == 1) "" else "s", text_utils.clippedLabel(&query_buf, entry.query, 120) },
-        ),
+    const query = switch (progress) {
+        .query_started => |value| value,
+        .results_received => |entry| entry.query,
     };
+    return formatWebSearchProgressShown(alloc, progress, text_utils.clippedLabel(&query_buf, query, web_search_progress_query_width));
 }
 
 /// The caller owns the returned allocation and must free it with `alloc`.
 pub fn formatWebFetchProgressPlain(alloc: Allocator, progress: types.WebFetchProgress) ![]u8 {
     var url_buf: [types.WebFetchCompletion.max_url_len]u8 = undefined;
+    const url = switch (progress) {
+        .fetching, .converting => |value| value,
+    };
+    return formatWebFetchProgressShown(alloc, progress, text_utils.clippedLabel(&url_buf, url, web_fetch_progress_url_width));
+}
+
+/// The columns of the query that a web search progress line shows.
+pub const web_search_progress_query_width: usize = 120;
+/// The columns of the address that a web fetch progress line shows, as
+/// `formatWebFetchProgressPlain` clips it.
+pub const web_fetch_progress_url_width: usize = 96;
+
+/// The line of `formatWebSearchProgressPlain` with `shown` in place of the
+/// query, for a caller that clips the query itself. The caller owns the
+/// returned allocation and must free it with `alloc`.
+pub fn formatWebSearchProgressShown(alloc: Allocator, progress: types.WebSearchProgress, shown: []const u8) ![]u8 {
     return switch (progress) {
-        .fetching => |url| alloc.print("Fetching {s}", .{text_utils.clippedLabel(&url_buf, url, 96)}),
-        .converting => |url| alloc.print("Converting {s}", .{text_utils.clippedLabel(&url_buf, url, 96)}),
+        .query_started => alloc.print("Searching {s}", .{shown}),
+        .results_received => |entry| alloc.print(
+            "Found {d} result{s} for {s}",
+            .{ entry.result_count, if (entry.result_count == 1) "" else "s", shown },
+        ),
+    };
+}
+
+/// The line of `formatWebFetchProgressPlain` with `shown` in place of the
+/// address, for a caller that clips the address itself. The caller owns the
+/// returned allocation and must free it with `alloc`.
+pub fn formatWebFetchProgressShown(alloc: Allocator, progress: types.WebFetchProgress, shown: []const u8) ![]u8 {
+    return switch (progress) {
+        .fetching => alloc.print("Fetching {s}", .{shown}),
+        .converting => alloc.print("Converting {s}", .{shown}),
     };
 }
 
@@ -2367,9 +2513,16 @@ fn runCommandCompatibilitySource(
 ) !?RunCommandCompatibilitySource {
     const args = tool_args.parseToolArgsObject(alloc, call.arguments_json) catch return null;
     if (!isCapturedCommandCall(registry, call, args)) return null;
-    const command = tool_args.optionalStringArg(args, "command") orelse return null;
+    const command = capturedCommand(args) orelse return null;
     const matched = (try tool_dispatch.matchRunCommandCompatibility(registry, command)) orelse return null;
     return .{ .tool = matched.tool, .command = command };
+}
+
+/// The command a call that `isCapturedCommandCall` names runs, as its tool
+/// reads it: the shell drops a null placeholder such as "null" before it runs
+/// (src/tools/shell/shell.zig elideKnownNullFields), so such a call names none.
+fn capturedCommand(args: std.json.ObjectMap) ?[]const u8 {
+    return tool_args.nullablePlaceholderStringArg(args, "command");
 }
 
 /// Whether `call` runs a command, such as a shell `run`, which can start a
@@ -2388,7 +2541,9 @@ pub fn isCapturedCommandCall(
     if (tool.executor_kind == .run_command) return true;
     const expected = tool.captured_command_action orelse return false;
     const action = tool_args.optionalStringArg(args, "action") orelse return false;
-    return std.mem.eql(u8, action, expected);
+    if (!std.mem.eql(u8, action, expected)) return false;
+    if (std.mem.eql(u8, call.name, "monitor")) return tool_args.monitorStartCommand(args) != null;
+    return true;
 }
 
 fn matchesTestSkillInstall(command: []const u8) bool {
@@ -2456,25 +2611,87 @@ const custom_presentation_tool = blk: {
 };
 const custom_presentation_registry = tool_dispatch.Registry{ .tools = &.{custom_presentation_tool} };
 
-test "tool presentation formats dynamic MCP availability distinctly" {
+test "an MCP tool's line names it by its server and name, never its alias" {
     const alloc = std.testing.allocator;
-    const call: ToolCall = .{
-        .id = "dynamic",
-        .name = "mcp_lookup",
-        .arguments_json = "{}",
+    const Case = struct { call: ToolCall, line: []const u8 };
+    const named: types.McpToolName = .{ .server = "ünï", .tool = "echo" };
+    const cases = [_]Case{
+        .{ .call = .{ .id = "direct", .name = "mcp___n___echo", .arguments_json = "{}", .mcp_tool = named }, .line = "Using ünï to echo" },
+        .{ .call = .{ .id = "run", .name = "toolbox", .arguments_json = "{\"run\":\"mcp___n___echo\",\"arguments\":{}}", .mcp_tool = named }, .line = "Using ünï to echo" },
+        .{ .call = .{ .id = "open", .name = "toolbox", .arguments_json = "{\"open\":\"mcp___n___echo\"}", .mcp_tool = named }, .line = "Opening ünï to echo" },
+        // With no names, the alias names the tool only when it can be no
+        // other one.
+        .{ .call = .{ .id = "guess", .name = "mcp_fixture_echo", .arguments_json = "{}" }, .line = "Using Fixture to echo" },
+        .{ .call = .{ .id = "unsure", .name = "mcp_my_srv_echo", .arguments_json = "{}" }, .line = "Using an MCP tool" },
+        // A toolbox run or open names a tool fx gave the model, so an alias
+        // that spells no server, as a unicode server's does, still never shows.
+        .{ .call = .{ .id = "unicode-run", .name = "toolbox", .arguments_json = "{\"run\":\"mcp___n___echo\",\"arguments\":{}}" }, .line = "Using an MCP tool" },
+        .{ .call = .{ .id = "unicode-open", .name = "toolbox", .arguments_json = "{\"open\":\"mcp___n___echo\"}" }, .line = "Opening an MCP tool" },
+        // A name that is no alias fx gives keeps it.
+        .{ .call = .{ .id = "other", .name = "mcp_lookup", .arguments_json = "{}" }, .line = "Trying a tool fx doesn't have: mcp_lookup" },
     };
+    for (cases) |case| {
+        const line = try formatPlainAction(alloc, .{ .tool_registry = test_builtin_tools.advertisement_set.registry, .call = case.call });
+        defer alloc.free(line);
+        try std.testing.expectEqualStrings(case.line, line);
+    }
+}
 
-    const available = try formatPlainAction(alloc, .{
-        .tool_registry = test_tool_registry,
-        .call = call,
-        .is_available_dynamic_mcp_tool = true,
-    });
-    defer alloc.free(available);
-    try std.testing.expectEqualStrings("MCP: mcp_lookup", available);
+test "a name the model sent that fx does not know keeps it as typed" {
+    // mcp__x__y spells no server and tool, as another program's names do,
+    // and no host named it, so it may be no tool fx has: every line keeps
+    // the name, never "an MCP tool".
+    const alloc = std.testing.allocator;
+    const registry = test_builtin_tools.advertisement_set.registry;
+    const call: ToolCall = .{ .id = "unknown", .name = "mcp__x__y", .arguments_json = "{}" };
+    const active = try formatPlainAction(alloc, .{ .tool_registry = registry, .call = call });
+    defer alloc.free(active);
+    try std.testing.expectEqualStrings("Trying a tool fx doesn't have: mcp__x__y", active);
+    try std.testing.expect(try formatMcpCallPlainAction(alloc, registry, call, .completed) == null);
+    try std.testing.expect(try formatMcpCallPlainAction(alloc, registry, call, .{ .ended = "Failed" }) == null);
+    // A host that named it knows it runs an MCP tool.
+    var named = call;
+    named.mcp_tool = .{ .server = "x", .tool = "y" };
+    const used = (try formatMcpCallPlainAction(alloc, registry, named, .completed)).?;
+    defer alloc.free(used);
+    try std.testing.expectEqualStrings("Used X to y", used);
+}
 
-    const unavailable = try formatPlainAction(alloc, .{ .tool_registry = test_tool_registry, .call = call });
-    defer alloc.free(unavailable);
-    try std.testing.expectEqualStrings("Working: mcp_lookup", unavailable);
+test "an MCP tool's approval names it in words" {
+    const alloc = std.testing.allocator;
+    const registry = test_builtin_tools.advertisement_set.registry;
+    const call: ToolCall = .{ .id = "direct", .name = "mcp_fixture_echo", .arguments_json = "{\"text\":\"hello\"}", .mcp_tool = .{ .server = "fixture", .tool = "echo" } };
+    const label = try formatPermissionLabel(alloc, registry, call);
+    defer alloc.free(label);
+    try std.testing.expectEqualStrings("Fixture to echo", label);
+    var guessed = call;
+    guessed.mcp_tool = null;
+    guessed.name = "mcp_my_srv_echo";
+    const unsure = try formatPermissionLabel(alloc, registry, guessed);
+    defer alloc.free(unsure);
+    try std.testing.expectEqualStrings("an MCP tool", unsure);
+}
+
+test "an MCP call's line says what happened to it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const Case = struct { state: McpCallState, label: []const u8, value: []const u8 };
+    const cases = [_]Case{
+        .{ .state = .active, .label = "Using", .value = "Fixture to echo" },
+        .{ .state = .completed, .label = "Used", .value = "Fixture to echo" },
+        .{ .state = .{ .ended = "Failed" }, .label = "Couldn't use", .value = "Fixture to echo" },
+        .{ .state = .{ .ended = "Cancelled" }, .label = "Cancelled using", .value = "Fixture to echo" },
+        .{ .state = .{ .ended = "Denied" }, .label = "Didn't use", .value = "Fixture to echo · denied" },
+        .{ .state = .{ .ended = "Denied by auto agent" }, .label = "Didn't use", .value = "Fixture to echo · denied by auto agent" },
+        .{ .state = .{ .ended = "Safety caution" }, .label = "Didn't use", .value = "Fixture to echo · safety caution" },
+        .{ .state = .{ .ended = types.context_deferred_tool_status_label }, .label = types.context_deferred_tool_status_label, .value = "Fixture to echo" },
+    };
+    for (cases) |case| {
+        const line = try mcpCallLine(a, case.state, "Fixture to echo");
+        try std.testing.expectEqualStrings(case.label, line.label);
+        try std.testing.expectEqualStrings(case.value, line.value);
+    }
 }
 
 test "tool presentation reads labels from the supplied registry" {
@@ -2490,6 +2707,28 @@ test "tool presentation reads labels from the supplied registry" {
     defer alloc.free(label);
 
     try std.testing.expectEqualStrings("Inspecting registry metadata", label);
+}
+
+// ACP clips the label itself and writes its line with the `Shown` formatters,
+// so each must write what its `Plain` formatter writes, at its width.
+test "the web progress Shown formatters at their widths write the Plain lines" {
+    const alloc = std.testing.allocator;
+    const long = "https://example.com/docs/" ++ text_utils.repeat("page/", 40);
+    var label_buf: [types.WebFetchCompletion.max_url_len]u8 = undefined;
+    for ([_]types.WebSearchProgress{ .{ .query_started = long }, .{ .results_received = .{ .query = long, .result_count = 3 } } }) |progress| {
+        const plain = try formatWebSearchProgressPlain(alloc, progress);
+        defer alloc.free(plain);
+        const shown = try formatWebSearchProgressShown(alloc, progress, text_utils.clippedLabel(&label_buf, long, web_search_progress_query_width));
+        defer alloc.free(shown);
+        try std.testing.expectEqualStrings(plain, shown);
+    }
+    for ([_]types.WebFetchProgress{ .{ .fetching = long }, .{ .converting = long } }) |progress| {
+        const plain = try formatWebFetchProgressPlain(alloc, progress);
+        defer alloc.free(plain);
+        const shown = try formatWebFetchProgressShown(alloc, progress, text_utils.clippedLabel(&label_buf, long, web_fetch_progress_url_width));
+        defer alloc.free(shown);
+        try std.testing.expectEqualStrings(plain, shown);
+    }
 }
 
 test "tool presentation formats plain web progress variants" {
@@ -2573,6 +2812,26 @@ test "run command activity projects line boundaries without changing other bytes
         defer alloc.free(activity.detail);
 
         try std.testing.expectEqualStrings(case.expected, activity.detail);
+    }
+}
+
+// FXC-4463: the query's 160-byte label buffer holds fewer than 117 columns of
+// wide characters, and the label was cut inside a character with no "...".
+test "fx ask's web search line ends a wide query on a whole character with an ellipsis" {
+    const alloc = std.testing.allocator;
+    const wide = "\u{754c}";
+    const emoji = "\u{1f600}";
+    const Case = struct { query: []const u8, label: []const u8 };
+    inline for ([_]Case{
+        .{ .query = text_utils.repeat(wide, 61), .label = text_utils.repeat(wide, 52) ++ "..." },
+        .{ .query = text_utils.repeat(emoji, 61), .label = text_utils.repeat(emoji, 39) ++ "..." },
+    }) |case| {
+        const searching = try formatWebSearchProgressPlain(alloc, .{ .query_started = case.query });
+        defer alloc.free(searching);
+        try std.testing.expectEqualStrings("Searching " ++ case.label, searching);
+        const found = try formatWebSearchProgressPlain(alloc, .{ .results_received = .{ .query = case.query, .result_count = 2 } });
+        defer alloc.free(found);
+        try std.testing.expectEqualStrings("Found 2 results for " ++ case.label, found);
     }
 }
 
@@ -2739,6 +2998,19 @@ test "codemode activity extracts the first run_command command" {
     try std.testing.expectEqualStrings("git status --short", activity);
 }
 
+test "codemode activity accepts code as an alias for script" {
+    const alloc = std.testing.allocator;
+    const call: ToolCall = .{
+        .id = "codemode_code_alias",
+        .name = "codemode",
+        .arguments_json = "{\"code\":\"await tools.call(\\\"run_command\\\", { command: \\\"git diff\\\" });\"}",
+    };
+    const activity = (try formatCodemodeActivity(alloc, codemode_tool_registry, "", call)) orelse
+        return error.TestExpectedEqual;
+    defer alloc.free(activity);
+    try std.testing.expectEqualStrings("git diff", activity);
+}
+
 test "codemode activity accepts compact json style and single quotes" {
     const alloc = std.testing.allocator;
     const compact: ToolCall = .{
@@ -2847,8 +3119,40 @@ test "tool presentation bounds a large multiline run command activity" {
     try std.testing.expect(std.mem.endsWith(u8, label, "..."));
 }
 
+test "a monitor call that runs no command never names a command in its permission label" {
+    const alloc = std.testing.allocator;
+    const registry = tool_dispatch.Registry{ .tools = &[_]tool_dispatch.Tool{test_builtin_tools.monitor} };
+    const cases = [_]struct { arguments_json: []const u8, label: []const u8 }{
+        .{ .arguments_json = "{\"action\":\"stop\",\"id\":\"m1\",\"command\":\"rm -rf /tmp/x\",\"session_id\":\"shell-1\"}", .label = "monitor m1" },
+        .{ .arguments_json = "{\"action\":\"list\",\"command\":\"rm -rf /tmp/x\"}", .label = "monitor list" },
+        .{ .arguments_json = "{\"command\":\"rm -rf /tmp/x\"}", .label = "monitor" },
+    };
+    for (cases) |case| {
+        const label = try formatPermissionLabel(alloc, registry, .{ .id = "m", .name = "monitor", .arguments_json = case.arguments_json });
+        defer alloc.free(label);
+        errdefer std.debug.print("{s} => {s}\n", .{ case.arguments_json, label });
+        try std.testing.expectEqualStrings(case.label, label);
+    }
+}
+
 test "tool presentation formats permission labels" {
     const alloc = std.testing.allocator;
+    // A null placeholder cwd names no folder, as the shell drops it before it
+    // runs. No built-in tool labels a call by its command here, so a test tool does.
+    const command_labeled = comptime blk: {
+        var tool = test_builtin_tools.shell;
+        tool.name = "command_labeled";
+        tool.label_arg_kind = .command;
+        tool.captured_command_action = null;
+        break :blk tool;
+    };
+    const null_cwd = try formatPermissionLabel(alloc, .{ .tools = &.{command_labeled} }, .{
+        .id = "null-cwd",
+        .name = "command_labeled",
+        .arguments_json = "{\"command\":\"ls\",\"cwd\":\"null\"}",
+    });
+    defer alloc.free(null_cwd);
+    try std.testing.expectEqualStrings("command_labeled ls", null_cwd);
     const cwd = try formatPermissionLabel(alloc, test_tool_registry, .{
         .id = "command",
         .name = "run_command",
@@ -2892,7 +3196,9 @@ test "tool presentation preserves plain action fallbacks" {
         .{ .call = .{ .id = "command", .name = "run_command", .arguments_json = "{\"command\":\"zig build\"}" }, .expected = "Running zig build" },
         .{ .call = .{ .id = "ask", .name = "ask_user_question", .arguments_json = "{}" }, .expected = "Asking " },
         .{ .call = .{ .id = "install", .name = "install_skill", .arguments_json = "{\"source\":\"vercel-labs/agent-skills\",\"skill\":\"workflow\"}" }, .expected = "Installing skill vercel-labs/agent-skills" },
-        .{ .call = .{ .id = "unknown", .name = "unknown_tool", .arguments_json = "{}" }, .expected = "Working: unknown_tool" },
+        .{ .call = .{ .id = "unknown", .name = "unknown_tool", .arguments_json = "{}" }, .expected = "Trying a tool fx doesn't have: unknown_tool" },
+        .{ .call = .{ .id = "escaped", .name = "frob\x1b[2Jnicate", .arguments_json = "{}" }, .expected = "Trying a tool fx doesn't have: frob\\x1b[2Jnicate" },
+        .{ .call = .{ .id = "bad-args", .name = "read_file", .arguments_json = "[1]" }, .expected = "Trying read_file with arguments fx can't read" },
     };
 
     for (cases) |case| {
@@ -2923,13 +3229,41 @@ test "a plain action of a toolbox run of a built-in tool reads as a direct call 
         .{ .arguments_json = "{\"run\":\"web_search\",\"arguments\":{\"query\":\"zig release notes\"}}", .expected = "Searching zig release notes" },
         .{ .arguments_json = "{\"run\":\"read_file\",\"arguments\":{\"path\":\"notes.txt\"}}", .expected = "Reading notes.txt" },
         // An MCP tool's run, and a name fx doesn't hold, keep toolbox's row.
-        .{ .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}", .expected = "Running MCP mcp_fixture_echo" },
+        .{ .arguments_json = "{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}", .expected = "Using Fixture to echo" },
         .{ .arguments_json = "{\"run\":\"no_such_tool\",\"arguments\":{}}", .expected = "Running no_such_tool" },
     };
     for (cases) |case| {
         const label = try formatPlainAction(alloc, .{ .tool_registry = registry, .call = .{ .id = "run", .name = "toolbox", .arguments_json = case.arguments_json } });
         defer alloc.free(label);
         try std.testing.expectEqualStrings(case.expected, label);
+    }
+}
+
+test "a toolbox open or search reads as what it does, and its approval asks in the same words" {
+    const alloc = std.testing.allocator;
+    const registry = test_builtin_tools.registry;
+    const cases = [_]struct { arguments_json: []const u8, expected: []const u8 }{
+        .{ .arguments_json = "{\"search\":\"review\"}", .expected = "Searching skills and tools for review" },
+        .{ .arguments_json = "{\"search\":\"echo\",\"server\":\"fixture\"}", .expected = "Searching fixture's tools for echo" },
+        // A server name with spaces around it reads as the name alone.
+        .{ .arguments_json = "{\"search\":\"echo\",\"server\":\" fixture \"}", .expected = "Searching fixture's tools for echo" },
+        .{ .arguments_json = "{\"search\":\"\",\"server\":\"fixture\"}", .expected = "Listing fixture's tools" },
+        .{ .arguments_json = "{\"search\":\"  \"}", .expected = "Searching skills and tools" },
+        .{ .arguments_json = "{\"open\":\"demo-review\"}", .expected = "Opening demo-review" },
+        // An open that names nothing never ends in a bare verb.
+        .{ .arguments_json = "{\"open\":\"\"}", .expected = "Opening a skill or tool" },
+        .{ .arguments_json = "{\"open\":\"   \"}", .expected = "Opening a skill or tool" },
+        .{ .arguments_json = "{\"open\":\"demo-review\",\"resource\":\"SKILL.md\"}", .expected = "Opening demo-review" },
+        .{ .arguments_json = "{\"open\":\"demo-review\",\"resource\":\"notes.md\"}", .expected = "Reading skill resource notes.md" },
+    };
+    for (cases) |case| {
+        const call: ToolCall = .{ .id = "t", .name = "toolbox", .arguments_json = case.arguments_json };
+        const label = try formatPlainAction(alloc, .{ .tool_registry = registry, .call = call });
+        defer alloc.free(label);
+        try std.testing.expectEqualStrings(case.expected, label);
+        const permission = try formatPermissionLabel(alloc, registry, call);
+        defer alloc.free(permission);
+        try std.testing.expectEqualStrings(case.expected, permission);
     }
 }
 
@@ -3078,7 +3412,11 @@ test "a call acts on the session its presentation names, whatever session_id its
     const cases = [_]struct { name: []const u8, arguments_json: []const u8, expected: ?[]const u8 }{
         .{ .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}", .expected = "shell-1" },
         .{ .name = "shell", .arguments_json = "{\"action\":\"stop\",\"session_id\":\"shell-1\",\"command\":\"null\"}", .expected = "shell-1" },
-        .{ .name = "monitor", .arguments_json = "{\"action\":\"stop\",\"session_id\":\"monitor-1\"}", .expected = "monitor-1" },
+        // The shell drops a null placeholder session_id, so the call names no session.
+        .{ .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"null\"}", .expected = null },
+        .{ .name = "shell", .arguments_json = "{\"action\":\"stop\",\"session_id\":\" NULL \"}", .expected = null },
+        // A monitor stop names its monitor by `id`, and the tool reads no `session_id`.
+        .{ .name = "monitor", .arguments_json = "{\"action\":\"stop\",\"id\":\"m1\",\"session_id\":\"shell-1\"}", .expected = null },
         // A run takes no session id, and a read acts on no session.
         .{ .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 30\",\"session_id\":\"null\"}", .expected = null },
         .{ .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 30\",\"session_id\":\"shell-1\"}", .expected = null },
@@ -3343,6 +3681,9 @@ test "saved output sources name commands, paths, URLs, and MCP tools" {
         .{ .call = .{ .id = "run", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"zig build test\"}" }, .expected = "zig build test" },
         .{ .call = .{ .id = "file", .name = "read_file", .arguments_json = "{\"path\":\"src/\\u001b[2Jmain.zig\"}" }, .expected = "src/\\x1b[2Jmain.zig" },
         .{ .call = .{ .id = "fetch", .name = "web_fetch", .arguments_json = "{\"url\":\"https://fx.sh/docs\"}" }, .expected = "https://fx.sh/docs" },
+        // A saved fetch names its URL as url_reader.writeDisplay shows it.
+        .{ .call = .{ .id = "fetch_secret", .name = "web_fetch", .arguments_json = "{\"url\":\"https://user:tok_test_1@fx.sh/docs?token=tok_test_2&q=zig\"}" }, .expected = "https://[redacted]@fx.sh/docs?token=[redacted]&q=zig" },
+        .{ .call = .{ .id = "fetch_port", .name = "web_fetch", .arguments_json = "{\"url\":\"https://user:pw@host:tok_test_3/x\"}" }, .expected = "[redacted URL]" },
         .{ .call = .{ .id = "mcp", .name = "mcp_linear_list_issues", .arguments_json = "{}" }, .expected = "mcp_linear_list_issues" },
         .{ .call = .{ .id = "grep", .name = "grep_files", .arguments_json = "{\"pattern\":\"needle\"}" }, .expected = null },
         .{ .call = .{ .id = "bad", .name = "read_file", .arguments_json = "not json" }, .expected = null },
@@ -3477,4 +3818,52 @@ test "formatShortSafeTarget keeps non-path labels unchanged when equal to worksp
     });
     defer alloc.free(grep_pattern_root);
     try std.testing.expectEqualStrings("/tmp/ws", grep_pattern_root);
+}
+
+test "a fetch's plain action names its URL without a password or a credential's value" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { url: []const u8, label: []const u8 }{
+        .{ .url = "https://example.com/p?a&token=tok_test_123&b=1#x&y", .label = "Fetching https://example.com/p?a&token=[redacted]&b=1#x&y" },
+        .{ .url = "https://user:tok_test_123@example.com/p", .label = "Fetching https://[redacted]@example.com/p" },
+        // The '/' ends the authority before the '@', so "tok" reads as a
+        // port that is not a number, and none of the URL shows.
+        .{ .url = "https://user:tok/test_123@example.com/p", .label = "Fetching [redacted URL]" },
+        // An '@' after the host is the path's, and the host still shows.
+        .{ .url = "https://medium.com/@writer/post", .label = "Fetching https://medium.com/@writer/post" },
+    };
+    for (cases) |case| {
+        const arguments = try alloc.print("{{\"url\":{f}}}", .{std.json.fmt(case.url, .{})});
+        defer alloc.free(arguments);
+        const run = try alloc.print("{{\"run\":\"web_fetch\",\"arguments\":{s}}}", .{arguments});
+        defer alloc.free(run);
+        const calls = [_]ToolCall{
+            .{ .id = "fetch", .name = "web_fetch", .arguments_json = arguments },
+            .{ .id = "run", .name = "toolbox", .arguments_json = run },
+        };
+        for (calls) |call| {
+            const label = try formatPlainAction(alloc, .{ .tool_registry = test_builtin_tools.registry, .call = call });
+            defer alloc.free(label);
+            try std.testing.expectEqualStrings(case.label, label);
+        }
+    }
+}
+
+test "formatShortSafeTarget names a fetch's URL without a password or a credential's value" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { url: []const u8, shown: []const u8 }{
+        .{ .url = "https://example.com/p?a&token=tok_test_123&b=1#x&y", .shown = "https://example.com/p?a&token=[redacted]&b=1#x&y" },
+        .{ .url = "https://user:tok_test_123@example.com/p", .shown = "https://[redacted]@example.com/p" },
+        .{ .url = "https://medium.com/@writer/post", .shown = "https://medium.com/@writer/post" },
+    };
+    for (cases) |case| {
+        const arguments = try alloc.print("{{\"url\":{f}}}", .{std.json.fmt(case.url, .{})});
+        defer alloc.free(arguments);
+        // `fx ask --stream-events` names a call's target in its tool start event with this.
+        const target = try formatShortSafeTarget(alloc, .{
+            .tool_registry = test_builtin_tools.registry,
+            .call = .{ .id = "fetch", .name = "web_fetch", .arguments_json = arguments },
+        });
+        defer alloc.free(target);
+        try std.testing.expectEqualStrings(case.shown, target);
+    }
 }

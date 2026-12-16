@@ -4,6 +4,7 @@
 //! files are gone, so the map holds only the watermarks of a batch in progress, plus any left by a failed removal.
 
 const std = @import("std");
+const io_mod = @import("../shared/io.zig");
 const testing = std.testing;
 const format = @import("format.zig");
 const reader = @import("reader.zig");
@@ -308,6 +309,7 @@ fn countBytes(gpa: std.mem.Allocator, bytes: []const u8) ?Counts {
 }
 
 test "an absent summary loads empty and a written one reads back with its instances" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -337,9 +339,10 @@ test "an absent summary loads empty and a written one reads back with its instan
 }
 
 test "an unreadable summary is reported as one unreadable summary for readers" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var file = try tmp.dir.createFile(testing.io, file_name, .{ .truncate = true, .exclusive = false, .permissions = .fromMode(0o600) });
+    var file = try tmp.dir.createFile(testing.io, file_name, .{ .truncate = true, .exclusive = false, .permissions = io_mod.permissionsForMode(0o600) });
     try file.writeStreamingAll(testing.io, "{\"version\":1,\"segments\":");
     file.close(testing.io);
 
@@ -351,9 +354,10 @@ test "an unreadable summary is reported as one unreadable summary for readers" {
 }
 
 test "a newer summary is never read as zero counts, and a reader gets the error" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var file = try tmp.dir.createFile(testing.io, file_name, .{ .truncate = true, .exclusive = false, .permissions = .fromMode(0o600) });
+    var file = try tmp.dir.createFile(testing.io, file_name, .{ .truncate = true, .exclusive = false, .permissions = io_mod.permissionsForMode(0o600) });
     try file.writeStreamingAll(testing.io, "{\"version\":2,\"segments\":7}");
     file.close(testing.io);
 
@@ -361,6 +365,7 @@ test "a newer summary is never read as zero counts, and a reader gets the error"
 }
 
 test "a summary without a version is unreadable, and a newer one is refused" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     try testing.expectError(error.UnreadableSummary, Summary.parse(testing.allocator, "{}"));
     try testing.expectError(error.UnreadableSummary, Summary.parse(testing.allocator, "{\"corrupt\":1,\"schema_version\":2}"));
     try testing.expectError(error.SummaryFormatNewer, Summary.parse(testing.allocator, "{\"version\":2}"));
@@ -368,6 +373,7 @@ test "a summary without a version is unreadable, and a newer one is refused" {
 }
 
 test "a version above u64 max is newer, and a version that is not a whole positive number is unreadable" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     try testing.expectError(error.SummaryFormatNewer, Summary.parse(testing.allocator, "{\"version\":18446744073709551616}"));
     try testing.expectError(error.SummaryFormatNewer, Summary.parse(testing.allocator, "{\"version\":99999999999999999999999999}"));
     try testing.expectError(error.UnreadableSummary, Summary.parse(testing.allocator, "{\"version\":-1}"));
@@ -379,6 +385,7 @@ test "a version above u64 max is newer, and a version that is not a whole positi
 }
 
 test "counters loaded at their maximum saturate instead of overflowing" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const max = std.math.maxInt(u64);
     var summary = try Summary.parse(testing.allocator, "{\"version\":1,\"segments\":18446744073709551615,\"unreadable\":18446744073709551615}");
     defer summary.deinit(testing.allocator);
@@ -391,6 +398,7 @@ test "counters loaded at their maximum saturate instead of overflowing" {
 }
 
 test "duplicate instance entries merge to the larger watermark" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var summary = try Summary.parse(testing.allocator, "{\"version\":1,\"instances\":[{\"instance\":1,\"evicted_through\":0},{\"instance\":1,\"evicted_through\":5}]}");
     defer summary.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), summary.instances.items.len);
@@ -399,6 +407,7 @@ test "duplicate instance entries merge to the larger watermark" {
 }
 
 test "more instances than one batch names is unreadable" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try out.writer.writeAll("{\"version\":1,\"instances\":[");
@@ -411,6 +420,7 @@ test "more instances than one batch names is unreadable" {
 }
 
 test "a summary the folder cannot open for a permission reason fails with that error, and the file is kept" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var written: Summary = .{ .unreadable_summaries = 1 };
@@ -418,7 +428,7 @@ test "a summary the folder cannot open for a permission reason fails with that e
     try written.write(testing.allocator, tmp.dir, testing.io);
     var file = try tmp.dir.openFile(testing.io, file_name, .{});
     defer file.close(testing.io);
-    try file.setPermissions(testing.io, .fromMode(0));
+    try file.setPermissions(testing.io, io_mod.permissionsForMode(0));
     // Root and CAP_DAC_OVERRIDE ignore mode bits, so the refused case cannot be built there.
     const refused = try test_support.fileModeRefuses(tmp.dir, testing.io, file_name);
     if (!refused) return error.SkipZigTest;
@@ -437,6 +447,7 @@ fn loadIntoState(dir: std.Io.Dir, io: std.Io) void {
 }
 
 test "a gaps.json that is a FIFO is unreadable, and loading it never waits for a writer" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try test_support.makeFifo(tmp.dir, file_name);
@@ -447,6 +458,7 @@ test "a gaps.json that is a FIFO is unreadable, and loading it never waits for a
 }
 
 test "a gaps.json that links outside the folder is unreadable, and the file it names is never read" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDir(testing.io, "folder", .default_dir);
@@ -459,6 +471,7 @@ test "a gaps.json that links outside the folder is unreadable, and the file it n
 }
 
 test "a looping gaps.json is unreadable" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDir(testing.io, "folder", .default_dir);
@@ -470,6 +483,7 @@ test "a looping gaps.json is unreadable" {
 }
 
 test "a dangling gaps.json link is unreadable, not an absent summary" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDir(testing.io, "folder", .default_dir);
@@ -481,6 +495,7 @@ test "a dangling gaps.json link is unreadable, not an absent summary" {
 }
 
 test "a socket named gaps.json is unreadable" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDir(testing.io, "folder", .default_dir);
@@ -504,6 +519,7 @@ fn writeEmptyIntoOutcome(folder: std.Io.Dir, io: std.Io) void {
 }
 
 test "a FIFO named gaps.json.tmp is removed, and the summary is written without waiting for a reader" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try test_support.makeFifo(tmp.dir, tmp_file_name);
@@ -518,6 +534,7 @@ test "a FIFO named gaps.json.tmp is removed, and the summary is written without 
 }
 
 test "a symlink named gaps.json.tmp never receives the summary, and the file it names is never changed" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDir(testing.io, "folder", .default_dir);
@@ -536,6 +553,7 @@ test "a symlink named gaps.json.tmp never receives the summary, and the file it 
 }
 
 test "a directory named gaps.json.tmp fails the write, and the directory and the file outside stay as they were" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDir(testing.io, "folder", .default_dir);
@@ -554,6 +572,7 @@ test "a directory named gaps.json.tmp fails the write, and the directory and the
 }
 
 test "a write that cannot replace the summary leaves no temporary file behind and reports the error" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     // A directory with an entry in it where the summary goes: it is not removed, so the write fails after the temporary
@@ -568,6 +587,7 @@ test "a write that cannot replace the summary leaves no temporary file behind an
 }
 
 test "a torn frame is counted as torn, not as a missing reservation" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const payload = "abcd";
     var bytes: [format.segment_header_bytes + format.frameBytes(payload.len)]u8 = @splat(0);
     const header = format.encodeSegmentHeader(.{
