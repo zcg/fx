@@ -378,7 +378,6 @@ fn waitOnce(pid: std.posix.pid_t) WaitOutcome {
 }
 
 test "Windows MCP wait recognizes a process that exits with code 259" {
-    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     if (comptime builtin.target.os.tag != .windows) return error.SkipZigTest;
     var child = try std.process.spawn(std.testing.io, .{
         .argv = &.{ "cmd.exe", "/d", "/c", "exit 259" },
@@ -524,7 +523,7 @@ pub const Process = struct {
             // descendants the server started, so it ends them before the
             // direct child is terminated.
             if (comptime builtin.target.os.tag == .windows) {
-                if (p.job) |job| {
+                if (p.job) |*job| {
                     job.terminate();
                     p.job = null;
                 }
@@ -786,9 +785,13 @@ pub const Process = struct {
         const pid = p.pid orelse return;
         if (comptime builtin.target.os.tag == .windows) {
             // A Windows process has no signal to receive, and no process group
-            // to address: ending the server is the whole operation. The MCP
-            // engine imports only the standard library, so it calls the kernel
-            // directly rather than through fx's io helpers.
+            // to address. End the job first so every descendant the server
+            // started goes down with it, then end the server itself. The job
+            // is cleared so a later deinit will not terminate it again. The
+            // MCP engine imports only the standard library, so it calls the
+            // kernel directly rather than through fx's io helpers.
+            if (p.job) |*job| job.terminate();
+            p.job = null;
             _ = windows_terminate.terminateProcess(pid, 1);
             return;
         }
