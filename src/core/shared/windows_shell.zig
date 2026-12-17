@@ -211,34 +211,38 @@ fn findGitBash(alloc: Allocator) !?[]u8 {
 }
 
 /// True when the path is a Git-for-Windows bash rather than the WSL launcher.
+///
+/// Detection finds `bash.exe` on PATH, and the WSL launcher has that name too.
+/// What distinguishes them is not the install directory (Git can live anywhere)
+/// but the launcher's location: WSL ships `bash.exe` only in the Windows system
+/// directory, where Git Bash never lives. Reject that directory explicitly and
+/// accept a bash elsewhere, optionally confirmed by a `git.exe` beside it.
 fn isGitBashPath(path: []const u8) bool {
-    const needles = [_][]const u8{ "\\git\\", "\\git\\usr\\", "\\programs\\git\\", "\\scoop\\apps\\git\\" };
-    for (needles) |needle| {
-        if (containsIgnoreCase(path, needle)) return true;
+    const basename = std.Io.Dir.path.basename(path);
+    const named_bash = std.ascii.eqlIgnoreCase(basename, "bash.exe") or
+        std.ascii.eqlIgnoreCase(basename, "bash");
+
+    if (std.Io.Dir.path.dirname(path)) |dir| {
+        const parent = std.Io.Dir.path.basename(dir);
+        if (std.ascii.eqlIgnoreCase(parent, "system32") or
+            std.ascii.eqlIgnoreCase(parent, "syswow64")) return false;
     }
-    return false;
+
+    // A non-standard Git install may be named `bash.exe`, or be a shim or
+    // renamed executable beside `git.exe`. Either signal counts outside the
+    // system directory; a fixed list of install-path substrings did not.
+    return named_bash or hasGitBeside(path);
 }
 
-/// True when the path names a Git for Windows bash rather than the WSL
-/// launcher, which starts a Linux distribution instead of the workspace.
-pub fn isBashPath(path: []const u8) bool {
-    return isGitBashPath(path);
-}
-
-fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len > haystack.len) return false;
-    var start: usize = 0;
-    while (start + needle.len <= haystack.len) : (start += 1) {
-        var matches = true;
-        for (needle, 0..) |byte, offset| {
-            if (std.ascii.toLower(haystack[start + offset]) != std.ascii.toLower(byte)) {
-                matches = false;
-                break;
-            }
-        }
-        if (matches) return true;
-    }
-    return false;
+/// Whether a `git.exe` sits beside `path`, a positive signal for a Git Bash
+/// shim whose own name is not `bash.exe`. Uses a bounded stack buffer so a
+/// trust check needs no heap.
+fn hasGitBeside(path: []const u8) bool {
+    const dir = std.Io.Dir.path.dirname(path) orelse return false;
+    var storage: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var scratch = std.heap.FixedBufferAllocator.init(&storage);
+    const joined = std.Io.Dir.path.join(scratch.allocator(), &.{ dir, "git.exe" }) catch return false;
+    return existingShell(joined);
 }
 
 /// Git for Windows records its install directory in the registry, which is how
@@ -427,6 +431,12 @@ fn queryRegistryString(alloc: Allocator, sub_key: []const u8, value_name: []cons
     return null;
 }
 
+/// True when the path names a Git for Windows bash rather than the WSL
+/// launcher, which starts a Linux distribution instead of the workspace.
+pub fn isBashPath(path: []const u8) bool {
+    return isGitBashPath(path);
+}
+
 /// A package manager keeps git and bash under one directory tree, and only git
 /// is shimmed onto PATH. Resolving git's real location finds its sibling bash.
 fn bashBesideGit(alloc: Allocator) !?[]u8 {
@@ -481,6 +491,18 @@ fn bashFromShim(alloc: Allocator, git_path: []const u8) !?[]u8 {
 }
 
 fn findCmd(alloc: Allocator) !?[]u8 {
+    // COMSPEC is the system's own record of where cmd.exe lives. Honor it when
+    // it still points at a cmd.exe, so a nonstandard Windows location or a
+    // redirection is respected. Trim quotes, which COMSPEC occasionally has.
+    if (envVar(alloc, "COMSPEC")) |raw| {
+        defer alloc.free(raw);
+        const candidate = std.mem.trim(u8, raw, " \t\r\n\"");
+        if (std.Io.Dir.path.isAbsolute(candidate) and
+            std.ascii.eqlIgnoreCase(std.Io.Dir.path.basename(candidate), "cmd.exe"))
+        {
+            if (try existingFile(alloc, candidate)) |path| return path;
+        }
+    }
     if (envVar(alloc, "SystemRoot")) |root| {
         defer alloc.free(root);
         const joined = try std.Io.Dir.path.join(alloc, &.{ root, "System32", "cmd.exe" });
@@ -536,18 +558,25 @@ pub fn existingShell(path: []const u8) bool {
 }
 
 /// Looks a bare executable name up on PATH, honoring PATHEXT.
+///
+/// Windows stores a program under an extension from `PATHEXT`, so a bare name
+/// on PATH may be `git.exe`, `git.cmd`, `git.bat`, or `git.com`. Asking only for
+/// the bare name would report a program installed under an extension as
+/// missing. `program_extensions` covers the standard set in cmd's search order.
 fn searchPath(alloc: Allocator, name: []const u8) !?[]u8 {
     const path = envVar(alloc, "PATH") orelse return null;
     defer alloc.free(path);
     var it = std.mem.splitScalar(u8, path, ';');
     while (it.next()) |dir| {
         if (dir.len == 0) continue;
-        const joined = try std.Io.Dir.path.join(alloc, &.{ dir, name });
-        if (try existingFile(alloc, joined)) |found| {
-            alloc.free(joined);
-            return found;
+        const bare = try std.Io.Dir.path.join(alloc, &.{ dir, name });
+        defer alloc.free(bare);
+        if (try existingFile(alloc, bare)) |found| return found;
+        for (program_extensions) |extension| {
+            const with_extension = try std.mem.concat(alloc, u8, &.{ bare, extension });
+            defer alloc.free(with_extension);
+            if (try existingFile(alloc, with_extension)) |found| return found;
         }
-        alloc.free(joined);
     }
     return null;
 }

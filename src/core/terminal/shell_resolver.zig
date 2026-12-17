@@ -198,36 +198,50 @@ pub fn resolve(
     return result;
 }
 
-/// Windows: the shell to use, from the `shell` setting when it names an
-/// installed one, else the detected default. A path is used as written, which
-/// is what lets a user pin a shell that detection cannot find. The first
-/// detection is written back so later calls read a setting instead of probing
-/// the disk again.
+/// Windows: the shell to use, from `FX_SHELL` or the `shell` setting when it
+/// names an installed one, else the detected default. A path is used as written,
+/// which is what lets a user pin a shell that detection cannot find. The first
+/// detection is written back only when neither source configured a shell.
 pub fn windowsLoginShellInto(buffer: []u8) ?[]const u8 {
     const alloc = std.heap.c_allocator;
     const preference = configuredShellSetting(alloc);
     defer if (preference) |value| alloc.free(value);
-    // A `shell` setting may name an executable instead of one of the known
-    // kinds, for a bash or pwsh that lives where detection does not look.
+    // An absolute path from the environment or settings is used as written,
+    // provided it still exists. A stale auto-cached path falls through to
+    // detection below, so uninstalling a shell changes the default again.
+    const from_env = io_mod.envOverrideText("FX_SHELL") != null;
+    var stale_cached_path = false;
     if (preference) |value| {
-        if (std.Io.Dir.path.isAbsolute(value) and windows_shell.existingShell(value)) {
-            if (value.len > buffer.len) return null;
-            @memcpy(buffer[0..value.len], value);
-            return buffer[0..value.len];
+        if (std.Io.Dir.path.isAbsolute(value)) {
+            if (windows_shell.existingShell(value)) {
+                if (value.len > buffer.len) return null;
+                @memcpy(buffer[0..value.len], value);
+                return buffer[0..value.len];
+            }
+            // A path that no longer exists can only be an auto-cache whose
+            // shell was removed; an explicit pinned path is left as configured.
+            stale_cached_path = !from_env;
         }
     }
     var shell = (windows_shell.detectPreferred(alloc, preference) catch null) orelse return null;
     defer shell.deinit(alloc);
-    if (preference == null) cacheShellSetting(shell.kind);
+    // Cache only when nothing explicitly configured the shell, or when the only
+    // configured value was an auto-cached path that has since been removed.
+    // The resolved absolute path is cached so the next run reuses it only while
+    // it exists and re-detects after a shell is installed or uninstalled.
+    if (preference == null or stale_cached_path) cacheShellPath(shell.path);
     if (shell.path.len > buffer.len) return null;
     @memcpy(buffer[0..shell.path.len], shell.path);
     return buffer[0..shell.path.len];
 }
 
-/// Reads the `shell` setting without the full settings pipeline: this runs on
-/// the command path, where a merge of every settings layer would be wasted
-/// work for one string.
+/// Reads the shell preference for this run. `FX_SHELL` wins, matching the env
+/// layer of the config precedence; the profile's top-level `shell` key is the
+/// fallback, matching its profile layer. Both are owned by the caller.
 fn configuredShellSetting(alloc: Allocator) ?[]u8 {
+    if (io_mod.envOverrideText("FX_SHELL")) |value| {
+        return alloc.dupe(u8, value) catch null;
+    }
     const home = io_mod.homeDir() orelse return null;
     const path = std.Io.Dir.path.join(alloc, &.{ home, ".fx", "settings.json" }) catch return null;
     defer alloc.free(path);
@@ -243,12 +257,14 @@ fn configuredShellSetting(alloc: Allocator) ?[]u8 {
     return alloc.dupe(u8, value.string) catch null;
 }
 
-/// Records the detected shell so the next run reads it instead of probing.
-/// A failure is ignored: the shell still works, it is only detected again.
-fn cacheShellSetting(kind: windows_shell.Kind) void {
+/// Records the detected shell as an absolute path so the next run reuses it
+/// only while it still exists, re-detecting when a shell is installed or
+/// uninstalled. A failure is ignored: the shell still works, it is only
+/// detected again.
+fn cacheShellPath(path: []const u8) void {
     var attempt = @import("../config/config_runtime.zig").attemptUserPreferences(
         std.heap.c_allocator,
-        .{ .shell = windows_shell.settingName(kind) },
+        .{ .shell = path },
     );
     attempt.deinit(std.heap.c_allocator);
 }
@@ -256,10 +272,9 @@ fn cacheShellSetting(kind: windows_shell.Kind) void {
 pub fn configuredLoginShellInto(buffer: []u8) ?[]const u8 {
     if (comptime builtin.target.os.tag == .windows) {
         // Windows has no passwd database. The shell is the one detected on this
-        // machine, cached in the `shell` setting after the first lookup, so a
-        // command runs in PowerShell 7 when it is installed and in Git Bash
-        // otherwise. Returning null here is what made every shell command fail
-        // on this platform.
+        // machine (Git Bash first, then PowerShell 7, then cmd), cached in the
+        // `shell` setting after the first lookup. Returning null here is what
+        // made every shell command fail on this platform.
         return windowsLoginShellInto(buffer);
     }
     if (comptime !builtin.link_libc or builtin.target.os.tag == .wasi) {
