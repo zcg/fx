@@ -44,6 +44,10 @@ fn selectBackendLabel(uses_keychain: bool) []const u8 {
 pub fn storeInteractive() host.SecretStoreWriteError!bool {
     if (comptime host_target.is_wasm) return false;
     if (!usesKeychain()) return false;
+    // Only macOS can prompt for a secret without the caller writing it; on
+    // Windows the Credential Manager takes the value from the process, so the
+    // caller must read the key itself and `save` writes it directly.
+    if (comptime builtin.target.os.tag != .macos) return false;
     native_keychain.storeGeminiApiKeyInteractive() catch |err| return writeFailed("keychain_interactive", err);
     return true;
 }

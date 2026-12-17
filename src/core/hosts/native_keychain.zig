@@ -743,10 +743,41 @@ fn deleteSessionValue(alloc: std.mem.Allocator, service: []const u8) Error!bool 
 }
 
 /// Returns error.KeychainItemNotFound when no sign-out is kept.
+fn loadRevocations(alloc: std.mem.Allocator, service: []const u8) Error!?[]u8 {
+    if (comptime windows_credentials.supported) {
+        var account_buf: AccountBuffer = undefined;
+        const account = try accountName(&account_buf);
+        return windows_credentials.load(alloc, service, account) catch |err| switch (err) {
+            error.NotFound => null,
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.KeychainReadFailed,
+        };
+    }
+    return loadMcpValueMacControlled(alloc, service, null);
+}
+
+fn storeRevocations(service: []const u8, value: []const u8) Error!void {
+    if (comptime windows_credentials.supported) {
+        var account_buf: AccountBuffer = undefined;
+        const account = try accountName(&account_buf);
+        return windows_credentials.store(std.heap.c_allocator, service, account, value) catch
+            error.KeychainWriteFailed;
+    }
+    return storeMcpValueMac(service, value);
+}
+
+fn deleteRevocations(alloc: std.mem.Allocator, service: []const u8) Error!bool {
+    if (comptime windows_credentials.supported) {
+        var account_buf: AccountBuffer = undefined;
+        const account = try accountName(&account_buf);
+        return windows_credentials.remove(alloc, service, account) catch error.KeychainDeleteFailed;
+    }
+    return deleteMcpValueMac(alloc, service);
+}
+
 pub fn loadOAuthPendingRevocations(alloc: std.mem.Allocator) Error!?[]u8 {
     try requireKeychainAllowed();
-    if (comptime builtin.target.os.tag == .macos) return loadMcpValueMacControlled(alloc, effectiveServiceName(oauth_pending_revocations_service_name), null);
-    return error.UnsupportedPlatform;
+    return loadRevocations(alloc, effectiveServiceName(oauth_pending_revocations_service_name));
 }
 
 pub fn storeOAuthPendingRevocations(value: []const u8) Error!void {
@@ -754,21 +785,18 @@ pub fn storeOAuthPendingRevocations(value: []const u8) Error!void {
     if (value.len == 0 or value.len > max_oauth_pending_revocations_bytes) {
         return error.KeychainWriteFailed;
     }
-    if (comptime builtin.target.os.tag == .macos) return storeMcpValueMac(effectiveServiceName(oauth_pending_revocations_service_name), value);
-    return error.UnsupportedPlatform;
+    return storeRevocations(effectiveServiceName(oauth_pending_revocations_service_name), value);
 }
 
 pub fn deleteOAuthPendingRevocations(alloc: std.mem.Allocator) Error!bool {
     try requireKeychainAllowed();
-    if (comptime builtin.target.os.tag == .macos) return deleteMcpValueMac(alloc, effectiveServiceName(oauth_pending_revocations_service_name));
-    return error.UnsupportedPlatform;
+    return deleteRevocations(alloc, effectiveServiceName(oauth_pending_revocations_service_name));
 }
 
 /// Returns error.KeychainItemNotFound when no Google sign-out is kept.
 pub fn loadGooglePendingRevocations(alloc: std.mem.Allocator) Error!?[]u8 {
     try requireKeychainAllowed();
-    if (comptime builtin.target.os.tag == .macos) return loadMcpValueMacControlled(alloc, effectiveServiceName(google_pending_revocations_service_name), null);
-    return error.UnsupportedPlatform;
+    return loadRevocations(alloc, effectiveServiceName(google_pending_revocations_service_name));
 }
 
 pub fn storeGooglePendingRevocations(value: []const u8) Error!void {
@@ -776,21 +804,18 @@ pub fn storeGooglePendingRevocations(value: []const u8) Error!void {
     if (value.len == 0 or value.len > max_oauth_pending_revocations_bytes) {
         return error.KeychainWriteFailed;
     }
-    if (comptime builtin.target.os.tag == .macos) return storeMcpValueMac(effectiveServiceName(google_pending_revocations_service_name), value);
-    return error.UnsupportedPlatform;
+    return storeRevocations(effectiveServiceName(google_pending_revocations_service_name), value);
 }
 
 pub fn deleteGooglePendingRevocations(alloc: std.mem.Allocator) Error!bool {
     try requireKeychainAllowed();
-    if (comptime builtin.target.os.tag == .macos) return deleteMcpValueMac(alloc, effectiveServiceName(google_pending_revocations_service_name));
-    return error.UnsupportedPlatform;
+    return deleteRevocations(alloc, effectiveServiceName(google_pending_revocations_service_name));
 }
 
 /// Returns error.KeychainItemNotFound when no MCP sign-out is kept.
 pub fn loadMcpPendingRevocations(alloc: std.mem.Allocator) Error!?[]u8 {
     try requireKeychainAllowed();
-    if (comptime builtin.target.os.tag == .macos) return loadMcpValueMacControlled(alloc, effectiveServiceName(mcp_pending_revocations_service_name), null);
-    return error.UnsupportedPlatform;
+    return loadRevocations(alloc, effectiveServiceName(mcp_pending_revocations_service_name));
 }
 
 pub fn storeMcpPendingRevocations(value: []const u8) Error!void {
@@ -798,30 +823,29 @@ pub fn storeMcpPendingRevocations(value: []const u8) Error!void {
     if (value.len == 0 or value.len > max_oauth_pending_revocations_bytes) {
         return error.KeychainWriteFailed;
     }
-    if (comptime builtin.target.os.tag == .macos) return storeMcpValueMac(effectiveServiceName(mcp_pending_revocations_service_name), value);
-    return error.UnsupportedPlatform;
+    return storeRevocations(effectiveServiceName(mcp_pending_revocations_service_name), value);
 }
 
 pub fn deleteMcpPendingRevocations(alloc: std.mem.Allocator) Error!bool {
     try requireKeychainAllowed();
-    if (comptime builtin.target.os.tag == .macos) return deleteMcpValueMac(alloc, effectiveServiceName(mcp_pending_revocations_service_name));
-    return error.UnsupportedPlatform;
+    return deleteRevocations(alloc, effectiveServiceName(mcp_pending_revocations_service_name));
 }
 
 /// Returns error.KeychainItemNotFound when nothing was stored yet.
 pub fn loadMcpHostCredentials(alloc: std.mem.Allocator) Error!?[]u8 {
-    return loadMcpValueMacControlled(alloc, effectiveServiceName(mcp_host_credentials_service_name), null);
+    try requireKeychainAllowed();
+    return loadRevocations(alloc, effectiveServiceName(mcp_host_credentials_service_name));
 }
 
 pub fn storeMcpHostCredentials(value: []const u8) Error!void {
     try requireKeychainAllowed();
     if (value.len == 0 or value.len > max_mcp_credentials_bytes) return error.KeychainWriteFailed;
-    if (comptime builtin.target.os.tag == .macos) return storeMcpValueMac(effectiveServiceName(mcp_host_credentials_service_name), value);
-    return error.UnsupportedPlatform;
+    return storeRevocations(effectiveServiceName(mcp_host_credentials_service_name), value);
 }
 
 pub fn deleteMcpHostCredentials(alloc: std.mem.Allocator) Error!bool {
-    return deleteMcpValueMac(alloc, effectiveServiceName(mcp_host_credentials_service_name));
+    try requireKeychainAllowed();
+    return deleteRevocations(alloc, effectiveServiceName(mcp_host_credentials_service_name));
 }
 
 fn writeFailed(step: []const u8, err: anyerror) Error {
