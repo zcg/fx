@@ -35,9 +35,18 @@ pub fn sessionJsonPath(alloc: Allocator, sessions_dir: []const u8, session_id: [
 /// `/`, and Windows accepts both separators in the same path. Trimming only `/`
 /// left `C:\work\` and `C:\work` as two different workspaces, so a profile
 /// override saved under one did not apply to the other.
+///
+/// A Windows drive root must keep exactly one separator: `C:\\` normalizes to
+/// `C:\`, never to the bare `C:`, which is not absolute. The original byte stays
+/// in place, so the result is still a sub-slice of the input.
 pub fn normalizeWorkspaceRoot(workspace_root: []const u8) []const u8 {
+    var floor: usize = 1;
+    if (comptime std.Io.Dir.path.sep == '\\') {
+        // A drive-letter root such as `C:` needs its one trailing separator.
+        if (workspace_root.len >= 2 and workspace_root[1] == ':') floor = 3;
+    }
     var end = workspace_root.len;
-    while (end > 1 and isPathSeparator(workspace_root[end - 1])) {
+    while (end > floor and isPathSeparator(workspace_root[end - 1])) {
         end -= 1;
     }
     return workspace_root[0..end];
