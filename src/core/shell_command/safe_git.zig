@@ -209,13 +209,21 @@ pub fn appendCommand(
     });
 }
 
+/// `core.hooksPath` needs a path no hook can live in. `NUL` is the Windows
+/// null device; `/dev/null` is the POSIX one. Git on each platform reads the
+/// value as an ordinary path, so the wrong spelling would leave a hooks
+/// directory that git still consults.
+const hooks_path_value = if (builtin.target.os.tag == .windows) "NUL" else "/dev/null";
+
 const prelude_args_src = [_][]const u8{
     "--no-pager",
     "--no-optional-locks",
     "-c",
     "core.fsmonitor=false",
     "-c",
-    "core.hooksPath=/dev/null",
+    // A hooks directory no hook can live in. Native Windows git understands
+    // `NUL`; `/dev/null` is the POSIX device the same `-c` needs there.
+    "core.hooksPath=" ++ hooks_path_value,
     "-c",
     "log.showSignature=false",
 };
@@ -289,7 +297,13 @@ fn blockLazyFetch(base: *std.process.Environ.Map) Allocator.Error!void {
 pub fn environment(alloc: Allocator) Allocator.Error!std.process.Environ.Map {
     var map = std.process.Environ.Map.init(alloc);
     errdefer map.deinit();
-    try map.put("PATH", "/usr/bin:/bin");
+    if (comptime builtin.target.os.tag == .windows) {
+        // Native Windows git is installed anywhere and reaches its own helpers
+        // and the user's trusted filter programs through the machine PATH.
+        // That PATH is set by the machine, not written by the repository, so
+        // it stays; POSIX uses a fixed root-only PATH instead.
+        if (io_mod.getenv("PATH")) |path| try map.put("PATH", path);
+    } else try map.put("PATH", "/usr/bin:/bin");
     try map.put("LC_ALL", "C");
     try map.put("LANG", "C");
     try map.put("GIT_OPTIONAL_LOCKS", "0");
@@ -1299,7 +1313,7 @@ const store_prelude_args_src = [_][]const u8{
     "-c",
     "core.fsmonitor=false",
     "-c",
-    "core.hooksPath=/dev/null",
+    "core.hooksPath=" ++ hooks_path_value,
     // Store commands never fetch: git before 2.45 ignores GIT_NO_LAZY_FETCH,
     // and protocol.allow=never makes any fetch fail before it starts a
     // transport.
@@ -1582,14 +1596,14 @@ test "safe git argv turns off repository programs for every subcommand" {
     var argv: std.ArrayList([]const u8) = .empty;
     try appendCommand(arena, &argv, ready, .diff);
     const expected = [_][]const u8{
-        "/usr/bin/git",             "--no-pager",           "--no-optional-locks",
-        "-c",                       "core.fsmonitor=false", "-c",
-        "core.hooksPath=/dev/null", "-c",                   "log.showSignature=false",
-        "-c",                       "filter.lfs.clean=",    "-c",
-        "filter.lfs.smudge=",       "-c",                   "filter.lfs.process=",
-        "-c",                       "filter.evil.x.clean=", "-c",
-        "filter.evil.x.smudge=",    "-c",                   "filter.evil.x.process=",
-        "diff",                     "--no-ext-diff",        "--no-textconv",
+        "/usr/bin/git",                        "--no-pager",           "--no-optional-locks",
+        "-c",                                  "core.fsmonitor=false", "-c",
+        "core.hooksPath=" ++ hooks_path_value, "-c",                   "log.showSignature=false",
+        "-c",                                  "filter.lfs.clean=",    "-c",
+        "filter.lfs.smudge=",                  "-c",                   "filter.lfs.process=",
+        "-c",                                  "filter.evil.x.clean=", "-c",
+        "filter.evil.x.smudge=",               "-c",                   "filter.evil.x.process=",
+        "diff",                                "--no-ext-diff",        "--no-textconv",
         "--ignore-submodules=all",
     };
     try std.testing.expectEqual(expected.len, argv.items.len);
@@ -1599,7 +1613,10 @@ test "safe git argv turns off repository programs for every subcommand" {
 test "safe git environment keeps only fixed values and user config locations" {
     var env = try environment(std.testing.allocator);
     defer env.deinit();
-    try std.testing.expectEqualStrings("/usr/bin:/bin", env.get("PATH").?);
+    if (comptime builtin.target.os.tag == .windows) {
+        // Windows git needs the machine PATH to reach its own helpers.
+        if (io_mod.getenv("PATH")) |path| try std.testing.expectEqualStrings(path, env.get("PATH").?);
+    } else try std.testing.expectEqualStrings("/usr/bin:/bin", env.get("PATH").?);
     try std.testing.expectEqualStrings("0", env.get("GIT_OPTIONAL_LOCKS").?);
     try std.testing.expectEqualStrings("0", env.get("GIT_TERMINAL_PROMPT").?);
     try std.testing.expectEqualStrings("cat", env.get("GIT_PAGER").?);
@@ -2083,7 +2100,7 @@ test "safe git store argv turns off programs, reflogs, signing and index extensi
     try std.testing.expectEqualStrings("/usr/bin/git", argv.items[0]);
     for ([_][]const u8{
         "core.fsmonitor=false",
-        "core.hooksPath=/dev/null",
+        "core.hooksPath=" ++ hooks_path_value,
         "protocol.allow=never",
         "hook.evil.enabled=false",
         "core.logAllRefUpdates=false",
@@ -2191,7 +2208,7 @@ test "safe git capture store records the worktree without running repository pro
     try std.testing.expect(try scratch_entries.next(std.testing.io) == null);
 
     // The user's own git, with the planted programs blanked, records the same tree.
-    const blank = [_][]const u8{ "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "filter.evil.clean=", "-c", "filter.evil.process=" };
+    const blank = [_][]const u8{ "-c", "core.fsmonitor=false", "-c", "core.hooksPath=" ++ hooks_path_value, "-c", "filter.evil.clean=", "-c", "filter.evil.process=" };
     try repo.plain(repo.repo, &(blank ++ [_][]const u8{ "add", "-A" }));
     try std.testing.expectEqualStrings(try repo.plainOutput(repo.repo, &(blank ++ [_][]const u8{"write-tree"})), tree);
 

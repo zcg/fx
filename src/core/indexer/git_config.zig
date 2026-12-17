@@ -10,6 +10,7 @@
 //!   must over-approximate, such as finding filter drivers to disable.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const bounded_read = @import("bounded_read.zig");
@@ -629,13 +630,17 @@ fn entryPicksProgram(entry: *const Entry) bool {
 /// loaded in `values` mode. Memory belongs to `arena`.
 pub fn ignoreSettings(arena: Allocator, loaded: Loaded, context: *const Context) Allocator.Error!IgnoreSettings {
     var invalid: std.ArrayList([]const u8) = .empty;
+    // Windows filesystems are case-insensitive by default, so git's index and
+    // ignore rules fold case unless the repository explicitly sets
+    // core.ignorecase=false. POSIX keeps the byte-exact default.
+    const ignore_case_default = builtin.target.os.tag == .windows;
     const ignore_case = if (loaded.last("core", null, "ignorecase")) |entry|
         parseBool(entry.value) orelse blk: {
             try invalid.append(arena, "core.ignorecase");
-            break :blk false;
+            break :blk ignore_case_default;
         }
     else
-        false;
+        ignore_case_default;
 
     var object_format: ObjectFormat = .sha1;
     var i = loaded.entries.len;
@@ -769,6 +774,27 @@ fn testRepo(arena: Allocator, tmp: *std.testing.TmpDir, repo_path: []const u8, b
     context.global_override = null;
     context.no_system = true;
     return .{ .root = root, .context = context };
+}
+
+test "config ignorecase defaults to the filesystem's case sensitivity" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try testRepo(arena, &tmp, "repo", "main");
+
+    // With no setting, Windows folds case and POSIX does not.
+    const unset = try ignoreSettings(arena, try loadAll(arena, &repo.context), &repo.context);
+    try std.testing.expectEqual(builtin.target.os.tag == .windows, unset.ignore_case);
+
+    // An explicit value always wins, on every platform.
+    try writeTestFile(tmp.dir, "repo/.git/config", "[core]\nignorecase = false\n");
+    const off = try ignoreSettings(arena, try loadAll(arena, &repo.context), &repo.context);
+    try std.testing.expect(!off.ignore_case);
+    try writeTestFile(tmp.dir, "repo/.git/config", "[core]\nignorecase = true\n");
+    const on = try ignoreSettings(arena, try loadAll(arena, &repo.context), &repo.context);
+    try std.testing.expect(on.ignore_case);
 }
 
 test "config includes follow relative and home paths, skip missing files and stop at depth" {

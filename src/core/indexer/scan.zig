@@ -12,6 +12,7 @@
 //! folders it holds can vary between runs.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -71,9 +72,9 @@ const Rules = struct {
     prefix: []const u8,
     /// Worktree-relative paths of tracked files, of every folder above a
     /// tracked path, and of gitlinks.
-    tracked_files: std.StringHashMapUnmanaged(void) = .empty,
-    tracked_dirs: std.StringHashMapUnmanaged(void) = .empty,
-    gitlinks: std.StringHashMapUnmanaged(void) = .empty,
+    tracked_files: PathMap = .empty,
+    tracked_dirs: PathMap = .empty,
+    gitlinks: PathMap = .empty,
     /// The index file's bytes, which the three sets above borrow. Owned by
     /// the scan's allocator rather than an arena, since a large index would
     /// otherwise grow every later arena block.
@@ -88,6 +89,45 @@ const Rules = struct {
         return false;
     }
 };
+
+/// Hash-map context for tracked index paths. On a case-insensitive filesystem
+/// (Windows), git's index stores the on-disk spelling but the walk sees the
+/// name as typed, which can differ in case; matching must fold ASCII case.
+/// POSIX keeps byte-exact keys. Hashing lowercased bytes keeps the same
+/// equality contract as `eql`, so lookups with a different spelling find the
+/// entry.
+const PathContext = struct {
+    fold_case: bool,
+
+    fn hashLower(bytes: []const u8) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        var start: usize = 0;
+        for (bytes, 0..) |byte, index| {
+            const lower = std.ascii.toLower(byte);
+            if (lower != byte) {
+                hasher.update(bytes[start..index]);
+                hasher.update(&.{lower});
+                start = index + 1;
+            }
+        }
+        hasher.update(bytes[start..]);
+        return hasher.final();
+    }
+
+    pub fn hash(self: PathContext, bytes: []const u8) u64 {
+        if (!self.fold_case) return std.hash_map.hashString(bytes);
+        return hashLower(bytes);
+    }
+
+    pub fn eql(self: PathContext, a: []const u8, b: []const u8) bool {
+        if (!self.fold_case) return std.mem.eql(u8, a, b);
+        return std.ascii.eqlIgnoreCase(a, b);
+    }
+};
+
+/// The context is stateful only on Windows, where paths fold case. The maps
+/// borrow their keys from the index bytes and outlive no scan.
+const PathMap = std.HashMapUnmanaged([]const u8, void, PathContext, 80);
 
 const SourceRequest = struct {
     path: []const u8,
@@ -437,16 +477,17 @@ fn repositoryRules(arena: Allocator, index_alloc: Allocator, root: []const u8, r
         },
         .index => |index| {
             rules.index_bytes = index.data;
+            const path_context: PathContext = .{ .fold_case = rules.fold_case };
             for (index.entries) |entry| {
                 if (entry.gitlink) {
-                    try rules.gitlinks.put(arena, entry.path, {});
+                    try rules.gitlinks.putContext(arena, entry.path, {}, path_context);
                 } else {
-                    try rules.tracked_files.put(arena, entry.path, {});
+                    try rules.tracked_files.putContext(arena, entry.path, {}, path_context);
                 }
                 var slash = std.mem.findScalarLast(u8, entry.path, '/');
                 while (slash) |end| {
                     const parent = entry.path[0..end];
-                    const slot = try rules.tracked_dirs.getOrPut(arena, parent);
+                    const slot = try rules.tracked_dirs.getOrPutContext(arena, parent, path_context);
                     if (slot.found_existing) break;
                     slash = std.mem.findScalarLast(u8, parent, '/');
                 }
@@ -490,6 +531,7 @@ fn listDirectory(shared: *Shared, worker: *Worker, job: Job, children: *std.Arra
     const arena = worker.arena.allocator();
     const io = io_mod.getIo();
     const rules = shared.rules;
+    const path_context: PathContext = .{ .fold_case = rules.fold_case };
     var listing: Listing = .{ .rel = job.rel, .tracked = job.tracked, .excluded = job.excluded };
     defer worker.listings.append(shared.alloc, listing) catch shared.fail(error.OutOfMemory);
     if (shared.canceled()) return error.Canceled;
@@ -569,7 +611,7 @@ fn listDirectory(shared: *Shared, worker: *Worker, job: Job, children: *std.Arra
         }
         switch (kind) {
             .file, .sym_link => {
-                const tracked = rules.repository and rules.tracked_files.contains(rule_path);
+                const tracked = rules.repository and rules.tracked_files.containsContext(rule_path, path_context);
                 if (!tracked and (job.excluded or excludedPath(lists, rule_path, false, rules.fold_case))) continue;
                 if (overlong) {
                     _ = shared.overlong.fetchAdd(1, .acq_rel);
@@ -579,8 +621,8 @@ fn listDirectory(shared: *Shared, worker: *Worker, job: Job, children: *std.Arra
                 try files.append(arena, rel);
             },
             .directory => {
-                const gitlink = rules.repository and rules.gitlinks.contains(rule_path);
-                const tracked = rules.repository and rules.tracked_dirs.contains(rule_path);
+                const gitlink = rules.repository and rules.gitlinks.containsContext(rule_path, path_context);
+                const tracked = rules.repository and rules.tracked_dirs.containsContext(rule_path, path_context);
                 const excluded = !gitlink and (job.excluded or excludedPath(lists, rule_path, true, rules.fold_case));
                 if (excluded and !tracked) continue;
                 if (overlong) {
@@ -789,6 +831,43 @@ fn expectEntries(result: Result, expected: []const Entry) !void {
     for (expected, result.tree.entries) |want, have| {
         try std.testing.expectEqualStrings(want.path, have.path);
         try std.testing.expectEqual(want.kind, have.kind);
+    }
+}
+
+test "repository scan matches tracked paths case-insensitively on Windows" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tree = try TestTree.init(arena);
+    defer tree.tmp.cleanup();
+    // The index stores the on-disk spelling; the walk sees the typed one.
+    try tree.repo(arena, "repo", &.{
+        .{ .path = "Readme.TXT" },
+        .{ .path = "Src/Main.ZIG" },
+    });
+    try tree.file("repo/readme.txt", "r");
+    try tree.file("repo/src/main.zig", "s");
+    try tree.file("repo/untracked.txt", "u");
+
+    var result = try scan(std.testing.allocator, try std.Io.Dir.path.join(arena, &.{ tree.root, "repo" }), .{}, null);
+    defer result.deinit();
+    try std.testing.expect(result.tree.repository);
+
+    const found = struct {
+        fn has(entries: []const Entry, path: []const u8) bool {
+            for (entries) |entry| if (std.mem.eql(u8, entry.path, path)) return true;
+            return false;
+        }
+    }.has;
+
+    if (builtin.target.os.tag == .windows) {
+        try std.testing.expect(found(result.tree.entries, "readme.txt"));
+        try std.testing.expect(found(result.tree.entries, "src"));
+        try std.testing.expect(found(result.tree.entries, "src/main.zig"));
+    } else {
+        // On POSIX byte-exact matching keeps differently-cased files untracked.
+        try std.testing.expect(found(result.tree.entries, "readme.txt"));
+        try std.testing.expect(found(result.tree.entries, "untracked.txt"));
     }
 }
 
