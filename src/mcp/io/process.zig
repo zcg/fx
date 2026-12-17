@@ -713,17 +713,30 @@ pub const Process = struct {
             .stderr = .pipe,
             // A new process group, led by the server.
             .pgid = if (builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) 0 else null,
+            // On Windows the server is spawned suspended and resumed only after
+            // it is inside its job, so no wrapper can start a descendant that
+            // escapes the job in the window between spawn and assignment.
+            .start_suspended = builtin.target.os.tag == .windows,
         }) catch |err| {
             p.gpa.destroy(stdin);
             return err;
         };
         const child = spawned.child;
         const pid = child.id.?;
-        if (comptime builtin.target.os.tag == .windows) _ = windows_terminate.CloseHandle(child.thread_handle);
-        // The server goes into a job before anything else can fail, so the
-        // tree it starts is owned from its first moment.
+        // The server is still suspended here, so it has started no descendant
+        // yet: assigning it now puts the whole tree under the job from its
+        // first moment. Assigning an already-running process would not capture
+        // grandchildren a wrapper had already spawned.
         if (comptime builtin.target.os.tag == .windows) {
             p.job = job_mod.assign(pid);
+            // Always resume the primary thread, even when the assignment
+            // failed and degraded to a no-op job: a server left suspended
+            // would never run. std exposes no kernel32 ResumeThread wrapper,
+            // but NtResumeThread is std-only and is what std itself uses to
+            // resume a suspended thread. Ignore the status, as the command
+            // path does: there is no recovery from a failure to resume here.
+            _ = std.os.windows.ntdll.NtResumeThread(child.thread_handle, null);
+            _ = windows_terminate.CloseHandle(child.thread_handle);
         }
         p.pid_lock.lockUncancelable(p.io);
         p.pid = pid;
