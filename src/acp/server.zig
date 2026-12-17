@@ -1565,7 +1565,17 @@ fn serve(
         takeEndedStartupRead(&state);
         catalog_update.sendLanded(&state, alloc);
         if (catalog_update.waitForInputOrLoad(&state, &reader)) continue;
-        const line_result = reader.readLine(alloc) catch break;
+        const line_result = reader.readLine(alloc) catch |err| {
+            if (err == error.Utf16NotSupported) {
+                // A Windows client may open the stream as UTF-16. ACP frames
+                // are UTF-8 JSON; say so before ending the connection.
+                state.writer.writeError(alloc, null, .{
+                    .code = ErrorCode.invalid_request,
+                    .message = "UTF-16 input is not supported; send UTF-8",
+                }) catch {};
+            }
+            break;
+        };
         if (line_result == null) break;
         const line = switch (line_result.?) {
             .overflow => {

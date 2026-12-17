@@ -2073,10 +2073,12 @@ fn verifyPrivateDirectory(dir: std.Io.Dir) !void {
 /// The handle must come from an `openDir` that requested iteration. Linux returns an
 /// `O_PATH` descriptor otherwise, and `fsync` rejects those with `EBADF`.
 ///
-/// Windows has no `fsync` and no directory handle to give it: a directory
-/// opened with `FILE_FLAG_BACKUP_SEMANTICS` takes `FlushFileBuffers`, which
-/// asks the volume to write what it holds for that entry. That is the same
-/// promise the POSIX call makes for the rename and create that came before.
+/// On Windows this is a no-op: `windowsFlushDirectory` returns without asking
+/// the volume to flush the directory's name entry. See that function's comment
+/// for why Windows offers no usable directory-sync call here. Callers pair this
+/// with the file's own sync before the rename, so file data is durable; the
+/// one thing left unflushed is the directory entry, which is a platform
+/// limitation rather than a reported failure.
 pub fn syncVerifiedDir(dir: std.Io.Dir) !void {
     if (comptime builtin.target.os.tag == .windows) return windowsFlushDirectory(dir.handle);
     while (true) {
@@ -2093,17 +2095,17 @@ pub fn syncVerifiedDir(dir: std.Io.Dir) !void {
     }
 }
 
-/// Windows has no way to flush a directory, so this reports that there is
-/// nothing left to ask.
+/// Windows has no directory-sync call fx can use, so this reports that there
+/// is nothing left to ask and the state stays as durable as the platform
+/// allows.
 ///
 /// POSIX makes a rename or a create durable by syncing the directory, and fx
 /// pairs every durable write with this call. Windows offers no equivalent:
 /// `FlushFileBuffers` and the `NtFlushBuffersFile` it wraps both answer
 /// `STATUS_ACCESS_DENIED` for a directory handle, because a directory opened
 /// for backup semantics is not open for writing and the flush would have to
-/// update its timestamps. Measured on Windows 11 with `zig build probe-dir-sync`
-/// and again with a probe that called `FlushFileBuffers` on the handle
-/// `openDir` returns.
+/// update its timestamps. `zig build probe-dir-sync` confirms that the
+/// directory handle `openDir` returns cannot be flushed on Windows 11.
 ///
 /// The file's own data is flushed by the caller before the rename, so what
 /// remains unflushed is the name entry in the directory. Refusing here would
@@ -3145,6 +3147,21 @@ pub fn writeFd(fd: std.posix.fd_t, bytes: []const u8) !void {
     }
     const file = fileFromHandle(fd);
     return file.writeStreamingAll(getIo(), bytes);
+}
+
+/// Writes all of `bytes` to a standard stream `File`, choosing the same
+/// Windows console path as `writeFd`. ACP's stdout uses this so a console
+/// handle takes `WriteConsoleW` (which sends UTF-16 code units and does not
+/// rewrite LF into CRLF) instead of `NtWriteFile` (which a console rejects and
+/// which a text-mode handle could otherwise translate). Pipes, files and
+/// every POSIX stream still go straight through `writeStreamingAll`, so their
+/// bytes are unchanged.
+pub fn writeStreamAll(file: std.Io.File, io: std.Io, bytes: []const u8) !void {
+    if (comptime builtin.target.os.tag == .windows) {
+        if (bytes.len == 0) return;
+        if (isConsoleHandle(file.handle)) return windowsWriteAll(file.handle, bytes);
+    }
+    return file.writeStreamingAll(io, bytes);
 }
 
 /// Writes every byte with `WriteConsoleW`, in pieces as large as the call

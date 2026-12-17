@@ -1,0 +1,7 @@
+[
+  "cli.test.ts",
+  "codemode-admission.test.ts",
+  "mcp-stdio.test.ts",
+  "session-recovery.test.ts",
+  "web-fetch-live.test.ts"
+]

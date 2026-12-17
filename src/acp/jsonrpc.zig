@@ -423,7 +423,10 @@ pub const Writer = struct {
         if (self.callback) |callback| {
             try callback.write_fn(callback.context, slice);
         } else {
-            try self.stdout.writeStreamingAll(io, slice);
+            // On Windows a console stdout must not go through NtWriteFile, and
+            // LF frame separators must not be rewritten as CRLF. The helper
+            // picks WriteConsoleW for a console and leaves pipes/files alone.
+            try io_mod.writeStreamAll(self.stdout, io, slice);
         }
     }
 
@@ -466,6 +469,10 @@ pub const Reader = struct {
     /// Set once a read found the end of the input. Nothing reads after it: a
     /// terminal reports its end only once.
     ended: bool = false,
+    /// Whether the next line returned is the first of the stream. Only the
+    /// first line may carry a byte-order mark, which is stripped before the
+    /// line reaches the JSON parser.
+    at_stream_start: bool = true,
 
     const Grown = struct { bytes: []u8, alloc: Allocator };
 
@@ -588,8 +595,11 @@ pub const Reader = struct {
                 }
                 self.pos += nl_pos + 1;
                 if (overflow) return .overflow;
-                if (line_buf.items.len == 0) continue;
-                return .{ .line = try line_buf.toOwnedSlice(alloc) };
+                const finished = try self.finishLine(alloc, &line_buf);
+                if (finished) |line| return line;
+                // A blank line (or one that was only a BOM/CR) is not a frame.
+                line_buf.clearAndFree(alloc);
+                continue;
             }
 
             if (!overflow and self.pos < self.len and !try appendFrameChunk(
@@ -605,8 +615,49 @@ pub const Reader = struct {
             // Every byte read ahead is taken, so reads go back to `buf`.
             self.freeGrown();
             self.len = self.readFromSource();
+            // A trailing fragment with no newline is not a complete frame and
+            // is dropped, exactly as before: a BOM only matters on a complete
+            // first line, which always ends here with a newline.
             if (self.len == 0) return if (overflow) .overflow else null;
         }
+    }
+
+    /// Turns the accumulated bytes into a line: strips a byte-order mark on
+    /// the first line, drops a trailing CR from a CRLF pair, and refuses a
+    /// UTF-16 stream with a clear error rather than feeding its NUL bytes to
+    /// the JSON parser. Returns null for an empty line, which the caller skips
+    /// (blank lines were never frames). POSIX/UTF-8 input without a BOM or CR
+    /// is returned unchanged.
+    fn finishLine(
+        self: *Reader,
+        alloc: Allocator,
+        line_buf: *std.ArrayList(u8),
+    ) !?LineRead {
+        const was_first = self.at_stream_start;
+        self.at_stream_start = false;
+        if (line_buf.items.len == 0) return null;
+
+        var bytes = line_buf.items;
+        if (was_first) {
+            if (bytes.len >= 3 and bytes[0] == 0xEF and bytes[1] == 0xBB and bytes[2] == 0xBF) {
+                bytes = bytes[3..];
+            } else if (bytes.len >= 2 and
+                ((bytes[0] == 0xFF and bytes[1] == 0xFE) or
+                    (bytes[0] == 0xFE and bytes[1] == 0xFF)))
+            {
+                return error.Utf16NotSupported;
+            }
+        }
+        // A CRLF client's line arrives as "...}\r"; the frame is everything
+        // before the CR. A lone CR elsewhere in the line is preserved.
+        if (bytes.len > 0 and bytes[bytes.len - 1] == '\r') bytes = bytes[0 .. bytes.len - 1];
+        if (bytes.len == 0) return null;
+        // Hand the buffer straight over when nothing was trimmed, as before;
+        // only a stripped BOM or CR needs a compacting copy.
+        if (bytes.ptr == line_buf.items.ptr and bytes.len == line_buf.items.len) {
+            return .{ .line = try line_buf.toOwnedSlice(alloc) };
+        }
+        return .{ .line = try alloc.dupe(u8, bytes) };
     }
 
     fn appendFrameChunk(
@@ -690,6 +741,62 @@ test "Reader accepts an exact fragmented frame" {
         },
         .overflow => return error.TestUnexpectedResult,
     }
+}
+
+test "Reader trims a trailing CR from CRLF frames without touching LF frames" {
+    const alloc = std.testing.allocator;
+    var source = ChunkedTestSource{
+        .bytes = "{\"id\":1}\r\n{\"id\":2}\r\n{\"id\":3}\n",
+        // Split in the middle of the CR/LF pair as a chunked pipe would.
+        .max_chunk = 9,
+    };
+    var reader = Reader.initForTesting(&source, ChunkedTestSource.read);
+    for ([_][]const u8{ "{\"id\":1}", "{\"id\":2}", "{\"id\":3}" }) |expected| {
+        const line = (try reader.readLine(alloc)).?.line;
+        defer alloc.free(line);
+        try std.testing.expectEqualStrings(expected, line);
+    }
+    try std.testing.expect((try reader.readLine(alloc)) == null);
+}
+
+test "Reader strips a UTF-8 BOM only from the first frame" {
+    const alloc = std.testing.allocator;
+    // A BOM can be split from the JSON that follows it across reads.
+    var source = ChunkedTestSource{
+        .bytes = "\xEF\xBB\xBF{\"id\":1}\n{\"id\":2}\n",
+        .max_chunk = 2,
+    };
+    var reader = Reader.initForTesting(&source, ChunkedTestSource.read);
+    const first = (try reader.readLine(alloc)).?.line;
+    defer alloc.free(first);
+    try std.testing.expectEqualStrings("{\"id\":1}", first);
+    const second = (try reader.readLine(alloc)).?.line;
+    defer alloc.free(second);
+    try std.testing.expectEqualStrings("{\"id\":2}", second);
+}
+
+test "Reader rejects a UTF-16 BOM with a clear error" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "\xFF\xFE{\"id\":1}\n", "\xFE\xFF{\"id\":1}\n" }) |bytes| {
+        var source = ChunkedTestSource{ .bytes = bytes, .max_chunk = 1 };
+        var reader = Reader.initForTesting(&source, ChunkedTestSource.read);
+        try std.testing.expectError(error.Utf16NotSupported, reader.readLine(alloc));
+    }
+}
+
+test "Reader keeps a BOM byte sequence that appears after the first line" {
+    const alloc = std.testing.allocator;
+    var source = ChunkedTestSource{
+        .bytes = "{}\n\xEF\xBB\xBFnot-a-bom\n",
+        .max_chunk = 64,
+    };
+    var reader = Reader.initForTesting(&source, ChunkedTestSource.read);
+    const first = (try reader.readLine(alloc)).?.line;
+    defer alloc.free(first);
+    try std.testing.expectEqualStrings("{}", first);
+    const second = (try reader.readLine(alloc)).?.line;
+    defer alloc.free(second);
+    try std.testing.expectEqualStrings("\xEF\xBB\xBFnot-a-bom", second);
 }
 
 test "Reader drains one oversized fragmented frame and resumes at the next frame" {

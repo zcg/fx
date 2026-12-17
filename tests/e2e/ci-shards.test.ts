@@ -671,6 +671,35 @@ describe("macOS platform E2E list", () => {
   });
 });
 
+describe("Windows platform E2E list", () => {
+  const listed: unknown = JSON.parse(
+    readFileSync(join(import.meta.dir, "windows-platform-tests.json"), "utf8"),
+  );
+  const rootTests = readdirSync(import.meta.dir).filter((name) => name.endsWith(".test.ts"));
+
+  test("names existing root E2E files once, in sorted order", () => {
+    expect(Array.isArray(listed)).toBe(true);
+    const names = listed as string[];
+    expect(names.length).toBeGreaterThan(0);
+    for (const name of names) expect(rootTests).toContain(name);
+    expect(names).toEqual([...new Set(names)].sort());
+  });
+
+  test("includes every E2E file that branches on win32", () => {
+    // Both `platform()` (from node:os helpers) and `process.platform` are used
+    // in the suite; match either form with an equality or inequality check.
+    const platformBranch = /\b(?:process\.)?platform(\(\))?\s*[!=]==\s*["']win32["']/;
+    // A listed file needs no read, and a search of the raw bytes skips a file
+    // that never names platform before any decoding.
+    const missing = rootTests.filter((name) => {
+      if ((listed as string[]).includes(name)) return false;
+      const bytes = readFileSync(join(import.meta.dir, name));
+      return bytes.indexOf("platform") >= 0 && platformBranch.test(bytes.toString("utf8"));
+    });
+    expect(missing).toEqual([]);
+  });
+});
+
 describe("parts of a split E2E file", () => {
   test("parsePart reads <part>/<parts> and rejects every other form, also numbers too big to read exactly", () => {
     expect(parsePart(undefined)).toBeUndefined();
