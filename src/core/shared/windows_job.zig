@@ -40,10 +40,14 @@ pub const Job = if (supported) struct {
         self.handle = null;
     }
 
-    /// Releases the handle without ending the processes. Used when the command
-    /// already finished on its own: its children are then its own business, and
-    /// killing them would end something the user started on purpose. The handle
-    /// is cleared afterwards, so a second `deinit` or `terminate` is a no-op.
+    /// Releases the handle without an explicit `TerminateJobObject`. Used when
+    /// the command already finished on its own: its children are then its own
+    /// business, and issuing a termination for them would end something the
+    /// user started on purpose. Because the job carries
+    /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, closing the last handle still ends
+    /// any process that outlived the command, by the kernel's own rule rather
+    /// than an explicit terminate. The handle is cleared afterwards, so a
+    /// second `deinit` or `terminate` is a no-op.
     pub fn deinit(self: *Job) void {
         const handle = self.handle orelse return;
         _ = windows.CloseHandle(handle);
