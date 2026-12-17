@@ -376,11 +376,29 @@ fn containsService(service: []const u8) Error!host.SecretStorePresence {
 }
 
 pub fn loadOAuthSession(alloc: std.mem.Allocator) !?[]u8 {
-    return loadMcpValueMacControlled(alloc, effectiveServiceName(oauth_session_service_name), null);
+    return loadSessionValue(alloc, effectiveServiceName(oauth_session_service_name));
 }
 
 pub fn loadGoogleSession(alloc: std.mem.Allocator) Error!?[]u8 {
-    return loadMcpValueMacControlled(alloc, effectiveServiceName(google_session_service_name), null);
+    return loadSessionValue(alloc, effectiveServiceName(google_session_service_name));
+}
+
+/// Reads one sign-in session from the platform's secret store. The Mac path
+/// keeps the JXA keychain item format these sessions have always used; the
+/// Windows path uses the same Credential Manager call as every other secret
+/// in this module.
+fn loadSessionValue(alloc: std.mem.Allocator, service: []const u8) Error!?[]u8 {
+    if (comptime windows_credentials.supported) {
+        try requireKeychainAllowed();
+        var account_buf: AccountBuffer = undefined;
+        const account = try accountName(&account_buf);
+        return windows_credentials.load(alloc, service, account) catch |err| switch (err) {
+            error.NotFound => null,
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.KeychainReadFailed,
+        };
+    }
+    return loadMcpValueMacControlled(alloc, service, null);
 }
 
 fn loadFromService(alloc: std.mem.Allocator, service: []const u8) !?[]u8 {
@@ -682,11 +700,11 @@ pub fn storeOAuthSession(value: []const u8) Error!void {
     if (value.len == 0 or value.len > max_oauth_session_bytes) {
         return error.KeychainWriteFailed;
     }
-    return storeMcpValueMac(effectiveServiceName(oauth_session_service_name), value);
+    return storeSessionValue(effectiveServiceName(oauth_session_service_name), value);
 }
 
 pub fn deleteOAuthSession(alloc: std.mem.Allocator) Error!bool {
-    return deleteMcpValueMac(alloc, effectiveServiceName(oauth_session_service_name));
+    return deleteSessionValue(alloc, effectiveServiceName(oauth_session_service_name));
 }
 
 pub fn storeGoogleSession(value: []const u8) Error!void {
@@ -694,11 +712,33 @@ pub fn storeGoogleSession(value: []const u8) Error!void {
     if (value.len == 0 or value.len > max_google_session_bytes) {
         return error.KeychainWriteFailed;
     }
-    return storeMcpValueMac(effectiveServiceName(google_session_service_name), value);
+    return storeSessionValue(effectiveServiceName(google_session_service_name), value);
 }
 
 pub fn deleteGoogleSession(alloc: std.mem.Allocator) Error!bool {
-    return deleteMcpValueMac(alloc, effectiveServiceName(google_session_service_name));
+    return deleteSessionValue(alloc, effectiveServiceName(google_session_service_name));
+}
+
+/// Stores one sign-in session in the platform's secret store. The length
+/// checks stay in the callers; the Mac path keeps the JXA keychain format.
+fn storeSessionValue(service: []const u8, value: []const u8) Error!void {
+    if (comptime windows_credentials.supported) {
+        var account_buf: AccountBuffer = undefined;
+        const account = try accountName(&account_buf);
+        return windows_credentials.store(std.heap.c_allocator, service, account, value) catch
+            error.KeychainWriteFailed;
+    }
+    return storeMcpValueMac(service, value);
+}
+
+/// Deletes one sign-in session from the platform's secret store.
+fn deleteSessionValue(alloc: std.mem.Allocator, service: []const u8) Error!bool {
+    if (comptime windows_credentials.supported) {
+        var account_buf: AccountBuffer = undefined;
+        const account = try accountName(&account_buf);
+        return windows_credentials.remove(alloc, service, account) catch error.KeychainDeleteFailed;
+    }
+    return deleteMcpValueMac(alloc, service);
 }
 
 /// Returns error.KeychainItemNotFound when no sign-out is kept.
