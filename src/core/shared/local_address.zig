@@ -5,6 +5,17 @@
 //! again, and the kernel does not close it. Binding a scratch datagram socket
 //! to the address fails with `EADDRNOTAVAIL` once no interface holds it.
 //! Other targets than macOS and Linux never report an address missing.
+//!
+//! Windows stays unsupported. The probe below works by binding a scratch
+//! datagram socket to the connection's local address; Winsock does not reject
+//! a bind to a stale local address the way BSD and Linux do, so a false
+//! "present" answer would let a dead connection be reused. A dead-peer probe
+//! (`GetPeerName` / `getsockopt(SO_ERROR)`) answers a different question: it
+//! reports the peer on the connection as it stood, not whether a network
+//! change left the local address unowned, and on Windows a stale TCP
+//! connection only surfaces that after a write. Neither is a reliable
+//! replacement here, so Windows keeps the conservative "address present"
+//! answer and `addressGone` never drops a pooled connection there.
 const std = @import("std");
 const builtin = @import("builtin");
 

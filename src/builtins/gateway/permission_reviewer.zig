@@ -252,20 +252,6 @@ fn sendGatewayReview(
     } };
 }
 
-/// A transport failure that may clear on its own. Every transport error that
-/// is not clearly permanent is retried once with a fresh deadline, because a
-/// single dropped connection must not discard a completed review. `Unexpected`
-/// belongs here: std reports an operating-system status it has no mapping for
-/// as that, and on Windows an AFD read that ends because the connection closed
-/// under it produces exactly that status, so treating it as permanent turns an
-/// ordinary disconnect into a wasted review.
-pub fn isTransientTransportError(err: anyerror) bool {
-    return gateway_client.isRetryableGatewayError(err) or
-        err == error.Unexpected or
-        err == error.InputOutput or
-        err == error.SystemResources;
-}
-
 fn mapTransportError(
     err: anyerror,
     cancel_flag: *std.atomic.Value(bool),

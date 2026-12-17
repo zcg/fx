@@ -14,8 +14,10 @@ const Allocator = std.mem.Allocator;
 
 pub const native_opener = host.UrlOpener{
     .open_fn = openUrlForHost,
-    // As `launchUrl` does: only these start a launcher.
-    .starts_child = builtin.target.os.tag == .macos or builtin.target.os.tag == .linux,
+    // `start` is a cmd.exe builtin that launches the URL handler in a new
+    // child process, so Windows starts a child here too, as the other two
+    // launchers do.
+    .starts_child = true,
 };
 
 fn openUrlForHost(_: ?*anyopaque, alloc: Allocator, url: []const u8) host.UrlOpenError!bool {
@@ -91,14 +93,16 @@ fn launchUrl(
 /// cmd reads `&`, `^`, `|`, `<`, and `>` as operators even inside an argument,
 /// so a URL carrying a query string (`?a=1&b=2`) would be cut at the `&` and
 /// the rest run as a second command. Each one is prefixed with `^`, which is
-/// cmd's own escape. A percent sign is left alone: `start` passes the URL to
-/// the shell's URL handler, not back through cmd.
+/// cmd's own escape. cmd also expands `%VAR%` pairs in an argument before
+/// `start` sees it: an OAuth state with two percent escapes (`%XX%YY`) would
+/// otherwise be read as an environment variable named `XX` and expanded away.
+/// Each `%` is escaped as `^%` so percent-encoded URLs reach the handler whole.
 fn escapeForCmdStart(alloc: Allocator, url: []const u8) Allocator.Error![]u8 {
     var escaped: std.ArrayList(u8) = .empty;
     errdefer escaped.deinit(alloc);
     for (url) |byte| {
         switch (byte) {
-            '&', '^', '|', '<', '>', '(', ')', '"' => try escaped.append(alloc, '^'),
+            '&', '^', '|', '<', '>', '(', ')', '"', '%' => try escaped.append(alloc, '^'),
             else => {},
         }
         try escaped.append(alloc, byte);
@@ -167,6 +171,21 @@ test "the Windows launcher escapes cmd operators in the URL" {
     // The `&` is escaped, so cmd cannot read the rest as a second command.
     try std.testing.expectEqualStrings(
         "cmd.exe /c start  http://localhost:3000/cb?a=1^&b=2",
+        mock.argv_joined.items,
+    );
+}
+
+test "the Windows launcher escapes percent signs in OAuth state URLs" {
+    const alloc = std.testing.allocator;
+    var mock = MockLauncher{};
+    defer mock.deinit(alloc);
+    try std.testing.expectEqual(
+        LaunchOutcome.opened,
+        launchUrl(alloc, "http://localhost/cb?state=%3A%2F%2F", .windows, mock.launcher()),
+    );
+    // Each `%` is escaped so cmd cannot expand `%XX%YY` as a variable name.
+    try std.testing.expectEqualStrings(
+        "cmd.exe /c start  http://localhost/cb?state=^%3A^%2F^%2F",
         mock.argv_joined.items,
     );
 }

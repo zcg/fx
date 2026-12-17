@@ -168,7 +168,15 @@ pub const Failure = struct {
             .timed_out
         else if (network) |cause| switch (cause) {
             .connectivity_lost => .offline,
-            .transport_interrupted, .stream_stalled, .unreadable_reply, .unnamed_os_error => .dropped,
+            .transport_interrupted, .stream_stalled, .unreadable_reply => .dropped,
+            // `error.Unexpected` stands for an OS error code Zig has no name
+            // for. The main chat resends that cause a bounded number of times
+            // (`request_recovery.max_unnamed_os_errors`), but this retry has
+            // no per-error cap: treating it as a temporary drop would resend
+            // it until the whole two-minute budget ran out on a cause fx
+            // cannot name. Treat it as a send that cannot pass and let the
+            // person decide instead.
+            .unnamed_os_error => .rejected,
         } else .rejected;
         return .{ .kind = kind, .error_name = @errorName(err) };
     }
@@ -375,6 +383,10 @@ test "transport errors map to the failure kinds the main chat uses" {
     try testing.expectEqual(Failure.Kind.offline, Failure.ofError(error.ConnectionSetupTimedOut, .connectivity_lost).kind);
     try testing.expectEqual(Failure.Kind.dropped, Failure.ofError(error.ConnectionResetByPeer, .transport_interrupted).kind);
     try testing.expectEqual(Failure.Kind.dropped, Failure.ofError(error.StreamStalled, .stream_stalled).kind);
+    // An unnamed OS error has no per-error cap in the review retry, so it is
+    // not classed as a temporary drop that would burn the whole budget.
+    try testing.expectEqual(Failure.Kind.rejected, Failure.ofError(error.Unexpected, .unnamed_os_error).kind);
+    try testing.expect(!Failure.ofError(error.Unexpected, .unnamed_os_error).temporary());
     try testing.expectEqualStrings("ConnectionSetupTimedOut", Failure.ofError(error.ConnectionSetupTimedOut, .connectivity_lost).error_name);
     try testing.expectEqual(Failure.Kind.dropped, Failure.ofHttpStatus(408, null).kind);
     try testing.expectEqual(@as(u16, 503), Failure.ofHttpStatus(503, 3).http_status);

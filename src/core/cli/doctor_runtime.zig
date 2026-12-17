@@ -37,6 +37,7 @@ const skill_contract = @import("../skills/skill_contract.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
 const skill_loading = @import("../skills/skill_loading.zig");
 const hook_verbs = @import("hook_verbs.zig");
+const tls_roots = @import("../shared/tls_roots.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const doctor_areas = @import("doctor_areas.zig");
 
@@ -77,11 +78,16 @@ pub const CheckName = enum {
     shell,
     console,
     credentials,
+    tls_roots,
+    input_cp,
+    clipboard,
+    long_paths,
+    sound,
 
     pub fn area(name: CheckName) Area {
         return switch (name) {
-            .workspace, .install, .shell => .install,
-            .config, .env, .hooks, .env_secrets, .fast_talker, .startup, .profiles, .console => .config,
+            .workspace, .install, .shell, .clipboard, .long_paths, .sound => .install,
+            .config, .env, .hooks, .env_secrets, .fast_talker, .startup, .profiles, .console, .tls_roots, .input_cp => .config,
             .auth, .provider, .model, .credentials => .auth,
             .mcp_config, .mcp => .mcp,
             .state, .session, .sessions => .sessions,
@@ -319,6 +325,29 @@ fn appendWindowsChecks(
         try appendCheckOwnedFix(checks, alloc, .console, status.kind, try alloc.dupe(u8, status.detail), null);
     }
 
+    // The input code page is a separate console setting from the output one:
+    // a redirected run has neither, and a mismatched input page mangles paths
+    // and arguments fx reads from the keyboard.
+    if (consoleInputCodePageStatus()) |status| {
+        try appendCheckOwnedFix(checks, alloc, .input_cp, status.kind, try alloc.dupe(u8, status.detail), null);
+    }
+
+    // TLS roots come from Windows' own trust store unless SSL_CERT_FILE is
+    // set. Whether that store holds a given root is not probed here; the one
+    // thing statically knowable is whether the override is in play.
+    if (io_mod.getenv(tls_roots.cert_file_env)) |cert_file| {
+        const detail = try fmt_rt.allocPrint(alloc, "{s} is set to {s}; that PEM file adds to the Windows trust store", .{ tls_roots.cert_file_env, cert_file });
+        try appendCheckOwnedFix(checks, alloc, .tls_roots, .ok, detail, null);
+    } else {
+        try appendCheck(checks, alloc, .tls_roots, .ok, "TLS roots come from the Windows trust store; SSL_CERT_FILE is not set; store contents are not checked here");
+    }
+
+    // These Windows facilities matter to fx but cannot be verified safely
+    // from a static check. State that plainly rather than claim a probe ran.
+    try appendCheck(checks, alloc, .clipboard, .ok, "clipboard uses Windows APIs in-process on Windows (no clipboard child process is started); content is not checked");
+    try appendCheck(checks, alloc, .long_paths, .ok, "long-path support depends on the system LongPathsEnabled setting and fx's manifest; not checked here");
+    try appendCheck(checks, alloc, .sound, .ok, "sound playback uses the Windows sound APIs; device availability is not checked here");
+
     // Where credentials live. Windows stores secrets in the Credential Manager,
     // whose blobs are encrypted by DPAPI, just as macOS uses the Keychain. This
     // check states that platform default without probing which backend is active,
@@ -330,7 +359,7 @@ fn appendWindowsChecks(
         .ok,
         try alloc.dupe(u8, "by default stored in Windows Credential Manager and encrypted with DPAPI, not in the profile file; " ++
             "only an explicit FX_DISABLE_KEYCHAIN opts back into the unencrypted profile file; " ++
-            "this check states the platform default and did not verify which backend is active"),
+            "DPAPI availability and the active backend are not checked here"),
         null,
     );
 }
@@ -355,8 +384,18 @@ fn consoleCodePageStatus() ?ConsoleCodePageStatus {
     return .{ .kind = .warn, .detail = "output code page is not UTF-8; fx sets it while it runs, and non-ASCII text in other programs may look wrong" };
 }
 
+/// What the console's input code page currently is.
+fn consoleInputCodePageStatus() ?ConsoleCodePageStatus {
+    if (comptime builtin.target.os.tag != .windows) return null;
+    const code_page = kernel32.GetConsoleCP();
+    if (code_page == 0) return null; // no console attached; input page does not apply
+    if (code_page == 65001) return .{ .kind = .ok, .detail = "input code page is UTF-8 (65001)" };
+    return .{ .kind = .warn, .detail = "input code page is not UTF-8; non-ASCII keyboard input may be read wrong" };
+}
+
 const kernel32 = if (builtin.target.os.tag != .windows) struct {} else struct {
     extern "kernel32" fn GetConsoleOutputCP() callconv(.winapi) u32;
+    extern "kernel32" fn GetConsoleCP() callconv(.winapi) u32;
 };
 
 /// The checks that do not depend on the settings: git, skills, themes, and
