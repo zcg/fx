@@ -46,15 +46,26 @@ pub const FxHomeError = error{ FxHomeNotAbsolute, FxHomeIsRoot, FxHomeIsHome };
 
 /// Points every profile path at `value`, which must be an absolute path
 /// other than `/` and other than `home`: fx keeps its folder private, which
-/// would close the home folder to everyone else. Trailing slashes are
+/// would close the home folder to everyone else. Trailing path separators are
 /// ignored, and an empty value leaves the default. `value` must outlive the
 /// process, as an environment string does.
 pub fn useFxHome(value: []const u8, home: ?[]const u8) FxHomeError!void {
-    const trimmed = std.mem.trimEnd(u8, value, "/");
+    // Windows accepts both '/' and '\\' as separators; POSIX treats '\\' as an
+    // ordinary filename byte, so only '/' is trimmed there.
+    const windows = comptime @import("builtin").target.os.tag == .windows;
+    const separators = if (windows) "/\\" else "/";
+    const trimmed = std.mem.trimEnd(u8, value, separators);
     if (value.len == 0) return;
     if (!std.Io.Dir.path.isAbsolute(value)) return error.FxHomeNotAbsolute;
     if (trimmed.len == 0) return error.FxHomeIsRoot;
-    if (home) |path| if (std.mem.eql(u8, trimmed, std.mem.trimEnd(u8, path, "/"))) return error.FxHomeIsHome;
+    if (home) |path| {
+        const home_trimmed = std.mem.trimEnd(u8, path, separators);
+        const same = if (windows)
+            std.ascii.eqlIgnoreCase(trimmed, home_trimmed)
+        else
+            std.mem.eql(u8, trimmed, home_trimmed);
+        if (same) return error.FxHomeIsHome;
+    }
     fx_home = trimmed;
 }
 
@@ -496,4 +507,46 @@ test "agent profiles and host records follow FX_HOME" {
     const moved_hosts = try hostsDir(alloc, "/h");
     defer alloc.free(moved_hosts);
     try std.testing.expectEqualStrings("/tmp/fx-profile/hosts", moved_hosts);
+}
+
+test "useFxHome trims trailing separators on every platform" {
+    defer resetFxHomeForTest();
+    resetFxHomeForTest();
+
+    // A trailing '/' is ignored everywhere.
+    try useFxHome("/tmp/fx-profile///", "/Users/me");
+    try std.testing.expectEqualStrings("/tmp/fx-profile", fx_home.?);
+
+    // A trailing '\\' is a separator only on Windows; on POSIX it is an
+    // ordinary filename byte and must be preserved.
+    if (comptime @import("builtin").target.os.tag == .windows) {
+        resetFxHomeForTest();
+        try useFxHome("C:\\fx-state\\\\/", "C:\\Users\\me");
+        try std.testing.expectEqualStrings("C:\\fx-state", fx_home.?);
+    } else {
+        resetFxHomeForTest();
+        try useFxHome("/tmp/fx\\", "/home/me");
+        try std.testing.expectEqualStrings("/tmp/fx\\", fx_home.?);
+    }
+}
+
+test "useFxHome detects the home folder with platform separators and case" {
+    defer resetFxHomeForTest();
+    resetFxHomeForTest();
+
+    if (comptime @import("builtin").target.os.tag == .windows) {
+        // Both trailing separators are trimmed on both sides of the compare,
+        // and Windows paths compare case-insensitively.
+        try std.testing.expectError(error.FxHomeIsHome, useFxHome("C:\\Users\\Me\\", "c:\\users\\me"));
+        try std.testing.expectError(error.FxHomeIsHome, useFxHome("C:\\Users\\me", "C:\\Users\\Me\\\\"));
+        // A genuinely different folder is still accepted.
+        try useFxHome("C:\\fx-state\\", "C:\\Users\\me");
+        try std.testing.expectEqualStrings("C:\\fx-state", fx_home.?);
+    } else {
+        // POSIX stays byte-exact and case-sensitive.
+        try std.testing.expectError(error.FxHomeIsHome, useFxHome("/home/me/", "/home/me"));
+        try std.testing.expectError(error.FxHomeIsHome, useFxHome("/home/me", "/home/me///"));
+        try useFxHome("/home/Me", "/home/me");
+        try std.testing.expectEqualStrings("/home/Me", fx_home.?);
+    }
 }

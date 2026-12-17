@@ -5853,7 +5853,7 @@ fn mainC(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) !v
 /// fx before it reads or writes anything there.
 fn useFxHomeFromEnv(raw_env: RawEnviron) !void {
     const value = rawEnvValue(raw_env, "FX_HOME") orelse return;
-    profile_paths.useFxHome(value, rawEnvValue(raw_env, "HOME")) catch |err| {
+    profile_paths.useFxHome(value, rawEnvValue(raw_env, "HOME") orelse if (comptime builtin.target.os.tag == .windows) rawEnvValue(raw_env, "USERPROFILE") else null) catch |err| {
         try writeStderrFast(switch (err) {
             error.FxHomeNotAbsolute => "fx: FX_HOME must be an absolute path\n",
             error.FxHomeIsRoot => "fx: FX_HOME can't be the root folder\n",
