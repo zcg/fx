@@ -50,7 +50,6 @@ const ui_surface_frame = @import("../../ui/footer/surface_frame.zig");
 const ui_image_strip = @import("../../ui/footer/image_strip.zig");
 const terminal_image = @import("../shared/terminal_image.zig");
 const system_decode = @import("../images/system_decode.zig");
-const sixel_encode = @import("../images/sixel_encode.zig");
 const text_preview = @import("../images/text_preview.zig");
 const preview_diag = @import("../shared/preview_diag.zig");
 const Allocator = std.mem.Allocator;
@@ -3476,44 +3475,6 @@ fn previewPngFor(alloc: Allocator, image_id: usize, path: []const u8) ?[]u8 {
     return bytes;
 }
 
-/// The Sixel form of the preview for `image_id`, encoded once per image.
-///
-/// Sixel has no ids and no deletion, so this is a separate cache from the PNG:
-/// a terminal that speaks Sixel never asks for one, and a terminal that speaks
-/// Kitty never asks for the other.
-fn previewSixelFor(alloc: Allocator, image_id: usize, path: []const u8) ?[]const u8 {
-    if (preview_sixel_id != null and preview_sixel_id.? == image_id) {
-        if (preview_sixel_bytes) |held| return held;
-    }
-    if (preview_sixel_bytes) |held| alloc.free(held);
-    preview_sixel_id = null;
-    preview_sixel_bytes = null;
-
-    const raster = system_decode.decodeToPreviewRaster(
-        alloc,
-        path,
-        ui_image_strip.preview_columns,
-        ui_image_strip.preview_rows,
-    ) catch return null;
-    defer raster.deinit(alloc);
-
-    const encoded = sixel_encode.encode(
-        alloc,
-        raster.pixels,
-        raster.width,
-        raster.height,
-        sixel_max_bytes,
-    ) catch return null;
-    preview_sixel_id = image_id;
-    preview_sixel_bytes = encoded;
-    return encoded;
-}
-
-/// The ceiling on one full Sixel preview. A busy photograph can encode to
-/// megabytes, and a terminal that stalls on a slow write is worse than a badge,
-/// so a preview past this size is skipped rather than sent.
-const sixel_max_bytes: usize = 2 * 1024 * 1024;
-
 /// The truecolor text form of a preview, cached by id and rectangle.
 ///
 /// The anchor is part of the cached bytes, so moving the badge invalidates it.
@@ -3562,8 +3523,6 @@ var preview_text_row: u16 = 0;
 var preview_text_column: u16 = 0;
 var preview_text_bytes: ?[]const u8 = null;
 
-var preview_sixel_id: ?usize = null;
-var preview_sixel_bytes: ?[]const u8 = null;
 fn FramePaintContext(comptime App: type) type {
     return struct {
         app: *App,

@@ -320,7 +320,6 @@ test {
     _ = @import("core/images/system_decode.zig");
     _ = @import("core/images/text_preview.zig");
     _ = @import("core/images/windows_clipboard.zig");
-    _ = @import("core/images/windows_terminal_sixel.zig");
     _ = @import("core/images/still_image.zig");
     _ = @import("core/images/tool_image_display.zig");
     _ = @import("core/indexer/bounded_read.zig");
