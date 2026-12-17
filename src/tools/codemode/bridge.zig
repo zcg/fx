@@ -438,7 +438,7 @@ fn callDetails(
     // F2: a normal return can carry status .failure (missing file, non-zero
     // exit) or observe cancellation; record the real outcome, not .ok.
     const nested_outcome = mapNestedOutcome(result, null);
-    if (ambient_clamped and shellResultTimedOut(result)) {
+    if (ambient_clamped and shellResultTimedOut(arena.allocator(), result)) {
         if (budget_expired_out) |expired| expired.* = true;
     }
     const nested_duration = nestedDurationMs(started_ms, io_mod.milliTimestamp());
@@ -470,10 +470,18 @@ fn callDetails(
     return allocator.dupe(u8, result.model_output);
 }
 
-fn shellResultTimedOut(result: tool_runtime.ToolExecutionResult) bool {
-    if (std.mem.find(u8, result.model_output, "TimeoutExpired") != null) return true;
-    if (result.status_detail) |detail| {
-        if (std.mem.find(u8, detail, "TimeoutExpired") != null) return true;
+fn shellResultTimedOut(alloc: std.mem.Allocator, result: tool_runtime.ToolExecutionResult) bool {
+    // The structured command result is fx's own JSON, so its `timed_out`
+    // boolean is the trustworthy signal. `model_output` is the command's
+    // stdout/stderr and may quote the word "TimeoutExpired" without having
+    // timed out, so it must never decide this.
+    if (result.command_result_json) |json| {
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, alloc, json, .{}) catch return false;
+        if (parsed == .object) {
+            if (parsed.object.get("timed_out")) |value| {
+                if (value == .bool) return value.bool;
+            }
+        }
     }
     return false;
 }
