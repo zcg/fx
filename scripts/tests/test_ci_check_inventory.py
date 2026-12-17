@@ -69,11 +69,32 @@ class InventoryTests(unittest.TestCase):
         self.assertGreater(runs, 100)
         self.assertEqual(runs, len(pinned()["steps"]))
 
-    def test_only_the_live_acp_suite_and_informational_steps_are_outside_every_required_check(self) -> None:
-        outside = [step for step in pinned()["steps"] if not step["required_by"]]
-        self.assertEqual({"e2e_acp_live"}, {step["job"] for step in outside if step["job"] != "sdk-package-guards"})
+    def test_only_uncovered_jobs_have_steps_outside_every_required_check(self) -> None:
+        # A step counts for every required check whose job reaches its own job.
+        # The steps with no `required_by` are exactly those in jobs no required
+        # check reaches, plus steps whose continue-on-error makes them count for
+        # none. The informational steps are the only exception to that rule.
+        covered = inventory.required_by(workflow())
+        uncovered = {job for job, checks in covered.items() if not checks}
+        # Informational steps (continue-on-error) count for no check even in a
+        # covered job, so exclude them before comparing jobs.
+        outside = [
+            step
+            for step in pinned()["steps"]
+            if not step["required_by"]
+            and not (
+                inventory.may_continue(step["continue_on_error"])
+                or inventory.may_continue(step["job_continue_on_error"])
+            )
+        ]
+        self.assertEqual(uncovered, {step["job"] for step in outside})
         # A step that may fail without failing its job checks nothing.
-        informational = [(step["job"], step["step"]) for step in outside if step["job"] != "e2e_acp_live"]
+        informational = [
+            (step["job"], step["step"])
+            for step in pinned()["steps"]
+            if inventory.may_continue(step["continue_on_error"])
+            or inventory.may_continue(step["job_continue_on_error"])
+        ]
         self.assertEqual([("sdk-package-guards", "Report code size per area")], informational)
 
     def test_a_step_that_may_continue_on_error_counts_for_no_required_check(self) -> None:
@@ -96,9 +117,15 @@ class PlantedBugTests(unittest.TestCase):
         self.assert_caught(broken, "checks-recovery-model: Model-check request recovery no longer runs")
 
     def test_a_step_moved_to_a_job_no_required_check_needs_is_caught(self) -> None:
+        # A Windows-only job is covered by Build & Test, but moving a checks
+        # step there changes both its job and its required_by set, which the
+        # inventory pins.
         text, step = cut_step(workflow(), "Check CLI shape")
-        broken = insert_step(text, "e2e_acp_live", step)
-        self.assert_caught(broken, "checks: Check CLI shape changed its job, job_if, required_by, now e2e_acp_live: Check CLI shape required by []")
+        broken = insert_step(text, "windows", step)
+        self.assert_caught(
+            broken,
+            "checks: Check CLI shape changed its job, required_by, now windows: Check CLI shape required by ['Build & Test']",
+        )
 
     def test_an_if_that_skips_a_step_on_push_is_caught(self) -> None:
         broken = add_step_line(workflow(), "Check fx for deprecated Zig declarations", "        if: ${{ github.event_name != 'push' }}\n")
@@ -109,8 +136,22 @@ class PlantedBugTests(unittest.TestCase):
         self.assert_caught(broken, "checks: Check CLI shape changed its job_if")
 
     def test_a_job_dropped_from_build_and_test_is_caught(self) -> None:
-        broken = replace_once(replace_once(workflow(), " checks-models,", ""), "length == 23 and", "length == 22 and")
-        self.assert_caught(broken, "checks-models: Walk the compaction row's number along its model changed its required_by")
+        # Derive the aggregator's own text from ci.yml so the plant tracks the
+        # fork's needs list and jq length instead of hard-coding upstream's.
+        # Dropping a needed job silently drops every step that only that job
+        # covers from Build & Test, and leaves the jq check agreeing, so both
+        # the needs list and the length must be edited to plant the regression.
+        zig = workflow_job(workflow(), "zig")
+        needs = inventory._needs(zig)
+        self.assertEqual(["zig_mode", "windows"], needs)
+        dropped = "windows"
+        need_line = f"    needs: [{', '.join(needs)}]\n"
+        jq = re.search(r"length == (\d+) and", zig)
+        self.assertIsNotNone(jq)
+        new_jq = f"length == {int(jq.group(1)) - 1} and"
+        broken = replace_once(workflow(), need_line, f"    needs: [{', '.join(n for n in needs if n != dropped)}]\n")
+        broken = replace_once(broken, jq.group(0), new_jq)
+        self.assert_caught(broken, f"{dropped}: Build changed its required_by")
 
     def test_a_weakened_command_is_caught(self) -> None:
         line = "        run: python3 -m scripts.check_cli_shape\n"
@@ -129,15 +170,15 @@ class PlantedBugTests(unittest.TestCase):
 
     def test_continue_on_error_on_a_step_is_caught(self) -> None:
         broken = add_step_line(workflow(), "Check CLI shape", "        continue-on-error: true\n")
-        self.assert_caught(broken, "checks: Check CLI shape changed its continue_on_error, required_by, now checks: Check CLI shape required by []")
+        self.assert_caught(broken, "checks: Check CLI shape changed its continue_on_error, now checks: Check CLI shape required by []")
 
     def test_continue_on_error_on_a_job_is_caught(self) -> None:
         broken = replace_once(workflow(), "  checks:\n    name: Checks and script tests\n", "  checks:\n    name: Checks and script tests\n    continue-on-error: true\n")
-        self.assert_caught(broken, "checks: Check CLI shape changed its job_continue_on_error, required_by, now checks: Check CLI shape required by []")
+        self.assert_caught(broken, "checks: Check CLI shape changed its job_continue_on_error, now checks: Check CLI shape required by []")
 
     def test_continue_on_error_as_an_expression_is_caught(self) -> None:
         broken = add_step_line(workflow(), "Check CLI shape", "        continue-on-error: ${{ github.event_name == 'push' }}\n")
-        self.assert_caught(broken, "checks: Check CLI shape changed its continue_on_error, required_by")
+        self.assert_caught(broken, "checks: Check CLI shape changed its continue_on_error, now checks: Check CLI shape required by []")
 
     def test_a_changed_working_directory_is_caught(self) -> None:
         broken = replace_once(workflow(), "      - name: Run deterministic E2E shard\n        working-directory: tests/e2e\n", "      - name: Run deterministic E2E shard\n        working-directory: tests/e2e/fixtures\n")
@@ -228,7 +269,10 @@ class ReadingTests(unittest.TestCase):
 
     def test_a_job_counts_for_each_required_check_that_reaches_it(self) -> None:
         covered = inventory.required_by(workflow())
-        self.assertEqual(["Build & Test", "E2E (deterministic)"], covered["build"])
+        self.assertEqual(["Build & Test"], covered["zig_mode"])
+        self.assertEqual(["Build & Test"], covered["windows"])
+        self.assertEqual(["Build & Test"], covered["zig"])
+        self.assertEqual(["E2E (deterministic)"], covered["build"])
         self.assertEqual(["E2E (deterministic)"], covered["e2e_mode"])
         self.assertEqual(["Shellcheck"], covered["lint-scripts"])
 
