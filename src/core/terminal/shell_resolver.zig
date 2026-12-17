@@ -207,29 +207,24 @@ pub fn windowsLoginShellInto(buffer: []u8) ?[]const u8 {
     const preference = configuredShellSetting(alloc);
     defer if (preference) |value| alloc.free(value);
     // An absolute path from the environment or settings is used as written,
-    // provided it still exists. A stale auto-cached path falls through to
-    // detection below, so uninstalling a shell changes the default again.
-    const from_env = io_mod.envOverrideText("FX_SHELL") != null;
-    var stale_cached_path = false;
+    // provided it still exists. A path that no longer exists is left alone:
+    // fall through to detection for this run, but never write back over it. It
+    // may be a shell the user pinned that is temporarily unavailable, and the
+    // settings pipeline cannot tell a pin from a cached path.
     if (preference) |value| {
-        if (std.Io.Dir.path.isAbsolute(value)) {
-            if (windows_shell.existingShell(value)) {
-                if (value.len > buffer.len) return null;
-                @memcpy(buffer[0..value.len], value);
-                return buffer[0..value.len];
-            }
-            // A path that no longer exists can only be an auto-cache whose
-            // shell was removed; an explicit pinned path is left as configured.
-            stale_cached_path = !from_env;
+        if (std.Io.Dir.path.isAbsolute(value) and windows_shell.existingShell(value)) {
+            if (value.len > buffer.len) return null;
+            @memcpy(buffer[0..value.len], value);
+            return buffer[0..value.len];
         }
     }
     var shell = (windows_shell.detectPreferred(alloc, preference) catch null) orelse return null;
     defer shell.deinit(alloc);
-    // Cache only when nothing explicitly configured the shell, or when the only
-    // configured value was an auto-cached path that has since been removed.
+    // Cache the detected shell only when nothing was configured: a configured
+    // path, even a stale one, belongs to the user and is never overwritten.
     // The resolved absolute path is cached so the next run reuses it only while
     // it exists and re-detects after a shell is installed or uninstalled.
-    if (preference == null or stale_cached_path) cacheShellPath(shell.path);
+    if (preference == null) cacheShellPath(shell.path);
     if (shell.path.len > buffer.len) return null;
     @memcpy(buffer[0..shell.path.len], shell.path);
     return buffer[0..shell.path.len];
