@@ -206,6 +206,26 @@ fn openReparsePointInside(dir: std.Io.Dir, name: []const u8) !std.Io.Dir {
     return opened;
 }
 
+/// Whether two paths name the same location.
+///
+/// Outside Windows this is a byte-for-byte comparison. Windows compares paths
+/// without regard to letter case and accepts either separator, so
+/// `C:\Users\Ann\repo`, `c:\users\ann\repo` and `c:/users/ann/repo` all name one
+/// location. Callers that already hold resolved paths use this so two spellings
+/// of the same directory do not become a false mismatch, for example git's
+/// `--absolute-git-dir` against the case `GetFinalPathNameByHandleW` preserved.
+pub fn pathEql(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    if (comptime builtin.target.os.tag == .windows) {
+        for (a, b) |x, y| {
+            if (isPathSeparator(x) and isPathSeparator(y)) continue;
+            if (std.ascii.toLower(x) != std.ascii.toLower(y)) return false;
+        }
+        return true;
+    }
+    return std.mem.eql(u8, a, b);
+}
+
 /// Whether `child` lies beneath `parent`, comparing whole path components.
 ///
 /// Windows compares paths without regard to letter case, so a comparison that
@@ -214,14 +234,7 @@ fn openReparsePointInside(dir: std.Io.Dir, name: []const u8) !std.Io.Dir {
 /// platform, because a path can arrive with either one.
 fn pathIsInside(parent: []const u8, child: []const u8) bool {
     if (child.len < parent.len) return false;
-    if (comptime builtin.target.os.tag == .windows) {
-        for (parent, child[0..parent.len]) |a, b| {
-            if (isPathSeparator(a) and isPathSeparator(b)) continue;
-            if (std.ascii.toLower(a) != std.ascii.toLower(b)) return false;
-        }
-    } else {
-        if (!std.mem.startsWith(u8, child, parent)) return false;
-    }
+    if (!pathEql(parent, child[0..parent.len])) return false;
     if (child.len == parent.len) return true;
     // A parent that already ends at a separator ("C:\\") has no boundary byte
     // of its own to check; everything after it is beneath it.
@@ -231,6 +244,22 @@ fn pathIsInside(parent: []const u8, child: []const u8) bool {
 
 fn isPathSeparator(byte: u8) bool {
     return byte == std.Io.Dir.path.sep or byte == '/' or byte == '\\';
+}
+
+test "pathEql matches a git dir spelled with different case and separators on Windows, byte exact elsewhere" {
+    if (comptime builtin.target.os.tag == .windows) {
+        // git's --absolute-git-dir and GetFinalPathNameByHandleW can spell the
+        // same repository with different drive and directory case; that must
+        // not be reported as a repository mismatch.
+        try std.testing.expect(pathEql("C:\\Users\\Ann\\repo\\.git", "c:\\users\\ann\\REPO\\.git"));
+        try std.testing.expect(pathEql("C:\\Users\\Ann\\repo\\.git", "c:/users/ann/repo/.git"));
+        try std.testing.expect(!pathEql("C:\\Users\\Ann\\repo\\.git", "C:\\Users\\Bob\\repo\\.git"));
+        try std.testing.expect(!pathEql("C:\\Users\\Ann\\repo\\.git", "C:\\Users\\Ann\\repo"));
+    } else {
+        try std.testing.expect(pathEql("/Users/Ann/repo/.git", "/Users/Ann/repo/.git"));
+        try std.testing.expect(!pathEql("/Users/Ann/repo/.git", "/Users/ann/repo/.git"));
+        try std.testing.expect(!pathEql("/Users/Ann/repo/.git", "/Users/Ann/repo"));
+    }
 }
 
 test "Darwin process I/O replaces only processSpawn with stable storage" {

@@ -394,7 +394,7 @@ fn sameRepository(arena: Allocator, ready: Ready, cwd: []const u8, expected: ?[]
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };
-    return std.mem.eql(u8, expected_real, reported_real);
+    return io_mod.pathEql(expected_real, reported_real);
 }
 
 /// Standard output of a successful run, or null when git could not start or
