@@ -140,8 +140,10 @@ const ReplayFile = union(enum) {
 
 /// A spool file that stays on disk under a name while it is open, because
 /// Windows refuses to delete a file another handle holds. It is deleted when
-/// the last handle closes, including a crash, because the name is known and an
-/// orphan sweep of the spool folder removes what a killed process left behind.
+/// the last handle closes. A process killed before its `deinit` cannot delete
+/// it, so the next spool that opens sweeps stale `fx-command-replay-*.bin`
+/// files from the temp folder (`sweepStaleBlobSpools`); a live spool's open
+/// handle has no delete share, so the sweep's delete fails on it and skips it.
 const SpoolFile = struct {
     file: std.Io.File,
     path: []u8,
@@ -970,6 +972,9 @@ fn createSpoolWithStem(
 /// folder and the handle deletes it when it closes.
 fn createBlobSpool(alloc: Allocator, stem: []const u8) !ReplayFile {
     if (comptime builtin.target.os.tag == .windows) {
+        // A killed process cannot run `SpoolFile.deinit`, so its named spool
+        // would stay in %TEMP%. Sweep once per process before naming a new one.
+        sweepBlobSpoolsOnce(alloc);
         const temp_dir = io_mod.tempDir(alloc) catch return error.EphemeralReplayUnavailable;
         defer alloc.free(temp_dir);
         // `createSpoolWithStem` names the handle `{s}.bin` for this same stem.
@@ -982,6 +987,81 @@ fn createBlobSpool(alloc: Allocator, stem: []const u8) !ReplayFile {
         } };
     }
     return .{ .ephemeral = try createUnlinkedFile(alloc, blob_spool_dir, stem) };
+}
+
+/// How old a named spool must be before a later spool sweep removes it: older
+/// than any command another fx still streams into, so a spool a killed process
+/// left is removed and one that is still live is not.
+const stale_blob_spool_age_ms: i64 = 10 * 60 * 1000;
+
+/// Set once a process has had its chance to sweep stale spools. A long running
+/// fx that opened its first spool does not keep rescanning %TEMP% on every
+/// later command; another process that starts later sweeps what this one could
+/// not see.
+var blob_spools_swept: std.atomic.Value(bool) = .init(false);
+
+/// Sweeps the temp folder once for the first named spool this process opens.
+fn sweepBlobSpoolsOnce(alloc: Allocator) void {
+    if (blob_spools_swept.swap(true, .acq_rel)) return;
+    const temp_dir = io_mod.tempDir(alloc) catch return;
+    defer alloc.free(temp_dir);
+    sweepStaleBlobSpools(std.mem.trimEnd(u8, temp_dir, "\\/"), io_mod.milliTimestamp());
+}
+
+/// Removes `fx-command-replay-*.bin` files in `dir_path` whose last change is
+/// older than `stale_blob_spool_age_ms` at `now_ms`. Two guards keep a spool
+/// another live process uses: the age threshold, and the delete itself, which
+/// fails on Windows while another handle holds the file without a delete
+/// share. A failure to open or scan the folder leaves every spool in place.
+fn sweepStaleBlobSpools(dir_path: []const u8, now_ms: i64) void {
+    var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), dir_path, .{ .iterate = true }) catch |err| {
+        @import("../shared/debug_trace.zig").logf(
+            "session",
+            "stale command replay spools not checked err={s}",
+            .{@errorName(err)},
+        );
+        return;
+    };
+    defer dir.close(io_mod.getIo());
+    var entries = dir.iterate();
+    while (entries.next(io_mod.getIo()) catch |err| {
+        @import("../shared/debug_trace.zig").logf(
+            "session",
+            "stale command replay spools not checked err={s}",
+            .{@errorName(err)},
+        );
+        return;
+    }) |entry| {
+        if (entry.kind != .file) continue;
+        if (!isReplayHandle(entry.name)) continue;
+        const stat = dir.statFile(io_mod.getIo(), entry.name, .{}) catch continue;
+        if (!blobSpoolIsStale(stat.mtime.nanoseconds, now_ms)) continue;
+        dir.deleteFile(io_mod.getIo(), entry.name) catch |err| {
+            // A live spool's open handle keeps the delete from landing on
+            // Windows; leave it for the process that owns it.
+            @import("../shared/debug_trace.zig").logf(
+                "session",
+                "stale command replay spool left handle_bytes={d} err={s}",
+                .{ entry.name.len, @errorName(err) },
+            );
+            continue;
+        };
+        @import("../shared/debug_trace.zig").logf(
+            "session",
+            "stale command replay spool removed handle_bytes={d}",
+            .{entry.name.len},
+        );
+    }
+}
+
+/// Whether a named spool last changed at `mtime_ns`, the file system's own
+/// time, is stale at `now_ms`. The time comes from outside fx and can be
+/// anything its type holds, so the check compares in that type, with no cast
+/// or subtraction that can fail (R3.1). A time before 1970, or one after the
+/// cutoff, also one in the future, keeps the spool.
+fn blobSpoolIsStale(mtime_ns: i96, now_ms: i64) bool {
+    const cutoff_ns = @as(i96, now_ms -| stale_blob_spool_age_ms) * std.time.ns_per_ms;
+    return mtime_ns >= 0 and mtime_ns <= cutoff_ns;
 }
 
 /// Opens `name` in `dir` for the spool that a Windows capture streams into.
@@ -2599,4 +2679,67 @@ test "command replay cleanup removes tentative and retained spools exactly once"
     var discarded = try capability.iterate(alloc, .command_artifacts);
     defer discarded.deinit();
     try std.testing.expectEqual(@as(usize, 0), discarded.names.len);
+}
+
+test "stale command replay spool sweep removes only old replay blobs" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+
+    // Old replay spools that a killed process left behind.
+    const old_names = [_][]const u8{
+        "fx-command-replay-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bin",
+        "fx-command-replay-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.bin",
+    };
+    // Files that must survive: a fresh replay still in use, a non-replay
+    // file, and one with the replay prefix but a different extension.
+    const kept_names = [_][]const u8{
+        "fx-command-replay-cccccccccccccccccccccccccccccccc.bin",
+        "not-a-replay.bin",
+        "fx-command-replay-dddddddddddddddddddddddddddddddd.txt",
+    };
+    for (old_names) |name| try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = "old" });
+    for (kept_names) |name| try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = "kept" });
+    try tmp.dir.createDir(
+        std.testing.io,
+        "fx-command-replay-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee.bin",
+        io_mod.permissionsForMode(0o700),
+    );
+
+    const now_ms = io_mod.milliTimestamp();
+    const old: std.Io.Timestamp = .{
+        .nanoseconds = @as(i96, now_ms -| stale_blob_spool_age_ms - 60_000) * std.time.ns_per_ms,
+    };
+    for (old_names) |name| {
+        var file = try tmp.dir.openFile(std.testing.io, name, .{ .mode = .read_write });
+        defer file.close(std.testing.io);
+        try file.setTimestamps(std.testing.io, .{ .access_timestamp = .{ .new = old }, .modify_timestamp = .{ .new = old } });
+    }
+
+    sweepStaleBlobSpools(dir, now_ms);
+
+    for (old_names) |name| {
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, name, .{}));
+    }
+    for (kept_names) |name| try tmp.dir.access(std.testing.io, name, .{});
+    try tmp.dir.access(std.testing.io, "fx-command-replay-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee.bin", .{});
+}
+
+test "stale command replay spool age check handles the file system's full time range" {
+    const now_ms: i64 = 1_000_000_000_000;
+    const cutoff_ns = @as(i96, now_ms -| stale_blob_spool_age_ms) * std.time.ns_per_ms;
+    try std.testing.expect(blobSpoolIsStale(0, now_ms));
+    try std.testing.expect(blobSpoolIsStale(cutoff_ns, now_ms));
+    try std.testing.expect(!blobSpoolIsStale(cutoff_ns + 1, now_ms));
+    try std.testing.expect(!blobSpoolIsStale(@as(i96, now_ms) * std.time.ns_per_ms, now_ms));
+    try std.testing.expect(!blobSpoolIsStale(-1, now_ms));
+    // A time far in the past or future, past i64 milliseconds, keeps the file.
+    try std.testing.expect(!blobSpoolIsStale(-@as(i96, std.math.maxInt(i64)) * std.time.ns_per_ms, now_ms));
+    try std.testing.expect(!blobSpoolIsStale(@as(i96, std.math.maxInt(i64)) * std.time.ns_per_ms, now_ms));
+    try std.testing.expect(!blobSpoolIsStale(0, std.math.minInt(i64)));
+    // Even at the largest `now`, a timestamp beyond the i64-millisecond range
+    // is in the future relative to the cutoff, so the file is kept.
+    try std.testing.expect(!blobSpoolIsStale(std.math.maxInt(i96), std.math.maxInt(i64)));
 }
