@@ -1898,7 +1898,7 @@ test "interactive launch leaves a Keychain credential unresolved for the caller"
         var state = try loadStartupStateWithKeychainRead(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, try alloc.dupe(u8, workspace_root), "default/model", 25, .local, null, .stored, null, null, keychain_read, &.{});
         defer state.deinit(alloc);
         try std.testing.expect(state.credential == null);
-        if (keychain_read == .deferred and builtin.target.os.tag == .macos) {
+        if (keychain_read == .deferred and (builtin.target.os.tag == .macos or builtin.target.os.tag == .windows)) {
             const request = state.deferred_credential orelse return error.TestExpectedDeferredCredential;
             try std.testing.expectEqual(model_provider.ProviderId.gateway, request.provider);
             try std.testing.expectEqual(@as(?credentials.Source, .fx_login), request.preferred);
