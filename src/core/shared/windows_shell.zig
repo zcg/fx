@@ -535,7 +535,7 @@ pub fn findProgram(alloc: Allocator, name: []const u8) !?[]u8 {
     defer alloc.free(path);
     var it = std.mem.splitScalar(u8, path, ';');
     while (it.next()) |dir| {
-        if (dir.len == 0) continue;
+        if (dir.len == 0 or !std.Io.Dir.path.isAbsolute(dir)) continue;
         const bare = try std.Io.Dir.path.join(alloc, &.{ dir, name });
         defer alloc.free(bare);
         if (try existingFile(alloc, bare)) |found| return found;
@@ -568,7 +568,7 @@ fn searchPath(alloc: Allocator, name: []const u8) !?[]u8 {
     defer alloc.free(path);
     var it = std.mem.splitScalar(u8, path, ';');
     while (it.next()) |dir| {
-        if (dir.len == 0) continue;
+        if (dir.len == 0 or !std.Io.Dir.path.isAbsolute(dir)) continue;
         const bare = try std.Io.Dir.path.join(alloc, &.{ dir, name });
         defer alloc.free(bare);
         if (try existingFile(alloc, bare)) |found| return found;
