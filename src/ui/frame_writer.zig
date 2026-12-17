@@ -53,13 +53,16 @@ const Job = struct {
 };
 
 /// Owns one background write. `submit` is called on the UI thread; the worker
-/// thread performs the blocking console call and publishes one completion.
+/// task performs the blocking console call and publishes one completion. The
+/// writer owns the task's `Future` and reaps it in `deinit`, so no task
+/// outlives its owner (RULES.md R3.9).
 pub const FrameWriter = struct {
     alloc: std.mem.Allocator,
     backend: Backend,
     mutex: std.Io.Mutex = .init,
     wake: std.Io.Condition = .init,
-    thread: ?std.Thread = null,
+    /// The one owned worker task. Started by `start`, awaited by `deinit`.
+    future: ?std.Io.Future(void) = null,
     stop: bool = false,
     job: ?Job = null,
     completion: ?Completion = null,
@@ -72,8 +75,14 @@ pub const FrameWriter = struct {
 
     pub fn start(self: *FrameWriter) !void {
         if (!enabled) return;
-        if (self.thread != null) return;
-        self.thread = try std.Thread.spawn(.{}, workerMain, .{self});
+        if (self.future != null) return;
+        // `workerMain` runs on an owned std.Io task, not a raw thread: the
+        // writer holds its Future and awaits it in deinit (RULES.md R3.9).
+        // The `self` pointer stays valid for the writer's whole lifetime; the
+        // task's args are copied into the future's own storage, so the stack
+        // here need not outlive the task.
+        const io = io_mod.getIo();
+        self.future = try io.concurrent(workerMain, .{self});
     }
 
     /// Submits `bytes`, copies them into writer-owned storage, and waits at
@@ -176,34 +185,35 @@ pub const FrameWriter = struct {
         return true;
     }
 
-    /// Stops the writer and joins the worker. `WriteConsoleW` cannot be
-    /// cancelled: if a write is already blocked in the console, the worker
-    /// will never return, so joining here would hang shutdown. The caller
-    /// should `quiesce` first and, when it returns false, abandon the thread
-    /// with `detach` and let process exit reclaim it.
+    /// Stops the writer and awaits its owned worker task. `WriteConsoleW`
+    /// cannot be cancelled: if a write is already blocked in the console, the
+    /// task will never return, so awaiting here would hang shutdown. The caller
+    /// must `quiesce` first and, when it returns false, call `abandon` instead.
     pub fn deinit(self: *FrameWriter) void {
         if (!enabled) return;
         const io = io_mod.getIo();
-        if (self.thread) |thread| {
+        if (self.future) |*future| {
             self.mutex.lockUncancelable(io);
             self.stop = true;
             self.wake.signal(io);
             self.mutex.unlock(io);
-            thread.join();
-            self.thread = null;
+            // On the clean path the worker is idle (quiesce drained it), sees
+            // stop, and returns promptly; awaiting reaps the task's storage.
+            future.await(io);
+            self.future = null;
         }
         if (self.job) |job| self.alloc.free(job.bytes);
         self.job = null;
         self.* = undefined;
     }
 
-    /// Gives up ownership of the worker without joining it. Only for the
+    /// Gives up ownership of the worker task without awaiting it. Only for the
     /// shutdown path where a console write is already stuck: the process is
-    /// about to exit, so the operating system will reclaim the thread and the
+    /// about to exit, so the operating system reclaims the task and the
     /// console handle. The caller must not free this struct or its allocator
-    /// while the worker may still be running.
-    pub fn detach(self: *FrameWriter) void {
-        self.thread = null;
+    /// while the task may still be running.
+    pub fn abandon(self: *FrameWriter) void {
+        self.future = null;
         self.stop = true;
     }
 
@@ -251,7 +261,7 @@ fn consoleBackend(ctx: *anyopaque, bytes: []const u8) Outcome {
 }
 
 /// Builds the production writer around a caller-owned context. The context
-/// must outlive the writer and its worker thread.
+/// must outlive the writer and its worker task.
 pub fn consoleWriter(alloc: std.mem.Allocator, ctx: *ConsoleCtx) FrameWriter {
     return FrameWriter.init(alloc, .{ .ctx = ctx, .write = consoleBackend });
 }

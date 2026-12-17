@@ -2202,10 +2202,10 @@ const App = struct {
             if (self.frame_writer_state.quiesce(100 * std.time.ns_per_ms)) {
                 self.frame_writer_state.deinit();
             } else {
-                // A console write that never finishes cannot be joined: the
+                // A console write that never finishes cannot be awaited: the
                 // interactive path exits the process immediately afterwards,
-                // so the OS reclaims the worker and the console handle.
-                self.frame_writer_state.detach();
+                // so the OS reclaims the task and the console handle.
+                self.frame_writer_state.abandon();
             }
             self.frame_writer_started = false;
         };
