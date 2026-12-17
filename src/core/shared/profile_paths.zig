@@ -54,10 +54,16 @@ pub fn useFxHome(value: []const u8, home: ?[]const u8) FxHomeError!void {
     // ordinary filename byte, so only '/' is trimmed there.
     const windows = comptime @import("builtin").target.os.tag == .windows;
     const separators = if (windows) "/\\" else "/";
-    const trimmed = std.mem.trimEnd(u8, value, separators);
+    var trimmed = std.mem.trimEnd(u8, value, separators);
     if (value.len == 0) return;
     if (!std.Io.Dir.path.isAbsolute(value)) return error.FxHomeNotAbsolute;
     if (trimmed.len == 0) return error.FxHomeIsRoot;
+    // A Windows drive root such as `C:\` must keep one separator: trimming all
+    // of them leaves `C:`, which is drive-relative, not absolute. Keep the
+    // original byte so the result is still a sub-slice of the input.
+    if (windows and value.len >= 2 and value[1] == ':') {
+        trimmed = value[0..@max(trimmed.len, 3)];
+    }
     if (home) |path| {
         const home_trimmed = std.mem.trimEnd(u8, path, separators);
         const same = if (windows)
@@ -523,6 +529,10 @@ test "useFxHome trims trailing separators on every platform" {
         resetFxHomeForTest();
         try useFxHome("C:\\fx-state\\\\/", "C:\\Users\\me");
         try std.testing.expectEqualStrings("C:\\fx-state", fx_home.?);
+        // A drive root keeps exactly one separator: `C:` alone is relative.
+        resetFxHomeForTest();
+        try useFxHome("C:\\", "C:\\Users\\me");
+        try std.testing.expectEqualStrings("C:\\", fx_home.?);
     } else {
         resetFxHomeForTest();
         try useFxHome("/tmp/fx\\", "/home/me");
