@@ -6,13 +6,12 @@ const text_utils = @import("../../core/shared/text_utils.zig");
 /// that tools.call returns to a codemode script.
 pub const default_script_shell_budget_bytes: usize = 1024 * 1024;
 
-/// Encodes one completed shell result as the JSON string that
-/// tools.call("run_command", ...) returns to the script.
+/// Encodes one completed shell result as JSON for the script:
+/// `{ "exit_code": N, "output": "...", "truncated": bool }`.
 ///
-/// Field names match CommandResult.toJson where they overlap: `exit_code`
-/// and `truncated`. `output` is script-only: the model-facing command JSON
-/// carries no body, since the body reaches the model as the <stdout> and
-/// <stderr> envelope. The script needs the bytes inline, so it gets `output`.
+/// The codemode host parses this JSON into a JavaScript object before the
+/// script sees it, so `output` is the command's own output text, not another
+/// JSON envelope. The host keeps the model-facing command envelope separate.
 ///
 /// Above `budget_bytes`, keeps the first half and last half of the output
 /// joined by a marker that names the omitted byte count, and sets

@@ -345,6 +345,7 @@ fn codemodeGroupBlock(
     alloc: std.mem.Allocator,
     detail: ?*const ToolDetailRecord,
     entry_id: u32,
+    raw_status: ?[]const u8,
     cols: u16,
     styles: transcript_blocks.Styles,
 ) !?GroupBlock {
@@ -374,6 +375,40 @@ fn codemodeGroupBlock(
         .cols = cols,
         .styles = styles,
     }) catch return null) orelse return null;
+    // The card replaces the call's status row, and for a cancelled call that
+    // row carries the lifecycle's cancellation notice. Put that notice below
+    // the card as the ordinary group row does, so a cancelled script still
+    // says fx is ready for a different request.
+    if (record.outcome == .cancelled) if (raw_status) |raw| {
+        const notice = std.mem.trimEnd(u8, raw, "\r\n");
+        if (notice.len > 0 and std.mem.find(u8, notice, "Cancelled") != null) {
+            const combined = std.mem.concat(
+                alloc,
+                u8,
+                &.{ card.bytes, if (std.mem.endsWith(u8, card.bytes, "\n")) "\n" else "\n\n", notice },
+            ) catch |err| {
+                alloc.free(card.lines);
+                alloc.free(card.bytes);
+                return err;
+            };
+            const rows = alloc.alloc(transcript_blocks.LineProvenance, card.lines.len + 2) catch |err| {
+                alloc.free(combined);
+                alloc.free(card.lines);
+                alloc.free(card.bytes);
+                return err;
+            };
+            @memcpy(rows[0..card.lines.len], card.lines);
+            rows[card.lines.len] = .block_separator;
+            rows[card.lines.len + 1] = .{ .entry = .{
+                .entry_id = entry_id,
+                .entry_class = .tool_status,
+                .projection_part = .group_cancel,
+            } };
+            alloc.free(card.lines);
+            alloc.free(card.bytes);
+            return .{ .bytes = combined, .lines = rows };
+        }
+    };
     return .{ .bytes = card.bytes, .lines = card.lines };
 }
 
@@ -11231,7 +11266,8 @@ fn fillProjection(
             index += 1;
             continue;
         }
-        if (mode == .compact and !collapse_tool_calls) if (try codemodeGroupBlock(alloc, detail, entry_id, cols, styles)) |row| {
+        const raw_status = if (entries[index] == .raw_bytes) entries[index].raw_bytes.bytes else null;
+        if (mode == .compact and !collapse_tool_calls) if (try codemodeGroupBlock(alloc, detail, entry_id, raw_status, cols, styles)) |row| {
             try projection.setOwnedGroup(alloc, index, row);
             index += 1;
             continue;
@@ -19073,6 +19109,31 @@ test "a codemode call draws its script, nested calls, and output in the compact 
     try std.testing.expect(std.mem.find(u8, row, "run_command") != null);
     try std.testing.expect(std.mem.find(u8, row, "CARD") != null);
     try std.testing.expect(std.mem.find(u8, row, "tool call") == null);
+}
+
+test "a cancelled codemode card keeps the cancellation notice below it" {
+    const alloc = std.testing.allocator;
+    const entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{
+            .id = 1,
+            .bytes = "▪ Cancelled · What can fx do differently?\n",
+            .class = .tool_status,
+        } },
+    };
+    const arguments_json = "{\"script\":\"while (true) {}\"}";
+    const details = [_]ToolDetailRecord{.{
+        .entry_id = 1,
+        .tool_name = @constCast("codemode"),
+        .activity_kind = .read,
+        .arguments_json = @constCast(arguments_json),
+        .outcome = .cancelled,
+    }};
+    var projection = try build(alloc, &entries, &details, 120);
+    defer projection.deinit(alloc);
+    const row = projection.entry_actions.items[0].override.bytes;
+    errdefer std.debug.print("codemode card:\n{s}\n", .{row});
+    try std.testing.expect(std.mem.find(u8, row, "Codemode · cancelled") != null);
+    try std.testing.expect(std.mem.find(u8, row, "\n\n▪ Cancelled · What can fx do differently?") != null);
 }
 
 test "an expanded codemode call leaves the card to its detail body" {

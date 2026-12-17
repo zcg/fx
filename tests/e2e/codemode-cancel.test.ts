@@ -174,8 +174,9 @@ describe.skipIf(SKIP)("tui: codemode cancel", () => {
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Run the endless codemode script.");
 
-      // The codemode activity row proves the tool is gated in and running.
-      await session.waitForText("Running script", TIMEOUT);
+      // The codemode card proves the tool is gated in and running; older
+      // plain rows name the activity `Running script`.
+      await session.waitForText(/Running script|Codemode · running/, TIMEOUT);
       expect(gateway.requestCount()).toBe(1);
       expect(gateway.classifierRequests).toHaveLength(0);
 

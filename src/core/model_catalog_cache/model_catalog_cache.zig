@@ -248,7 +248,7 @@ pub fn writeBytes(alloc: Allocator, path: []const u8, bytes: []const u8) !void {
     // the directory fsync inside durableReplaceVerified fails with EBADF.
     var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{ .follow_symlinks = false, .iterate = true });
     defer dir.close(io);
-    try dir.setPermissions(io, io_mod.permissionsForMode(0o700));
+    try io_mod.setPermissions(dir, io_mod.permissionsForMode(0o700));
     var verified: io_mod.VerifiedDir = .{ .dir = dir };
     try io_mod.durableReplaceVerified(alloc, &verified, std.Io.Dir.path.basename(path), bytes);
 }

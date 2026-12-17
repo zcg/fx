@@ -5756,6 +5756,7 @@ test "gateway_system_prompt: compact ordered sections" {
         "# Interaction",
         "# Safety",
         "# Tools and verification",
+        "# Codemode",
     };
 
     var previous_index: ?usize = null;
@@ -5765,7 +5766,7 @@ test "gateway_system_prompt: compact ordered sections" {
         previous_index = found_index;
     }
 
-    try std.testing.expect(gateway_system_prompt.len < 8 * 1024);
+    try std.testing.expect(gateway_system_prompt.len < 12 * 1024);
 }
 
 test "gateway_system_prompt: local workspace authority" {
@@ -5857,6 +5858,21 @@ test "gateway_system_prompt: focused tools and live verification" {
     try expectDefaultPromptContains("verify the relevant behavior with direct checks");
     try expectDefaultPromptContains("Broaden when the touched surface is shared");
     try expectDefaultPromptContains("preserve the exact commands, pass or fail status, exit code when available, meaningful output");
+}
+
+test "gateway_system_prompt: codemode guidance" {
+    try expectDefaultPromptContains("Prefer `codemode` over a series of separate tool calls");
+    try expectDefaultPromptContains("Put the whole job in one script");
+    try expectDefaultPromptContains("Only the script's output reaches the model.");
+    try expectDefaultPromptContains("Shell-backed nested calls resolve to `{exit_code, output, truncated}` even on a non-zero exit.");
+    try expectDefaultPromptContains("Check `exit_code` and `truncated` before trusting `output`");
+    try expectDefaultPromptContains("omission marker");
+    try expectDefaultPromptContains("change the approach once inside the same script, then report the failure");
+    try expectDefaultPromptContains("// @options: {\"timeout_ms\": N, \"max_output_tokens\": N}");
+    try expectDefaultPromptContains("`timeout_ms` from 1000 to 300000");
+    try expectDefaultPromptContains("nested shell timeouts are clamped to the script's remaining wall clock");
+    try expectDefaultPromptContains("describeTool(name)");
+    try expectDefaultPromptContains("`store`/`load`");
 }
 
 test "gateway_system_prompt: static guidance is capability-neutral" {

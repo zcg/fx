@@ -1238,7 +1238,8 @@ test "a nested call's long duration reads in seconds" {
     defer card.deinit(alloc);
     const plain = try stripAnsi(alloc, card.bytes);
     defer alloc.free(plain);
-    try std.testing.expect(std.mem.find(u8, plain, "ok (31.5s)") != null);
+    // test_styles' success and muted styles wrap the status word and duration.
+    try std.testing.expect(std.mem.find(u8, plain, "<ok>ok<reset> <dim>(31.5s)<reset>") != null);
 }
 
 test "semantic styles and elapsed time style the header, calls, and output" {

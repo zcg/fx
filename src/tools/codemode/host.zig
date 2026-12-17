@@ -1,5 +1,6 @@
 const std = @import("std");
 const io_mod = @import("../../core/shared/io.zig");
+const types = @import("../../core/shared/types.zig");
 const bindings = @import("bindings.zig");
 const store_mod = @import("store.zig");
 const discovery = @import("discovery.zig");
@@ -35,6 +36,10 @@ pub const drain_grace_ms: i64 = 500;
 pub const max_options_output_tokens: u64 = 262_144;
 /// Floor for a script-declared output buffer in bytes.
 pub const options_output_floor_bytes: usize = 1_024;
+/// pi's image output limits: 16 MiB of base64 image data and 100k images per
+/// script.
+pub const max_image_output_chars: usize = 16 * 1024 * 1024;
+pub const max_image_output_items: usize = 100_000;
 
 pub const Options = struct {
     memory_limit_bytes: usize = default_memory_limit_bytes,
@@ -57,10 +62,10 @@ pub const EvalError = error{
     BindingFailed,
     ScriptError,
     Timeout,
-    /// The eval promise is still pending and no job can run, so nothing in
-    /// the sandbox can ever settle it (there are no timers, I/O, or
-    /// asynchronous tool calls). Distinct from Timeout: the script did not
-    /// spend its budget, it can never make progress.
+    /// The eval promise is still pending and no job can run and no tool call
+    /// is in flight, so nothing in the sandbox can ever settle it (there are
+    /// no timers, I/O, or pending asynchronous calls). Distinct from Timeout:
+    /// the script did not spend its budget, it can never make progress.
     Stalled,
     MemoryLimit,
     Cancelled,
@@ -80,6 +85,9 @@ pub const Result = struct {
     /// call order. The tool result formatter uses these to mark multiple
     /// text() outputs without guessing from the text's contents.
     text_item_ends: []const usize,
+    /// Images added with image(), in call order. Empty slice means none; the
+    /// tool result formatter forwards them to the model as tool images.
+    images: []types.ToolImage = &.{},
     allocator: Allocator,
 
     pub fn deinit(self: *Result) void {
@@ -87,6 +95,7 @@ pub const Result = struct {
         self.allocator.free(self.text);
         self.allocator.free(self.console);
         self.allocator.free(self.text_item_ends);
+        if (self.images.len > 0) types.freeToolImages(self.allocator, self.images);
         self.* = undefined;
     }
 };
@@ -100,6 +109,39 @@ pub const PartialOutput = struct {
     console_dropped_bytes: usize = 0,
     capture_limit_bytes: usize = 0,
     text_item_ends: []const usize = &.{},
+};
+
+/// The engine-independent result one worker task stores for its host promise.
+/// `value` and `detail` are allocated with `std.heap.c_allocator`, so a worker
+/// thread never touches the sandbox thread's allocator or arenas.
+const TaskOutcome = struct {
+    ok: bool,
+    value: []u8 = &.{},
+    detail: []u8 = &.{},
+    err: anyerror = error.Unexpected,
+    budget_expired: bool = false,
+};
+
+/// One in-flight nested tool call. `done` and `outcome` are written by the
+/// worker under the host's completion mutex and only read after acquiring it
+/// or after `done` loads true. `args_json` is a c_allocator copy so the script
+/// may mutate or release its own argument value while the call runs.
+const TaskData = struct {
+    host: *Host,
+    backend: bindings.Backend,
+    tool: bindings.Tool,
+    args_json: []u8,
+    done: std.atomic.Value(bool) = .init(false),
+    outcome: TaskOutcome = .{ .ok = false },
+};
+
+/// A script-visible Promise and the host task behind it. Only the host thread
+/// touches `resolve`, `reject`, and `future`; workers only reach `task`.
+const PendingCall = struct {
+    task: *TaskData,
+    future: ?std.Io.Future(void) = null,
+    resolve: c.JSValue,
+    reject: c.JSValue,
 };
 
 /// A single-threaded QuickJS host. The runtime is created on the first eval so
@@ -124,6 +166,10 @@ pub const Host = struct {
     /// Whether a nested tool call returned a result during this eval; gates
     /// the shape-trap and .then hints (ISSUE-39/43). Reset at eval start.
     nested_result_seen: bool = false,
+    /// Whether the script called exit(): the eval promise's rejection is
+    /// converted to success and the completion value is undefined. Output
+    /// already written and store writes before exit are kept.
+    exit_requested: bool = false,
     /// Cancel source shared with the caller, typically
     /// &worker.worker_cancel_requested. Read only from the interrupt handler
     /// and eval, both on the host's own thread; the writer is any thread.
@@ -131,12 +177,13 @@ pub const Host = struct {
     /// The injected owner of real tool execution; the host only forwards
     /// JSON text across the bridge.
     tool_backend: ?bindings.Backend = null,
-    /// The injected model-facing schemas behind tools.list. Borrowed: the
-    /// injector owns the slices and keeps them alive for every eval.
+    /// The injected model-facing schemas behind tools.list, searchTools, and
+    /// describeTool. Borrowed: the injector owns the slices and keeps them
+    /// alive for every eval.
     tool_schemas: ?[]const bindings.ToolSchema = null,
     /// The script-facing surface this eval may forward, injected by the
-    /// bridge. The shipped set unless the gate selected the derived face.
-    /// Borrowed: the bridge owns it for the life of the eval.
+    /// bridge: the registry-derived face in production, or the shipped test
+    /// face. Borrowed: the bridge owns it for the life of the eval.
     tool_face: []const bindings.Tool = &bindings.tools,
 
     /// The search index behind searchTools and describeTool, built from
@@ -154,17 +201,30 @@ pub const Host = struct {
     /// End offset in `text_buf` after each text() call that appended bytes.
     text_item_ends: std.ArrayList(usize) = .empty,
     console_buf: std.ArrayList(u8) = .empty,
+    /// Images added with image() during the current eval. Held here until the
+    /// eval succeeds, then moved into Result.images.
+    images: std.ArrayList(types.ToolImage) = .empty,
+    image_output_chars: usize = 0,
+    image_output_items: usize = 0,
     /// Bytes the capture cap dropped from each stream during the current
     /// eval. Reset with the buffers at eval start; reported on Result and
     /// PartialOutput so neither the model nor a failure body loses them.
     text_dropped_bytes: usize = 0,
     console_dropped_bytes: usize = 0,
+    /// Promise-returning nested calls the host is still driving. The host
+    /// thread owns this list; workers signal `completion_cond` through
+    /// `completion_mutex` when their TaskData marks done.
+    pending: std.ArrayList(PendingCall) = .empty,
+    completion_mutex: std.Io.Mutex = .init,
+    completion_cond: std.Io.Condition = .init,
 
     pub fn init(allocator: Allocator, options: Options) Host {
         return .{ .allocator = allocator, .options = options, .store = store_mod.Store.init(allocator) };
     }
 
     pub fn deinit(self: *Host) void {
+        self.finishEvalPending();
+        self.pending.deinit(self.allocator);
         self.clearDiscoveryIndex();
         if (self.context) |ctx| {
             c.JS_FreeContext(ctx);
@@ -178,6 +238,8 @@ pub const Host = struct {
         self.text_buf.deinit(self.allocator);
         self.text_item_ends.deinit(self.allocator);
         self.console_buf.deinit(self.allocator);
+        self.clearImages();
+        self.images.deinit(self.allocator);
         if (self.last_script_error) |message| self.allocator.free(message);
         self.last_script_error = null;
     }
@@ -259,6 +321,20 @@ pub const Host = struct {
     }
 
     pub fn eval(self: *Host, script: []const u8) (EvalError || Allocator.Error)!Result {
+        const result = self.evalInner(script);
+        self.finishEvalPending();
+        if (result) |value| {
+            return value;
+        } else |err| {
+            // Failed evals drop any images they emitted, just as they drop
+            // partial text/console when the caller only reads them from an
+            // error body.
+            self.clearImages();
+            return err;
+        }
+    }
+
+    fn evalInner(self: *Host, script: []const u8) (EvalError || Allocator.Error)!Result {
         try self.ensureRuntime();
         const ctx = self.context.?;
 
@@ -266,12 +342,14 @@ pub const Host = struct {
         self.text_buf.clearRetainingCapacity();
         self.text_item_ends.clearRetainingCapacity();
         self.console_buf.clearRetainingCapacity();
+        self.clearImages();
         self.text_dropped_bytes = 0;
         self.console_dropped_bytes = 0;
         self.timed_out = false;
         self.grace_deadline_ms = 0;
         self.cancelled_flag = false;
         self.nested_result_seen = false;
+        self.exit_requested = false;
         if (self.last_script_error) |message| {
             self.allocator.free(message);
             self.last_script_error = null;
@@ -280,72 +358,97 @@ pub const Host = struct {
         self.current_script = script;
         const timeout_ms: i64 = std.math.cast(i64, self.options.timeout_ms) orelse std.math.maxInt(i64);
         self.deadline_ms = io_mod.milliTimestamp() +| timeout_ms;
-        const source = try self.allocator.dupeSentinel(u8, script, 0);
+        if (self.tool_backend) |backend| if (backend.begin_eval) |begin| begin(backend.ctx);
+        // First evaluate the script as written so a trailing expression keeps
+        // its completion value. A top-level `return` is the one case the
+        // async-function contract allows but a bare async program rejects at
+        // compile time: retry that script wrapped as an async function body.
+        const source = try self.allocator.allocSentinel(u8, script.len, 0);
         defer self.allocator.free(source);
+        @memcpy(source[0..script.len], script);
         // Global mode with the async flag: the script keeps its completion
         // value as the result, and the top-level await the tool contract
         // advertises works; eval returns a promise the drain below settles.
-        const value = c.JS_Eval(ctx, source.ptr, script.len, "codemode.js", c.JS_EVAL_TYPE_GLOBAL | c.JS_EVAL_FLAG_ASYNC);
-        defer c.JS_FreeValue(ctx, value);
+        var value = c.JS_Eval(ctx, source.ptr, script.len, "codemode.js", c.JS_EVAL_TYPE_GLOBAL | c.JS_EVAL_FLAG_ASYNC);
         if (c.JS_IsException(value)) {
-            // A synchronous eval exception before the promise exists is a
-            // parse failure: the script never ran.
-            self.last_error_stage = .compile;
-            return self.takeExceptionError(ctx);
-        }
-        // Drain the microtask queue while the eval promise is pending, up
-        // to the deadline or a cancel. A top-level throw rejects the
-        // promise; quickjs-ng's JS_PromiseResult returns the reason as a
-        // plain value (not a JS exception), so the rejected state drives
-        // the error mapping, not JS_IsException.
-        while (true) {
-            if (c.JS_PromiseState(ctx, value) != c.JS_PROMISE_PENDING) break;
-            if (self.cancelRequested()) return error.Cancelled;
-            var job_ctx: ?*c.JSContext = null;
-            const pending = c.JS_ExecutePendingJob(self.runtime.?, &job_ctx);
-            const now = io_mod.milliTimestamp();
-            if (pending == 0) {
-                // The eval promise is pending and no job can run, so nothing
-                // in the sandbox can settle it: there are no timers, I/O, or
-                // asynchronous tool calls. A script past its deadline timed
-                // out; one inside its budget stalled. Reporting the stall as
-                // a timeout would claim a 30-second budget was spent in 0ms.
-                if (now >= self.deadline_ms) {
-                    self.timed_out = true;
-                    return error.Timeout;
-                }
-                return error.Stalled;
+            const exception = c.JS_GetException(ctx);
+            if (self.exit_requested and !self.cancelled_flag and !self.timed_out) {
+                c.JS_FreeValue(ctx, exception);
+                c.JS_FreeValue(ctx, value);
+                return self.finishEvalRendered(try self.allocator.dupe(u8, "undefined"));
             }
-            if (self.grace_deadline_ms > 0) {
-                if (now >= self.grace_deadline_ms) {
-                    self.timed_out = true;
-                    return error.Timeout;
+            var top_return = false;
+            var message_len: usize = 0;
+            if (c.JS_ToCStringLen(ctx, &message_len, exception)) |message_ptr| {
+                defer c.JS_FreeCString(ctx, message_ptr);
+                top_return = std.mem.find(u8, message_ptr[0..message_len], "return not in a function") != null;
+            }
+            if (!top_return) {
+                c.JS_FreeValue(ctx, value);
+                _ = c.JS_Throw(ctx, exception);
+                self.last_error_stage = .compile;
+                return self.takeExceptionError(ctx);
+            }
+            c.JS_FreeValue(ctx, exception);
+            c.JS_FreeValue(ctx, value);
+            const prefix = "(async () => {";
+            const suffix = "\n})()";
+            const source_len = prefix.len + script.len + suffix.len;
+            const wrapped = try self.allocator.allocSentinel(u8, source_len, 0);
+            defer self.allocator.free(wrapped);
+            @memcpy(wrapped[0..prefix.len], prefix);
+            @memcpy(wrapped[prefix.len .. prefix.len + script.len], script);
+            @memcpy(wrapped[prefix.len + script.len .. source_len], suffix);
+            value = c.JS_Eval(ctx, wrapped.ptr, source_len, "codemode.js", c.JS_EVAL_TYPE_GLOBAL | c.JS_EVAL_FLAG_ASYNC);
+            if (c.JS_IsException(value)) {
+                if (self.exit_requested and !self.cancelled_flag and !self.timed_out) {
+                    const wrapped_exception = c.JS_GetException(ctx);
+                    c.JS_FreeValue(ctx, wrapped_exception);
+                    c.JS_FreeValue(ctx, value);
+                    return self.finishEvalRendered(try self.allocator.dupe(u8, "undefined"));
                 }
-            } else if (now >= self.deadline_ms) {
-                // Deadline reached with jobs still pending: open the grace
-                // window so already-queued work can settle (ISSUE-33). Do not
-                // set timed_out here; a grace rejection must stay ScriptError.
-                self.grace_deadline_ms = now + drain_grace_ms;
+                c.JS_FreeValue(ctx, value);
+                self.last_error_stage = .compile;
+                return self.takeExceptionError(ctx);
             }
         }
+        defer c.JS_FreeValue(ctx, value);
+        // Drive the eval promise to settlement, settling Promise-returning
+        // tool calls as their worker tasks finish and running the microtask
+        // queue between them. A top-level throw rejects the promise;
+        // quickjs-ng's JS_PromiseResult returns the reason as a plain value
+        // (not a JS exception), so the rejected state drives the error
+        // mapping, not JS_IsException.
+        try self.drive(ctx, value, true);
+        if (self.cancelRequested()) return error.Cancelled;
+        if (self.exit_requested) return self.finishEvalRendered(try self.allocator.dupe(u8, "undefined"));
         const settled = c.JS_PromiseResult(ctx, value);
         defer c.JS_FreeValue(ctx, settled);
         if (c.JS_PromiseState(ctx, value) == c.JS_PROMISE_REJECTED) {
             if (self.cancelRequested()) return error.Cancelled;
             if (self.timed_out) return error.Timeout;
-            if (isOutOfMemory(self, ctx, settled)) return error.MemoryLimit;
-            self.captureExceptionMessage(ctx, settled);
-            return error.ScriptError;
+            if (!self.exit_requested) {
+                if (isOutOfMemory(self, ctx, settled)) return error.MemoryLimit;
+                self.captureExceptionMessage(ctx, settled);
+                return error.ScriptError;
+            }
         }
+        if (self.exit_requested) return self.finishEvalRendered(try self.allocator.dupe(u8, "undefined"));
         // With the async flag the engine wraps the program's completion
         // value in a fresh {value: ...} object before resolving the eval
         // promise (js_parse_program emits OP_object/OP_put_field for
-        // JS_FUNC_ASYNC), so unwrap it to recover the script result.
-        var current = if (c.JS_VALUE_GET_TAG(settled) == c.JS_TAG_OBJECT)
-            c.JS_GetPropertyStr(ctx, settled, "value")
-        else
-            settled;
-        var current_owned = c.JS_VALUE_GET_TAG(settled) == c.JS_TAG_OBJECT;
+        // JS_FUNC_ASYNC), so unwrap it to recover the script result. exit()
+        // ends the script with an undefined completion value.
+        var current: c.JSValue = js_undefined;
+        var current_owned = false;
+        if (!self.exit_requested) {
+            if (c.JS_VALUE_GET_TAG(settled) == c.JS_TAG_OBJECT) {
+                current = c.JS_GetPropertyStr(ctx, settled, "value");
+                current_owned = true;
+            } else {
+                current = settled;
+            }
+        }
         defer if (current_owned) c.JS_FreeValue(ctx, current);
 
         // A script that ends by returning its own promise - main() or an
@@ -354,31 +457,10 @@ pub const Host = struct {
         // this the model sees "{}", the JSON of a promise object. The
         // {value: ...} wrapper is an eval-only artifact, so a resolved
         // inner value passes through unchanged.
-        while (c.JS_PromiseState(ctx, current) != c.JS_PROMISE_NOT_A_PROMISE) {
-            while (c.JS_PromiseState(ctx, current) == c.JS_PROMISE_PENDING) {
-                if (self.cancelRequested()) return error.Cancelled;
-                var job_ctx: ?*c.JSContext = null;
-                const pending = c.JS_ExecutePendingJob(self.runtime.?, &job_ctx);
-                const now = io_mod.milliTimestamp();
-                if (pending == 0) {
-                    // Same rule as the eval drain: no job and a pending
-                    // promise means the script can never settle. A script
-                    // past its deadline timed out; otherwise it stalled.
-                    if (now >= self.deadline_ms) {
-                        self.timed_out = true;
-                        return error.Timeout;
-                    }
-                    return error.Stalled;
-                }
-                if (self.grace_deadline_ms > 0) {
-                    if (now >= self.grace_deadline_ms) {
-                        self.timed_out = true;
-                        return error.Timeout;
-                    }
-                } else if (now >= self.deadline_ms) {
-                    self.grace_deadline_ms = now + drain_grace_ms;
-                }
-            }
+        while (!self.exit_requested and c.JS_PromiseState(ctx, current) != c.JS_PROMISE_NOT_A_PROMISE) {
+            try self.drive(ctx, current, true);
+            if (self.cancelRequested()) return error.Cancelled;
+            if (self.exit_requested) break;
             const inner = c.JS_PromiseResult(ctx, current);
             if (c.JS_PromiseState(ctx, current) == c.JS_PROMISE_REJECTED) {
                 if (self.cancelRequested()) {
@@ -389,7 +471,15 @@ pub const Host = struct {
                     c.JS_FreeValue(ctx, inner);
                     return error.Timeout;
                 }
+                if (self.exit_requested) {
+                    c.JS_FreeValue(ctx, inner);
+                    if (current_owned) c.JS_FreeValue(ctx, current);
+                    current = js_undefined;
+                    current_owned = false;
+                    break;
+                }
                 if (isOutOfMemory(self, ctx, inner)) {
+                    c.JS_FreeValue(ctx, inner);
                     return error.MemoryLimit;
                 }
                 self.captureExceptionMessage(ctx, inner);
@@ -400,6 +490,8 @@ pub const Host = struct {
             current = inner;
             current_owned = true;
         }
+        if (self.cancelRequested()) return error.Cancelled;
+        if (self.exit_requested) return self.finishEvalRendered(try self.allocator.dupe(u8, "undefined"));
 
         // A budget death marked during a nested call (or an exhausted grace)
         // is authoritative: a script cannot settle success past its budget.
@@ -407,12 +499,217 @@ pub const Host = struct {
         // which is exactly the ISSUE-33 grace case (timed_out stays unset).
         if (self.timed_out) return error.Timeout;
         const rendered = try self.stringify(ctx, current);
+        return self.finishEvalRendered(rendered);
+    }
+
+    /// Drives one Promise (or, with `wait_for_calls`, the background calls a
+    /// settled script left running) until it settles: finished worker tasks
+    /// become resolved or rejected Promises, and the microtask queue runs one
+    /// job at a time under the same deadline and grace rules as before. A
+    /// Pending Promise with neither a queued job nor an in-flight call can
+    /// never settle, so it reports Stalled (or Timeout past the deadline).
+    fn drive(
+        self: *Host,
+        ctx: *c.JSContext,
+        watched: c.JSValueConst,
+        wait_for_calls: bool,
+    ) (EvalError || Allocator.Error)!void {
+        while (true) {
+            if (self.cancelRequested()) return error.Cancelled;
+            if (self.exit_requested) return;
+            try self.settleDonePending(ctx);
+            if (self.cancelRequested()) return error.Cancelled;
+            if (self.exit_requested) return;
+
+            const watch_pending = c.JS_PromiseState(ctx, watched) == c.JS_PROMISE_PENDING;
+            const has_calls = self.pending.items.len > 0;
+            if (!watch_pending and (!wait_for_calls or !has_calls)) return;
+
+            var job_ctx: ?*c.JSContext = null;
+            const executed = c.JS_ExecutePendingJob(self.runtime.?, &job_ctx);
+            if (executed < 0) {
+                if (self.cancelRequested()) return error.Cancelled;
+                if (self.exit_requested) return;
+                if (self.timed_out) return error.Timeout;
+                return self.takeExceptionError(ctx);
+            }
+            if (self.exit_requested) return;
+            const now = io_mod.milliTimestamp();
+            if (executed > 0) {
+                if (self.grace_deadline_ms > 0) {
+                    if (now >= self.grace_deadline_ms) {
+                        self.timed_out = true;
+                        return error.Timeout;
+                    }
+                } else if (now >= self.deadline_ms) {
+                    // Deadline reached with jobs still pending: open the
+                    // grace window so already-queued work can settle
+                    // (ISSUE-33). Do not set timed_out here; a grace
+                    // rejection must stay ScriptError.
+                    self.grace_deadline_ms = now + drain_grace_ms;
+                }
+                continue;
+            }
+
+            // No microtask ran. In-flight tool calls can still settle the
+            // watched promise, so wait for one completion while the budget
+            // lasts. At the deadline, open the same short grace window jobs
+            // use so a tool whose own timeout was clamped by the script
+            // budget can report its failure before the host cancels it.
+            if (self.pending.items.len > 0) {
+                var effective_deadline = if (self.grace_deadline_ms > 0)
+                    self.grace_deadline_ms
+                else
+                    self.deadline_ms;
+                if (now >= effective_deadline) {
+                    if (self.grace_deadline_ms > 0) {
+                        self.timed_out = true;
+                        return error.Timeout;
+                    }
+                    self.grace_deadline_ms = now + drain_grace_ms;
+                    effective_deadline = self.grace_deadline_ms;
+                }
+                self.waitForPending(effective_deadline - now);
+                continue;
+            }
+
+            // No job and no call can settle a pending promise: the script can
+            // never resume. A script past its deadline timed out; otherwise
+            // it stalled.
+            if (now >= self.deadline_ms) {
+                self.timed_out = true;
+                return error.Timeout;
+            }
+            return error.Stalled;
+        }
+    }
+
+    /// Waits for any in-flight task to complete, bounded by `wait_ms` and a
+    /// short poll so a cancel flag set by another thread is noticed promptly.
+    fn waitForPending(self: *Host, wait_ms: i64) void {
+        const io = io_mod.getIo();
+        self.completion_mutex.lockUncancelable(io);
+        defer self.completion_mutex.unlock(io);
+        for (self.pending.items) |pc| {
+            if (pc.task.done.load(.acquire)) return;
+        }
+        const ms: i64 = @max(@min(wait_ms, 20), 1);
+        _ = self.completion_cond.waitTimeout(io, &self.completion_mutex, .{ .duration = .{
+            .raw = .fromMilliseconds(ms),
+            .clock = .awake,
+        } }) catch {};
+    }
+
+    /// Resolves or rejects every completed task's Promise on the engine
+    /// thread, in completion order. The worker only writes TaskData; all
+    /// JSValue use stays here.
+    fn settleDonePending(self: *Host, ctx: *c.JSContext) (EvalError || Allocator.Error)!void {
+        const io = io_mod.getIo();
+        var index: usize = 0;
+        while (index < self.pending.items.len) {
+            if (!self.pending.items[index].task.done.load(.acquire)) {
+                index += 1;
+                continue;
+            }
+            const pc = self.pending.swapRemove(index);
+            try self.settlePendingCall(ctx, pc, io);
+        }
+    }
+
+    fn settlePendingCall(
+        self: *Host,
+        ctx: *c.JSContext,
+        pc: PendingCall,
+        io: std.Io,
+    ) (EvalError || Allocator.Error)!void {
+        var future = pc.future;
+        if (future) |*f| f.await(io);
+        const task = pc.task;
+        const tool = task.tool;
+        var outcome = task.outcome;
+        std.heap.c_allocator.free(task.args_json);
+        std.heap.c_allocator.destroy(task);
+        defer freeTaskOutcome(&outcome);
+        defer c.JS_FreeValue(ctx, pc.resolve);
+        defer c.JS_FreeValue(ctx, pc.reject);
+
+        if (self.cancelRequested()) return error.Cancelled;
+        if (outcome.budget_expired or io_mod.milliTimestamp() >= self.deadline_ms) {
+            self.timed_out = true;
+        }
+
+        if (!outcome.ok) {
+            const detail: ?[]const u8 = if (outcome.detail.len > 0) outcome.detail else null;
+            const message = try formatToolFailure(self.allocator, tool.name, outcome.err, detail);
+            defer self.allocator.free(message);
+            const error_value = newPlainError(ctx, message);
+            if (c.JS_IsException(error_value)) {
+                const exc = c.JS_GetException(ctx);
+                callSettler(ctx, pc.reject, exc);
+                c.JS_FreeValue(ctx, exc);
+                return;
+            }
+            callSettler(ctx, pc.reject, error_value);
+            c.JS_FreeValue(ctx, error_value);
+            return;
+        }
+
+        self.nested_result_seen = true;
+        const value = if (tool.structured_result) blk: {
+            const sentinel = self.allocator.dupeSentinel(u8, outcome.value, 0) catch
+                return error.OutOfMemory;
+            defer self.allocator.free(sentinel);
+            break :blk c.JS_ParseJSON(ctx, sentinel.ptr, outcome.value.len, "<codemode tool result>");
+        } else c.JS_NewStringLen(ctx, outcome.value.ptr, outcome.value.len);
+        if (c.JS_IsException(value)) {
+            const exc = c.JS_GetException(ctx);
+            callSettler(ctx, pc.reject, exc);
+            c.JS_FreeValue(ctx, exc);
+            return;
+        }
+        callSettler(ctx, pc.resolve, value);
+        c.JS_FreeValue(ctx, value);
+    }
+
+    /// Cancels and joins every task still in flight, freeing its task data
+    /// and the owned resolving functions. Runs after every eval, including
+    /// early exits (timeout, cancel, exit, script throw), so no worker can
+    /// outlive the Host or its CodemodeHostState.
+    fn finishEvalPending(self: *Host) void {
+        if (self.pending.items.len == 0) return;
+        if (self.tool_backend) |backend| if (backend.cancel_pending) |cancel| cancel(backend.ctx);
+        const io = io_mod.getIo();
+        while (self.pending.items.len > 0) {
+            const pc = self.pending.swapRemove(self.pending.items.len - 1);
+            var future = pc.future;
+            if (future) |*f| f.await(io);
+            const task = pc.task;
+            if (task.done.load(.acquire)) freeTaskOutcome(&task.outcome);
+            std.heap.c_allocator.free(task.args_json);
+            std.heap.c_allocator.destroy(task);
+            if (self.context) |ctx| {
+                c.JS_FreeValue(ctx, pc.resolve);
+                c.JS_FreeValue(ctx, pc.reject);
+            }
+        }
+    }
+
+    /// Moves the eval's rendered completion value and captured output into
+    /// one Result. The caller owns `rendered`; this takes ownership on success
+    /// and frees it on failure.
+    fn finishEvalRendered(self: *Host, rendered: []u8) Allocator.Error!Result {
         errdefer self.allocator.free(rendered);
         const text = try self.text_buf.toOwnedSlice(self.allocator);
         errdefer self.allocator.free(text);
         const text_item_ends = try self.text_item_ends.toOwnedSlice(self.allocator);
         errdefer self.allocator.free(text_item_ends);
         const console = try self.console_buf.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(console);
+        const images: []types.ToolImage = if (self.images.items.len > 0)
+            try self.images.toOwnedSlice(self.allocator)
+        else
+            &.{};
+        errdefer if (images.len > 0) types.freeToolImages(self.allocator, images);
 
         return .{
             .value = rendered,
@@ -422,8 +719,20 @@ pub const Host = struct {
             .console_dropped_bytes = self.console_dropped_bytes,
             .capture_limit_bytes = self.options.output_buffer_bytes,
             .text_item_ends = text_item_ends,
+            .images = images,
             .allocator = self.allocator,
         };
+    }
+
+    fn clearImages(self: *Host) void {
+        for (self.images.items) |image| {
+            self.allocator.free(image.data);
+            self.allocator.free(image.mime_type);
+            if (image.source_ref) |source_ref| self.allocator.free(source_ref);
+        }
+        self.images.clearRetainingCapacity();
+        self.image_output_chars = 0;
+        self.image_output_items = 0;
     }
 
     fn ensureRuntime(self: *Host) (EvalError || Allocator.Error)!void {
@@ -455,6 +764,13 @@ pub const Host = struct {
         if (c.JS_IsException(text_fn)) return error.BindingFailed;
         if (c.JS_SetPropertyStr(ctx, global, "text", text_fn) < 0) return error.BindingFailed;
 
+        // image() mirrors pi's output helper: the script passes a base64 data
+        // URI, an { image_url } object, or an image block, and the host
+        // validates and forwards the bytes as retained tool images.
+        const image_fn = c.JS_NewCFunction(ctx, imageCallback, "image", 1);
+        if (c.JS_IsException(image_fn)) return error.BindingFailed;
+        if (c.JS_SetPropertyStr(ctx, global, "image", image_fn) < 0) return error.BindingFailed;
+
         // store/load are unconditional globals like text: the store is
         // session state, not a tool, so no face or admission applies (T-13).
         const store_fn = c.JS_NewCFunction(ctx, storeCallback, "store", 2);
@@ -463,6 +779,10 @@ pub const Host = struct {
         const load_fn = c.JS_NewCFunction(ctx, loadCallback, "load", 1);
         if (c.JS_IsException(load_fn)) return error.BindingFailed;
         if (c.JS_SetPropertyStr(ctx, global, "load", load_fn) < 0) return error.BindingFailed;
+
+        const exit_fn = c.JS_NewCFunction(ctx, exitCallback, "exit", 0);
+        if (c.JS_IsException(exit_fn)) return error.BindingFailed;
+        if (c.JS_SetPropertyStr(ctx, global, "exit", exit_fn) < 0) return error.BindingFailed;
 
         const console_obj = c.JS_NewObject(ctx);
         if (c.JS_IsException(console_obj)) return error.BindingFailed;
@@ -505,7 +825,7 @@ pub const Host = struct {
             c.JS_FreeValue(ctx, tools_obj);
             return error.BindingFailed;
         }
-        const call_fn = c.JS_NewCFunction(ctx, toolsCallCallback, "__codemode_native_call", 3);
+        const call_fn = c.JS_NewCFunction(ctx, toolsCallCallback, "__codemode_native_call", 2);
         if (c.JS_IsException(call_fn)) {
             c.JS_FreeValue(ctx, tools_obj);
             return error.BindingFailed;
@@ -514,11 +834,10 @@ pub const Host = struct {
             c.JS_FreeValue(ctx, tools_obj);
             return error.BindingFailed;
         }
-        // The visible tools.call is a shim that captures the script line the
-        // call was made from and forwards it to the native entry. Line
-        // numbers travel in a separate argument, never inside the review
-        // origin or the call id. The shim reads the global tools object, so
-        // it must be installed on the global first.
+        // The visible tools.call is a shim over the native entry, installed
+        // after the tools object is global so named faces and ALL_TOOLS can
+        // read it. The shim wraps every call in a Promise and never runs a
+        // tool before the native entry checks cancel, exit, and deadline.
         if (c.JS_SetPropertyStr(ctx, global, "tools", tools_obj) < 0) {
             c.JS_FreeValue(ctx, tools_obj);
             return error.BindingFailed;
@@ -573,30 +892,374 @@ pub const Host = struct {
         const shim =
             \\(function (tools, native, whitelist) {
             \\    "use strict";
-            \\    // The engine's stack text is the only caller-position source QuickJS
-            \\    // offers. A new Error is cheaper than a thrown TypeError and leaves
-            \\    // the exception machinery alone; a changed stack format leaves line
-            \\    // empty, and every hint degrades to its generic form.
-            \\    function callerLine() {
-            \\        var frames = String(new Error().stack || "").split("\n");
-            \\        for (var i = 0; i < frames.length; i++) {
-            \\            if (frames[i].indexOf("codemode-shim") >= 0) continue;
-            \\            var m = frames[i].match(/:(\d+)(?::\d+)?\)?\s*$/);
-            \\            if (m) return m[1];
+            \\    // Capture the promise constructors before the script runs so a
+            \\    // script that reassigns Promise cannot break the tool bridge.
+            \\    var promiseResolve = Promise.resolve.bind(Promise);
+            \\    var promiseReject = Promise.reject.bind(Promise);
+            \\    var entries = tools.list();
+            \\    var callableNames = [];
+            \\    for (var i = 0; i < whitelist.length; i++) {
+            \\        var wn = String(whitelist[i]);
+            \\        if (callableNames.indexOf(wn) < 0) callableNames.push(wn);
+            \\    }
+            \\    for (var e = 0; e < entries.length; e++) {
+            \\        var en = entries[e].name;
+            \\        if (callableNames.indexOf(en) < 0) callableNames.push(en);
+            \\    }
+            \\    function comparable(name) {
+            \\        return String(name).toLowerCase().replace(/[^a-z0-9]/g, "");
+            \\    }
+            \\    function looseName(name) {
+            \\        return comparable(String(name).trim().replace(/[./]/g, "__").replace(/^mcp__/, ""));
+            \\    }
+            \\    function resolveCallable(name) {
+            \\        if (callableNames.indexOf(name) >= 0) return name;
+            \\        var wanted = comparable(name);
+            \\        var found = [];
+            \\        for (var i = 0; i < callableNames.length; i++) {
+            \\            if (comparable(callableNames[i]) === wanted) found.push(callableNames[i]);
             \\        }
-            \\        return "";
+            \\        return found.length === 1 ? found[0] : undefined;
             \\    }
             \\    function call(name, args) {
-            \\        var line = callerLine();
-            \\        return native(name, args, line);
+            \\        try {
+            \\            var resolved = resolveCallable(String(name));
+            \\            return promiseResolve(native(resolved === undefined ? name : resolved, args));
+            \\        } catch (error) {
+            \\            return promiseReject(error);
+            \\        }
             \\    }
             \\    tools.call = call;
-            \\    for (var i = 0; i < whitelist.length; i++) {
+            \\    for (var w = 0; w < whitelist.length; w++) {
             \\        (function (name) {
             \\            if (name === "call" || name === "list") return;
             \\            tools[name] = function (args) { return call(name, args); };
-            \\        })(whitelist[i]);
+            \\        })(whitelist[w]);
             \\    }
+            \\    // Comparable member lookup: names that differ only in case and
+            \\    // punctuation reach the single matching tool, as do namespace
+            \\    // paths such as tools.mcp.fixture.echo for mcp__fixture__echo.
+            \\    var infoSegments = [];
+            \\    for (var s = 0; s < callableNames.length; s++) {
+            \\        infoSegments.push({ name: callableNames[s], segs: callableNames[s].split("__").map(comparable) });
+            \\    }
+            \\    var nsCache = new Map();
+            \\    function namespaceOf(prefix) {
+            \\        if (nsCache.has(prefix)) return nsCache.get(prefix);
+            \\        var segs = prefix.split("__").map(comparable);
+            \\        var members = [];
+            \\        var keys = [];
+            \\        for (var i = 0; i < infoSegments.length; i++) {
+            \\            var info = infoSegments[i];
+            \\            if (info.segs.length <= segs.length) continue;
+            \\            var ok = true;
+            \\            for (var j = 0; j < segs.length; j++) {
+            \\                if (info.segs[j] !== segs[j]) { ok = false; break; }
+            \\            }
+            \\            if (!ok) continue;
+            \\            var key = info.name.split("__").slice(segs.length).join("__");
+            \\            if (keys.indexOf(key) < 0) { keys.push(key); members.push({ key: key, name: info.name }); }
+            \\        }
+            \\        if (keys.length === 0) return undefined;
+            \\        var target = function () {};
+            \\        var proxy = new Proxy(target, {
+            \\            get: function (object, property, receiver) {
+            \\                if (typeof property !== "string" || property === "then" || property === "toJSON") return undefined;
+            \\                if (property in object) return Reflect.get(object, property, receiver);
+            \\                var wanted = comparable(property);
+            \\                for (var i = 0; i < members.length; i++) {
+            \\                    if (comparable(members[i].key) === wanted) return tools[members[i].name];
+            \\                }
+            \\                for (var i = 0; i < members.length; i++) {
+            \\                    var rest = members[i].key.split("__").map(comparable);
+            \\                    if (rest.length > 1 && rest[0] === wanted) {
+            \\                        var child = namespaceOf(prefix + "__" + property);
+            \\                        if (child !== undefined) return child;
+            \\                    }
+            \\                }
+            \\                return undefined;
+            \\            },
+            \\            apply: function () {
+            \\                throw new TypeError("tools." + prefix + " is a namespace, not a tool: call one of its tools, tools." + prefix + "." + keys[0] + "(args).");
+            \\            }
+            \\        });
+            \\        nsCache.set(prefix, proxy);
+            \\        return proxy;
+            \\    }
+            \\    var toolsProxy = new Proxy(tools, {
+            \\        get: function (target, property, receiver) {
+            \\            if (typeof property !== "string") return Reflect.get(target, property, receiver);
+            \\            if (property in target || property in Object.prototype || property === "then" || property === "toJSON") {
+            \\                return Reflect.get(target, property, receiver);
+            \\            }
+            \\            var wanted = comparable(property);
+            \\            var matches = [];
+            \\            for (var i = 0; i < callableNames.length; i++) {
+            \\                if (comparable(callableNames[i]) === wanted) matches.push(callableNames[i]);
+            \\            }
+            \\            if (matches.length === 1) return tools[matches[0]];
+            \\            var ns = namespaceOf(property);
+            \\            if (ns !== undefined) return ns;
+            \\            return undefined;
+            \\        }
+            \\    });
+            \\    // Discovery data, captured before the script can mutate anything.
+            \\    var infos = [];
+            \\    for (var ei = 0; ei < entries.length; ei++) {
+            \\        var entry = entries[ei];
+            \\        var name = String(entry.name);
+            \\        var namespace = typeof entry.namespace === "string" ? entry.namespace : undefined;
+            \\        if (namespace === undefined) {
+            \\            var sep = name.lastIndexOf("__");
+            \\            if (sep > 0) namespace = name.slice(0, sep);
+            \\        }
+            \\        infos.push({
+            \\            name: name,
+            \\            description: typeof entry.description === "string" ? entry.description : "",
+            \\            parameters: entry.parameters ? JSON.parse(JSON.stringify(entry.parameters)) : undefined,
+            \\            result: typeof entry.result === "string" ? entry.result : undefined,
+            \\            namespace: namespace,
+            \\            loose: looseName(name)
+            \\        });
+            \\    }
+            \\    var namespaceNames = [];
+            \\    for (var ni = 0; ni < infos.length; ni++) {
+            \\        var nsName = infos[ni].namespace;
+            \\        if (nsName !== undefined && namespaceNames.indexOf(nsName) < 0) namespaceNames.push(nsName);
+            \\    }
+            \\    function infosInNamespace(ns) {
+            \\        return infos.filter(function (info) { return info.namespace === ns; });
+            \\    }
+            \\    function findNamespaces(name) {
+            \\        var wanted = looseName(name);
+            \\        return namespaceNames.filter(function (ns) { return looseName(ns) === wanted; });
+            \\    }
+            \\    function findTools(name) {
+            \\        var wanted = looseName(name);
+            \\        var named = infos.filter(function (info) { return info.loose === wanted; });
+            \\        if (named.length > 0) return named;
+            \\        return infos.filter(function (info) {
+            \\            return wanted.length > 0 && info.loose.slice(-wanted.length) === wanted;
+            \\        }).slice(0, 5);
+            \\    }
+            \\    function renderType(schema, depth) {
+            \\        depth = depth || 0;
+            \\        if (!schema || typeof schema !== "object") return "unknown";
+            \\        if (schema.$ref) return String(schema.$ref).split("/").pop() || "unknown";
+            \\        if ("const" in schema) return JSON.stringify(schema.const);
+            \\        if (Array.isArray(schema.enum)) return schema.enum.map(function (value) { return JSON.stringify(value); }).join(" | ");
+            \\        var variants = Array.isArray(schema.anyOf) ? schema.anyOf : Array.isArray(schema.oneOf) ? schema.oneOf : undefined;
+            \\        if (variants) return variants.map(function (variant) { return renderType(variant, depth); }).join(" | ");
+            \\        if (Array.isArray(schema.allOf)) return schema.allOf.map(function (variant) { return renderType(variant, depth); }).join(" & ");
+            \\        var type = schema.type;
+            \\        if (Array.isArray(type)) {
+            \\            return type.map(function (one) {
+            \\                var copy = {};
+            \\                for (var key in schema) copy[key] = schema[key];
+            \\                copy.type = one;
+            \\                return renderType(copy, depth);
+            \\            }).join(" | ");
+            \\        }
+            \\        if (type === "array" || schema.items) return "Array<" + renderType(schema.items, depth + 1) + ">";
+            \\        if (type === "object" || schema.properties) {
+            \\            var props = schema.properties || {};
+            \\            var keys = Object.keys(props);
+            \\            if (keys.length === 0) return "Record<string, unknown>";
+            \\            if (depth >= 3) return "{…}";
+            \\            var required = Array.isArray(schema.required) ? schema.required : [];
+            \\            var parts = keys.map(function (key) {
+            \\                var optional = required.indexOf(key) < 0 ? "?" : "";
+            \\                return key + optional + ": " + renderType(props[key], depth + 1);
+            \\            });
+            \\            return "{ " + parts.join("; ") + " }";
+            \\        }
+            \\        if (type === "string") return "string";
+            \\        if (type === "number" || type === "integer") return "number";
+            \\        if (type === "boolean") return "boolean";
+            \\        if (type === "null") return "null";
+            \\        return "unknown";
+            \\    }
+            \\    function firstSentence(text) {
+            \\        var trimmed = String(text || "").trim();
+            \\        var match = /^(?:[^.\n]|\.(?=\S))*\.?/.exec(trimmed);
+            \\        return (match ? match[0] : trimmed).trim();
+            \\    }
+            \\    function comment(text) {
+            \\        return String(text).split("*/").join("*\\/");
+            \\    }
+            \\    function outputType(info) {
+            \\        if (info.name === "run_command" || info.name === "run_script") return "{ exit_code: number; output: string; truncated: boolean }";
+            \\        if (info.name === "ask_user_question") return "Array<{ question: string; answer: string }>";
+            \\        if (info.result !== undefined) return info.result.indexOf("JSON") >= 0 ? "unknown" : "string";
+            \\        return "string";
+            \\    }
+            \\    function signature(info, detail) {
+            \\        var desc = String(info.description || "").trim();
+            \\        var first = firstSentence(desc);
+            \\        var whole = detail === "full" || (detail === "hit" && desc.length <= 600);
+            \\        var lines = whole ? desc.split(/\r?\n/) : [first.length < desc.length ? first + " …" : first];
+            \\        var output = [];
+            \\        for (var i = 0; i < lines.length; i++) {
+            \\            if (lines[i].trim() !== "") output.push("// " + comment(lines[i]));
+            \\        }
+            \\        output.push("tools." + info.name + "(args: " + renderType(info.parameters, 0) + "): Promise<" + outputType(info) + ">;");
+            \\        return output.join("\n");
+            \\    }
+            \\    function brief(info) {
+            \\        var params = info.parameters && typeof info.parameters === "object" ? info.parameters : {};
+            \\        var props = params.properties && typeof params.properties === "object" ? params.properties : {};
+            \\        var required = Array.isArray(params.required) ? params.required : [];
+            \\        var names = Object.keys(props).map(function (key) { return required.indexOf(key) < 0 ? key + "?" : key; });
+            \\        return info.name + "(" + names.join(", ") + ") — " + firstSentence(info.description);
+            \\    }
+            \\    var nativeSearchTools = globalThis.searchTools;
+            \\    function searchTools(query, options) {
+            \\        if (options && typeof options === "object" && options.namespace !== undefined && options.namespace !== null) {
+            \\            if (typeof options.namespace !== "string") throw new TypeError("searchTools() namespace must be a string");
+            \\            var limit = options.limit === undefined ? 8 : options.limit;
+            \\            if (typeof limit !== "number" || !isFinite(limit) || Math.floor(limit) !== limit || limit < 1) {
+            \\                throw new TypeError("searchTools limit must be a positive integer");
+            \\            }
+            \\            if (limit > 65536) throw new TypeError("searchTools limit must not exceed 65536");
+            \\            if (typeof query !== "string") throw new TypeError("searchTools requires a query string");
+            \\            var nss = findNamespaces(options.namespace);
+            \\            if (nss.length === 0) return [];
+            \\            var all = nativeSearchTools(query, { limit: 65536 });
+            \\            var out = [];
+            \\            for (var i = 0; i < all.length && out.length < limit; i++) {
+            \\                if (all[i].namespace === nss[0]) out.push(all[i]);
+            \\            }
+            \\            return out;
+            \\        }
+            \\        return nativeSearchTools(query, options);
+            \\    }
+            \\    function api() {
+            \\        var blocks = [];
+            \\        var shown = {};
+            \\        function header(ns) {
+            \\            if (ns === undefined || shown[ns]) return "";
+            \\            shown[ns] = true;
+            \\            return "// " + ns;
+            \\        }
+            \\        function namespaceView(ns) {
+            \\            var list = infosInNamespace(ns);
+            \\            if (list.length === 0) { blocks.push("// no namespace named \"" + ns + "\""); return; }
+            \\            var lines = list.map(function (info) { return signature(info, "summary"); });
+            \\            var text = [header(ns)].concat(lines).filter(Boolean).join("\n");
+            \\            if (text.length > 6000) {
+            \\                var prefix = ns + "__";
+            \\                var names = list.map(function (info) {
+            \\                    return info.name.indexOf(prefix) === 0 ? info.name.slice(prefix.length) : info.name;
+            \\                });
+            \\                blocks.push([header(ns), "// " + list.length + " tools. Signatures: api(" + JSON.stringify(names[0] || "") + ");", names.join(", ")].filter(Boolean).join("\n"));
+            \\                return;
+            \\            }
+            \\            blocks.push(text);
+            \\        }
+            \\        function showTools(found) {
+            \\            var lines = [];
+            \\            for (var i = 0; i < found.length; i++) {
+            \\                var h = header(found[i].namespace);
+            \\                if (h) lines.push(h);
+            \\                lines.push(signature(found[i], "full"));
+            \\            }
+            \\            blocks.push(lines.join("\n"));
+            \\        }
+            \\        function search(query, namespace, limit) {
+            \\            var pool;
+            \\            if (namespace !== undefined) {
+            \\                var nss = findNamespaces(namespace);
+            \\                if (nss.length === 0) { blocks.push("// no namespace named \"" + namespace + "\""); return; }
+            \\                pool = infosInNamespace(nss[0]);
+            \\                if (query === "") {
+            \\                    blocks.push("// namespace " + nss[0] + " has " + pool.length + " tools");
+            \\                    return;
+            \\                }
+            \\            }
+            \\            var hits = [];
+            \\            if (typeof nativeSearchTools === "function") {
+            \\                hits = nativeSearchTools(query, { limit: 65536 }) || [];
+            \\            }
+            \\            var found = [];
+            \\            for (var i = 0; i < hits.length && found.length < limit; i++) {
+            \\                var h = infos.filter(function (info) { return info.name === hits[i].name; })[0];
+            \\                if (!h) continue;
+            \\                if (namespace !== undefined && pool.indexOf(h) < 0) continue;
+            \\                found.push(h);
+            \\            }
+            \\            if (found.length === 0) {
+            \\                blocks.push("// nothing matches \"" + query + "\"" + (namespace !== undefined ? " in " + namespace : ""));
+            \\                return;
+            \\            }
+            \\            var lines = ["// best matches for \"" + query + "\"" + (namespace !== undefined ? " in " + namespace : "")];
+            \\            for (var j = 0; j < found.length; j++) {
+            \\                if (j < 2) {
+            \\                    var hdr = header(found[j].namespace);
+            \\                    if (hdr) lines.push(hdr);
+            \\                    lines.push(signature(found[j], "hit"));
+            \\                } else {
+            \\                    lines.push(brief(found[j]));
+            \\                }
+            \\            }
+            \\            if (found.length > 2) lines.push("// full signatures: api(\"<name>\")");
+            \\            blocks.push(lines.join("\n"));
+            \\        }
+            \\        for (var a = 0; a < arguments.length; a++) {
+            \\            var arg = arguments[a];
+            \\            if (arg && typeof arg === "object" && !Array.isArray(arg)) {
+            \\                var query = typeof arg.query === "string" ? arg.query.trim() : "";
+            \\                var ns = typeof arg.namespace === "string" ? arg.namespace : undefined;
+            \\                var limit = typeof arg.limit === "number" && arg.limit > 0 ? Math.ceil(arg.limit) : 6;
+            \\                if (query !== "") search(query, ns, limit);
+            \\                else if (ns !== undefined) {
+            \\                    var nss = findNamespaces(ns);
+            \\                    if (nss.length === 0) blocks.push("// no namespace named \"" + ns + "\"");
+            \\                    else for (var x = 0; x < nss.length; x++) namespaceView(nss[x]);
+            \\                } else blocks.push("// api() takes tool and namespace names, { query, namespace?, limit? } and { namespace }");
+            \\                continue;
+            \\            }
+            \\            var name = String(arg);
+            \\            var namespaces = findNamespaces(name);
+            \\            if (namespaces.length > 0) {
+            \\                for (var y = 0; y < namespaces.length; y++) namespaceView(namespaces[y]);
+            \\                continue;
+            \\            }
+            \\            var foundTools = findTools(name);
+            \\            if (foundTools.length > 0) showTools(foundTools);
+            \\            else {
+            \\                blocks.push("// no namespace or tool named \"" + name + "\"; searching instead");
+            \\                search(name, undefined, 6);
+            \\            }
+            \\        }
+            \\        return blocks.join("\n\n");
+            \\    }
+            \\    function describeNamespace(name) {
+            \\        if (typeof name !== "string") throw new TypeError("describeNamespace() expects a namespace name");
+            \\        var nss = findNamespaces(name);
+            \\        if (nss.length === 0) return undefined;
+            \\        var ns = nss[0];
+            \\        return { name: ns, tools: infosInNamespace(ns).map(function (info) { return info.name; }) };
+            \\    }
+            \\    var allTools = [];
+            \\    for (var j = 0; j < entries.length; j++) allTools.push(Object.freeze(entries[j]));
+            \\    Object.defineProperty(globalThis, "ALL_TOOLS", {
+            \\        value: Object.freeze(allTools),
+            \\        enumerable: true,
+            \\        writable: false,
+            \\        configurable: false
+            \\    });
+            \\    Object.defineProperty(globalThis, "tools", {
+            \\        value: toolsProxy, enumerable: true, writable: true, configurable: true
+            \\    });
+            \\    Object.defineProperty(globalThis, "api", {
+            \\        value: api, enumerable: true, writable: true, configurable: true
+            \\    });
+            \\    Object.defineProperty(globalThis, "searchTools", {
+            \\        value: searchTools, enumerable: true, writable: true, configurable: true
+            \\    });
+            \\    Object.defineProperty(globalThis, "describeNamespace", {
+            \\        value: describeNamespace, enumerable: true, writable: true, configurable: true
+            \\    });
             \\})(tools, tools.__codemode_native_call, tools.__codemode_whitelist)
         ;
         const script_len: usize = shim.len;
@@ -663,6 +1326,150 @@ pub const Host = struct {
     }
 };
 
+/// Frees the c_allocator slices one TaskOutcome owns and clears it.
+fn freeTaskOutcome(outcome: *TaskOutcome) void {
+    if (outcome.value.len > 0) std.heap.c_allocator.free(outcome.value);
+    if (outcome.detail.len > 0) std.heap.c_allocator.free(outcome.detail);
+    outcome.* = .{ .ok = false };
+}
+
+/// Copies backend-owned bytes onto the thread-safe c_allocator so the result
+/// crosses from a worker thread to the host thread.
+fn copyTaskBytes(bytes: []const u8) error{OutOfMemory}![]u8 {
+    if (bytes.len == 0) return &.{};
+    return std.heap.c_allocator.dupe(u8, bytes);
+}
+
+/// Runs one backend call on its own c_allocator arena and publishes the
+/// outcome for the host thread. Works on a worker task or inline on the host
+/// thread when the call must be serialized.
+fn executeTask(task: *TaskData) void {
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    var outcome: TaskOutcome = .{ .ok = false };
+    const backend = task.backend;
+
+    if (backend.call_outcome) |call_outcome| {
+        if (call_outcome(backend.ctx, alloc, task.tool, task.args_json)) |result| {
+            if (result.ok) {
+                if (copyTaskBytes(result.value)) |value| {
+                    outcome = .{ .ok = true, .value = value, .budget_expired = result.budget_expired };
+                } else |_| {
+                    outcome = .{ .ok = false, .err = error.OutOfMemory };
+                }
+            } else if (result.detail.len > 0) {
+                if (copyTaskBytes(result.detail)) |detail| {
+                    outcome = .{ .ok = false, .err = result.err, .detail = detail, .budget_expired = result.budget_expired };
+                } else |_| {
+                    outcome = .{ .ok = false, .err = error.OutOfMemory };
+                }
+            } else {
+                outcome = .{ .ok = false, .err = result.err, .budget_expired = result.budget_expired };
+            }
+        } else |err| {
+            outcome = .{ .ok = false, .err = err };
+        }
+    } else {
+        const call_result = backend.call(backend.ctx, alloc, task.tool, task.args_json);
+        if (call_result) |value| {
+            if (copyTaskBytes(value)) |copied| {
+                outcome = .{ .ok = true, .value = copied };
+            } else |_| {
+                outcome = .{ .ok = false, .err = error.OutOfMemory };
+            }
+        } else |err| {
+            outcome = .{ .ok = false, .err = err };
+            const detail_eligible = err == error.InvalidToolArguments or
+                err == error.ToolFailed or err == error.ToolDenied;
+            if (detail_eligible) {
+                if (backend.argument_error) |get_detail| {
+                    if (get_detail(backend.ctx)) |detail| {
+                        if (detail.len > 0) {
+                            if (copyTaskBytes(detail)) |copied| {
+                                outcome.detail = copied;
+                            } else |_| {
+                                outcome = .{ .ok = false, .err = error.OutOfMemory };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const io = io_mod.getIo();
+    task.host.completion_mutex.lockUncancelable(io);
+    task.outcome = outcome;
+    task.done.store(true, .release);
+    task.host.completion_cond.broadcast(io);
+    task.host.completion_mutex.unlock(io);
+}
+
+fn taskEntry(task: *TaskData) void {
+    executeTask(task);
+}
+
+/// The model-visible rejection text for a failed nested call, matching the
+/// direct-call contract: a denied or failed tool carries its own detail when
+/// present, argument rejections keep the field detail suffix, and every other
+/// error keeps its name.
+fn formatToolFailure(
+    alloc: Allocator,
+    tool_name: []const u8,
+    err: anyerror,
+    detail: ?[]const u8,
+) Allocator.Error![]u8 {
+    const usable: ?[]const u8 = if (detail) |text|
+        (if (text.len > 0) text else null)
+    else
+        null;
+    if (err == error.ToolFailed or err == error.ToolDenied) {
+        if (usable) |text| return alloc.dupe(u8, text);
+        return alloc.print("codemode tool {s} failed: {s}", .{ tool_name, @errorName(err) });
+    }
+    if (err == error.InvalidToolArguments) {
+        if (usable) |text| {
+            return alloc.print(
+                "codemode tool {s} failed: InvalidToolArguments: {s}",
+                .{ tool_name, text },
+            );
+        }
+    }
+    return alloc.print("codemode tool {s} failed: {s}", .{ tool_name, @errorName(err) });
+}
+
+/// Builds a plain Error object with the full message. JS_ThrowPlainError
+/// formats through a 256-byte buffer, which would cut tool failure details.
+fn newPlainError(ctx: *c.JSContext, message: []const u8) c.JSValue {
+    const err = c.JS_NewError(ctx);
+    if (c.JS_IsException(err)) return err;
+    const msg = c.JS_NewStringLen(ctx, message.ptr, message.len);
+    if (c.JS_IsException(msg)) {
+        c.JS_FreeValue(ctx, err);
+        return msg;
+    }
+    if (c.JS_SetPropertyStr(ctx, err, "message", msg) < 0) {
+        c.JS_FreeValue(ctx, err);
+        return js_exception;
+    }
+    return err;
+}
+
+/// Calls a Promise resolve/reject function with one value. The engine's
+/// promise settlement never throws into the caller in practice; if it does,
+/// the exception is cleared so later engine work stays healthy.
+fn callSettler(ctx: *c.JSContext, function: c.JSValue, value: c.JSValue) void {
+    var arg: c.JSValue = value;
+    const result = c.JS_Call(ctx, function, js_undefined, 1, &arg);
+    if (c.JS_IsException(result)) {
+        const exc = c.JS_GetException(ctx);
+        c.JS_FreeValue(ctx, exc);
+    } else {
+        c.JS_FreeValue(ctx, result);
+    }
+}
+
 /// The exception's own stack text, copied onto the host allocator, or
 /// null when the exception is a primitive or the copy cannot allocate.
 fn exceptionStack(self: *Host, ctx: *c.JSContext, exception: c.JSValue) ?[]u8 {
@@ -728,9 +1535,9 @@ fn failingLine(script: []const u8, stack: []const u8) []const u8 {
 /// Composes the model-visible exception text: the engine's own message
 /// plus, for the mistake classes ISSUE-25 catalogued, one line naming the
 /// correction. Everything else keeps its text untouched.
-/// ISSUE-39/43 shared hint: one sentence covers both the string shape and
-/// the synchronous (no .then) shape of a nested tool result.
-const synchronous_result_hint = "tool results are synchronous JSON strings, not promises; use JSON.parse(r) first";
+/// ISSUE-39/43 shared hint: nested tool calls return Promises. Reading a
+/// field without awaiting gets this line; failures reject, so try/catch works.
+const await_result_hint = "tool calls return Promises; await tools.<name>(args) before reading fields; failures reject with Error, so use try/catch";
 
 fn annotatedExceptionMessage(
     alloc: Allocator,
@@ -760,16 +1567,6 @@ fn annotatedExceptionMessage(
         // SyntaxError, so a legal escaped string literal that compiles never
         // reaches it. One directed line names the fix.
         const escape_leak = std.mem.find(u8, script, "\\\"") != null;
-        if (std.mem.indexOf(u8, base, "return not in a function") != null) {
-            if (position.len > 0) return alloc.print(
-                "{s} (codemode.js:{s}). top-level return is not allowed; use text() or make the last expression the result",
-                .{ base, position },
-            );
-            return alloc.print(
-                "{s}. top-level return is not allowed; use text() or make the last expression the result",
-                .{base},
-            );
-        }
         const escape_hint = " JSON escape leak: the script still contains backslash-quote; write \" directly instead of escaping quotes.";
         if (position.len > 0) {
             if (escape_leak) return alloc.print("{s} (codemode.js:{s}).{s}", .{ base, position, escape_hint });
@@ -813,34 +1610,46 @@ fn annotatedExceptionMessage(
                 rest = rest[after..];
             }
         }
-        // ISSUE-43: .then/.catch on a synchronous nested result shares the
-        // ISSUE-39 string-shape hint.
         if (nested_result_seen and
             (std.mem.find(u8, line, ".then") != null or std.mem.find(u8, line, ".catch") != null))
         {
-            return alloc.print("{s}. {s}", .{ base, synchronous_result_hint });
+            return alloc.print(
+                "{s}. .then/.catch belong on the Promise returned by the tool call, before await; the awaited result is not a Promise",
+                .{base},
+            );
         }
         return alloc.print(
             "{s}. if the callee was a tool, use tools.call(\"name\", args); tools.list() names the callable tools",
             .{base},
         );
     }
-    // ISSUE-39: reading a field on a nested result (a JSON string) fails
-    // with "of undefined"; the flag keeps ordinary undefined bugs quiet.
+    // ISSUE-39: reading a field on an un-awaited Promise fails with
+    // "of undefined"; the flag keeps ordinary undefined bugs quiet.
     if (nested_result_seen and
         std.mem.eql(u8, name, "TypeError") and
         std.mem.startsWith(u8, message, "cannot read property '") and
         std.mem.endsWith(u8, message, " of undefined"))
     {
-        return alloc.print("{s}. {s}", .{ base, synchronous_result_hint });
+        return alloc.print("{s}. {s}", .{ base, await_result_hint });
     }
     return alloc.dupe(u8, base);
 }
 
 fn interruptHandler(_: ?*c.JSContext, opaque_ptr: ?*anyopaque) callconv(.c) c_int {
     const host: *Host = @ptrCast(@alignCast(opaque_ptr orelse return 0));
+    // The cancel flag is the same atomic the worker path sets, so Escape and
+    // every other cancel route stop the script through one source.
+    if (host.cancel_flag) |flag| {
+        if (flag.load(.seq_cst)) {
+            host.cancelled_flag = true;
+            return 1;
+        }
+    }
+    // exit() is terminal even when the script caught its callback throw and
+    // kept running; the interrupt stops any code after the catch.
+    if (host.exit_requested) return 1;
     // A zero deadline means no eval is in flight (bindings still installing);
-    // only the cancel source may interrupt then.
+    // only the cancel source and exit may interrupt then.
     if (host.deadline_ms != 0) {
         const now = io_mod.milliTimestamp();
         const effective = if (host.grace_deadline_ms > 0)
@@ -852,20 +1661,22 @@ fn interruptHandler(_: ?*c.JSContext, opaque_ptr: ?*anyopaque) callconv(.c) c_in
             return 1;
         }
     }
-    // The cancel flag is the same atomic the worker path sets, so Escape and
-    // every other cancel route stop the script through one source.
-    if (host.cancel_flag) |flag| {
-        if (flag.load(.seq_cst)) {
-            host.cancelled_flag = true;
-            return 1;
-        }
-    }
     return 0;
+}
+
+fn exitCallback(ctx: ?*c.JSContext, _: c.JSValue, _: c_int, _: [*c]c.JSValue) callconv(.c) c.JSValue {
+    const context = ctx orelse return js_exception;
+    const host: *Host = @ptrCast(@alignCast(c.JS_GetContextOpaque(context) orelse return js_exception));
+    host.exit_requested = true;
+    // Unwind the script; eval recognizes exit_requested and turns the
+    // rejection into a successful result with its output and store writes.
+    return c.JS_ThrowPlainError(context, "codemode exit");
 }
 
 fn textCallback(ctx: ?*c.JSContext, _: c.JSValue, argc: c_int, argv: [*c]c.JSValue) callconv(.c) c.JSValue {
     const context = ctx orelse return js_exception;
     const host: *Host = @ptrCast(@alignCast(c.JS_GetContextOpaque(context) orelse return js_exception));
+    if (host.exit_requested) return js_undefined;
     if (argc > 0) {
         var len: usize = 0;
         const ptr = renderCValue(host, context, argv[0], &len) orelse return js_exception;
@@ -885,8 +1696,185 @@ fn textCallback(ctx: ?*c.JSContext, _: c.JSValue, argc: c_int, argv: [*c]c.JSVal
     return js_undefined;
 }
 
-/// pi's store hint, without image() which fx's sandbox does not inject.
-const store_hint = "store() is for small state such as IDs or summaries. Keep large data in variables, or write it to a file with a tool.";
+const image_helper_expects = "image expects a non-empty image URL string, an object with image_url, or an image block { type: \"image\", data, mimeType }";
+
+fn asciiLower(ch: u8) u8 {
+    return if (ch >= 'A' and ch <= 'Z') ch + 32 else ch;
+}
+
+fn eqlAsciiIgnoreCase(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |left, right| {
+        if (asciiLower(left) != asciiLower(right)) return false;
+    }
+    return true;
+}
+
+fn startsWithAsciiIgnoreCase(haystack: []const u8, prefix: []const u8) bool {
+    return haystack.len >= prefix.len and eqlAsciiIgnoreCase(haystack[0..prefix.len], prefix);
+}
+
+fn isAsciiWhitespace(ch: u8) bool {
+    return ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r' or ch == 0x0b or ch == 0x0c;
+}
+
+fn isBase64Alphabet(ch: u8) bool {
+    return (ch >= 'A' and ch <= 'Z') or (ch >= 'a' and ch <= 'z') or (ch >= '0' and ch <= '9') or ch == '+' or ch == '/';
+}
+
+/// pi's data-URI validation: padding only at the end, at most two `=`, at
+/// least one data character, and no other invalid characters.
+fn isValidBase64Data(data: []const u8) bool {
+    if (data.len == 0 or data.len % 4 != 0) return false;
+    var data_chars: usize = 0;
+    var padding: usize = 0;
+    for (data) |ch| {
+        if (ch == '=') {
+            padding += 1;
+            if (padding > 2) return false;
+        } else {
+            if (padding > 0 or !isBase64Alphabet(ch)) return false;
+            data_chars += 1;
+        }
+    }
+    return data_chars > 0;
+}
+
+/// Recognizes the same encoded signatures providers accept inline: PNG,
+/// JPEG (not JPEG-LS), GIF, and WebP base64 prefixes.
+fn imageMimeFromBase64(data: []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, data, "iVBORw0KGg")) return "image/png";
+    if (std.mem.startsWith(u8, data, "/9j/") and (data.len == 4 or data[4] != '9')) return "image/jpeg";
+    if (std.mem.startsWith(u8, data, "R0lGODlh") or std.mem.startsWith(u8, data, "R0lGODdh")) return "image/gif";
+    if (data.len >= 16 and std.mem.startsWith(u8, data, "UklG") and std.mem.eql(u8, data[12..16], "RUJQ")) return "image/webp";
+    return null;
+}
+
+fn validateAndCaptureImage(host: *Host, context: *c.JSContext, url: []const u8) c.JSValue {
+    if (url.len == 0) return c.JS_ThrowTypeError(context, image_helper_expects);
+    const colon = std.mem.indexOfScalar(u8, url, ':');
+    const scheme = if (colon) |index| url[0..index] else "";
+    if (eqlAsciiIgnoreCase(scheme, "http") or eqlAsciiIgnoreCase(scheme, "https")) {
+        return c.JS_ThrowTypeError(context, "remote image URLs are not supported in tool outputs. Pass a base64 data URI instead");
+    }
+    const comma = std.mem.indexOfScalar(u8, url, ',');
+    var has_base64 = false;
+    if (colon != null and comma != null and comma.? > colon.?) {
+        var parts = std.mem.splitScalar(u8, url[colon.? + 1 .. comma.?], ';');
+        _ = parts.next();
+        while (parts.next()) |part| {
+            if (eqlAsciiIgnoreCase(part, "base64")) {
+                has_base64 = true;
+                break;
+            }
+        }
+    }
+    if (!eqlAsciiIgnoreCase(scheme, "data") or comma == null or !has_base64) {
+        return c.JS_ThrowTypeError(context, "invalid image output. Pass a base64 data URI instead");
+    }
+    var cleaned: std.ArrayList(u8) = .empty;
+    defer cleaned.deinit(host.allocator);
+    for (url[comma.? + 1 ..]) |ch| {
+        if (!isAsciiWhitespace(ch)) {
+            cleaned.append(host.allocator, ch) catch return c.JS_ThrowOutOfMemory(context);
+        }
+    }
+    const data = cleaned.items;
+    if (!isValidBase64Data(data)) {
+        return c.JS_ThrowTypeError(context, "invalid image output. The image data is not valid base64 (truncated or corrupted?)");
+    }
+    const mime = imageMimeFromBase64(data) orelse
+        return c.JS_ThrowTypeError(context, "invalid image output. The image data is not a PNG, JPEG, GIF, or WebP image");
+    const next_chars = host.image_output_chars + data.len;
+    const next_items = host.image_output_items + 1;
+    if (next_chars > max_image_output_chars or next_items > max_image_output_items) {
+        return c.JS_ThrowRangeError(
+            context,
+            "script output exceeded the limit of %d characters or %d text(), image(), and console calls. " ++
+                "Print a summary instead, or write large data to a file with a tool.",
+            @as(c_int, @intCast(max_image_output_chars)),
+            @as(c_int, @intCast(max_image_output_items)),
+        );
+    }
+    const data_owned = host.allocator.dupe(u8, data) catch return c.JS_ThrowOutOfMemory(context);
+    const mime_owned = host.allocator.dupe(u8, mime) catch {
+        host.allocator.free(data_owned);
+        return c.JS_ThrowOutOfMemory(context);
+    };
+    host.images.append(host.allocator, .{ .data = data_owned, .mime_type = mime_owned }) catch {
+        host.allocator.free(data_owned);
+        host.allocator.free(mime_owned);
+        return c.JS_ThrowOutOfMemory(context);
+    };
+    host.image_output_chars = next_chars;
+    host.image_output_items = next_items;
+    return js_undefined;
+}
+
+/// image(value): accepts a base64 data URI string, an `{ image_url }` object,
+/// or an image block `{ type: "image", data, mimeType }`, matching pi's
+/// helper. The image is retained on the Host and forwarded by the tool result.
+fn imageCallback(ctx: ?*c.JSContext, _: c.JSValue, argc: c_int, argv: [*c]c.JSValue) callconv(.c) c.JSValue {
+    const context = ctx orelse return js_exception;
+    const host: *Host = @ptrCast(@alignCast(c.JS_GetContextOpaque(context) orelse return js_exception));
+    if (host.exit_requested) return js_undefined;
+    if (argc < 1) return c.JS_ThrowTypeError(context, image_helper_expects);
+    const value = argv[0];
+
+    var url_cstr: ?[*:0]const u8 = null;
+    defer if (url_cstr) |ptr| c.JS_FreeCString(context, ptr);
+    var owned_url: std.ArrayList(u8) = .empty;
+    defer owned_url.deinit(host.allocator);
+    var url: []const u8 = undefined;
+
+    if (c.JS_IsString(value)) {
+        var len: usize = 0;
+        url_cstr = c.JS_ToCStringLen(context, &len, value) orelse return js_exception;
+        url = url_cstr.?[0..len];
+    } else if (c.JS_IsObject(value) and !c.JS_IsArray(value) and !c.JS_IsFunction(context, value)) {
+        const image_url = c.JS_GetPropertyStr(context, value, "image_url");
+        if (c.JS_IsException(image_url)) return js_exception;
+        defer c.JS_FreeValue(context, image_url);
+        if (!c.JS_IsUndefined(image_url)) {
+            if (!c.JS_IsString(image_url)) return c.JS_ThrowTypeError(context, image_helper_expects);
+            var len: usize = 0;
+            url_cstr = c.JS_ToCStringLen(context, &len, image_url) orelse return js_exception;
+            url = url_cstr.?[0..len];
+        } else {
+            const type_prop = c.JS_GetPropertyStr(context, value, "type");
+            if (c.JS_IsException(type_prop)) return js_exception;
+            defer c.JS_FreeValue(context, type_prop);
+            if (!c.JS_IsString(type_prop)) return c.JS_ThrowTypeError(context, image_helper_expects);
+            var type_len: usize = 0;
+            const type_ptr = c.JS_ToCStringLen(context, &type_len, type_prop) orelse return js_exception;
+            defer c.JS_FreeCString(context, type_ptr);
+            if (!std.mem.eql(u8, type_ptr[0..type_len], "image")) {
+                return c.JS_ThrowTypeError(context, "image only accepts image blocks, got \"%s\"", type_ptr);
+            }
+            const data_prop = c.JS_GetPropertyStr(context, value, "data");
+            if (c.JS_IsException(data_prop)) return js_exception;
+            defer c.JS_FreeValue(context, data_prop);
+            if (!c.JS_IsString(data_prop)) return c.JS_ThrowTypeError(context, "image expected image block data");
+            var data_len: usize = 0;
+            const data_ptr = c.JS_ToCStringLen(context, &data_len, data_prop) orelse return js_exception;
+            defer c.JS_FreeCString(context, data_ptr);
+            if (data_len == 0) return c.JS_ThrowTypeError(context, "image expected image block data");
+            const data = data_ptr[0..data_len];
+            if (startsWithAsciiIgnoreCase(data, "data:")) {
+                owned_url.appendSlice(host.allocator, data) catch return c.JS_ThrowOutOfMemory(context);
+            } else {
+                owned_url.appendSlice(host.allocator, "data:;base64,") catch return c.JS_ThrowOutOfMemory(context);
+                owned_url.appendSlice(host.allocator, data) catch return c.JS_ThrowOutOfMemory(context);
+            }
+            url = owned_url.items;
+        }
+    } else {
+        return c.JS_ThrowTypeError(context, image_helper_expects);
+    }
+    return validateAndCaptureImage(host, context, url);
+}
+
+const store_hint = "store() is for small state such as IDs or summaries. Show images with image(), keep large data in variables, or write it to a file with a tool.";
 
 /// store(key, value) with pi's prelude semantics: the key must be a string,
 /// undefined deletes, a value that is not JSON-serializable throws
@@ -895,6 +1883,7 @@ const store_hint = "store() is for small state such as IDs or summaries. Keep la
 fn storeCallback(ctx: ?*c.JSContext, _: c.JSValue, argc: c_int, argv: [*c]c.JSValue) callconv(.c) c.JSValue {
     const context = ctx orelse return js_exception;
     const host: *Host = @ptrCast(@alignCast(c.JS_GetContextOpaque(context) orelse return js_exception));
+    if (host.exit_requested) return js_undefined;
     if (argc < 1 or !c.JS_IsString(argv[0])) return c.JS_ThrowTypeError(context, "store() key must be a string");
     var key_len: usize = 0;
     const key_ptr = c.JS_ToCStringLen(context, &key_len, argv[0]) orelse return js_exception;
@@ -928,6 +1917,7 @@ fn storeCallback(ctx: ?*c.JSContext, _: c.JSValue, argc: c_int, argv: [*c]c.JSVa
 fn loadCallback(ctx: ?*c.JSContext, _: c.JSValue, argc: c_int, argv: [*c]c.JSValue) callconv(.c) c.JSValue {
     const context = ctx orelse return js_exception;
     const host: *Host = @ptrCast(@alignCast(c.JS_GetContextOpaque(context) orelse return js_exception));
+    if (host.exit_requested) return js_undefined;
     if (argc < 1 or !c.JS_IsString(argv[0])) return c.JS_ThrowTypeError(context, "load() key must be a string");
     var key_len: usize = 0;
     const key_ptr = c.JS_ToCStringLen(context, &key_len, argv[0]) orelse return js_exception;
@@ -1004,6 +1994,7 @@ fn appendConsoleValue(host: *Host, ctx: *c.JSContext, value: c.JSValueConst) ?Ap
 fn consoleLogCallback(ctx: ?*c.JSContext, _: c.JSValue, argc: c_int, argv: [*c]c.JSValue) callconv(.c) c.JSValue {
     const context = ctx orelse return js_exception;
     const host: *Host = @ptrCast(@alignCast(c.JS_GetContextOpaque(context) orelse return js_exception));
+    if (host.exit_requested) return js_undefined;
     var truncated = false;
     var index: c_int = 0;
     while (index < argc) : (index += 1) {
@@ -1029,10 +2020,10 @@ fn consoleLogCallback(ctx: ?*c.JSContext, _: c.JSValue, argc: c_int, argv: [*c]c
     return if (truncated) js_false else js_undefined;
 }
 
-/// Each entry is {name, description, parameters} where parameters is the
-/// tool's inputSchema parsed into a real JS object, so scripts never call
-/// JSON.parse on introspection data. The schema JSON itself is produced by
-/// builtinFunctionSchemaJsonAlloc ({"type":"function",...,"inputSchema":{...}});
+/// Each entry is {name, description, parameters, result?} where parameters
+/// is the tool's inputSchema parsed into a real JS object, so scripts never
+/// call JSON.parse on introspection data. The schema JSON itself is produced
+/// by builtinFunctionSchemaJsonAlloc ({"type":"function",...,"inputSchema":{...}});
 /// only description and inputSchema are borrowed from the parsed value, and
 /// name comes from the ToolSchema entry, which carries the script-facing
 /// whitelist name (run_command, not the registered shell). Ownership note:
@@ -1117,6 +2108,17 @@ fn buildListEntry(context: *c.JSContext, tool_schema: bindings.ToolSchema) c.JSV
             return js_exception;
         }
     }
+    if (tool_schema.namespace) |namespace| {
+        const namespace_value = c.JS_NewStringLen(context, namespace.ptr, namespace.len);
+        if (c.JS_IsException(namespace_value)) {
+            c.JS_FreeValue(context, entry);
+            return namespace_value;
+        }
+        if (c.JS_SetPropertyStr(context, entry, "namespace", namespace_value) < 0) {
+            c.JS_FreeValue(context, entry);
+            return js_exception;
+        }
+    }
     return entry;
 }
 
@@ -1186,7 +2188,22 @@ fn searchToolsCallback(ctx: ?*c.JSContext, _: c.JSValue, argc: c_int, argv: [*c]
 
     const array = c.JS_NewArray(context);
     if (c.JS_IsException(array)) return array;
+    const schemas = host.tool_schemas orelse &.{};
     for (hits, 0..) |hit, position| {
+        var schema: ?bindings.ToolSchema = null;
+        for (schemas) |candidate| {
+            if (std.mem.eql(u8, candidate.name, hit.name)) {
+                schema = candidate;
+                break;
+            }
+        }
+        if (schema) |found| {
+            if (appendListEntry(context, array, position, found) != 0) {
+                c.JS_FreeValue(context, array);
+                return js_exception;
+            }
+            continue;
+        }
         const entry = c.JS_NewObject(context);
         if (c.JS_IsException(entry)) {
             c.JS_FreeValue(context, array);
@@ -1289,6 +2306,9 @@ fn toolsCallCallback(ctx: ?*c.JSContext, _: c.JSValue, argc: c_int, argv: [*c]c.
 
     // A cancelled script must not start another tool call. The interrupt
     // handler covers code between calls; this covers the call entry itself.
+    if (host.exit_requested) {
+        return c.JS_ThrowPlainError(context, "codemode script exited");
+    }
     if (host.cancelRequested()) {
         host.cancelled_flag = true;
         return c.JS_ThrowPlainError(context, "codemode cancelled");
@@ -1298,7 +2318,7 @@ fn toolsCallCallback(ctx: ?*c.JSContext, _: c.JSValue, argc: c_int, argv: [*c]c.
         return c.JS_ThrowPlainError(context, "codemode timed out");
     }
     if (argc < 2) {
-        return c.JS_ThrowTypeError(context, "tools.call requires a tool name and a JSON string");
+        return c.JS_ThrowTypeError(context, "tools.call requires a tool name and an arguments object or JSON string");
     }
 
     var name_len: usize = 0;
@@ -1343,41 +2363,50 @@ fn toolsCallCallback(ctx: ?*c.JSContext, _: c.JSValue, argc: c_int, argv: [*c]c.
         ) catch "codemode tool has no backend";
         return c.JS_ThrowPlainError(context, "%s", message.ptr);
     };
-    const result = backend.call(backend.ctx, host.allocator, tool, args_ptr[0..args_len]) catch |err| {
-        // An argument rejection carries the field detail the bridge wrote
-        // for exactly this call (ISSUE-24); other errors keep the plain
-        // error-name form.
-        var message_buf: [768]u8 = undefined;
-        const detail: ?[]const u8 = if (err == error.InvalidToolArguments and backend.argument_error != null)
-            backend.argument_error.?(backend.ctx)
-        else
-            null;
-        const message: [:0]const u8 = if (detail) |text|
-            std.mem.printSentinel(
-                &message_buf,
-                "codemode tool {s} failed: {s}: {s}",
-                .{ tool.name, @errorName(err), text },
-                0,
-            ) catch std.mem.printSentinel(
-                &message_buf,
-                "codemode tool {s} failed: {s}",
-                .{ tool.name, @errorName(err) },
-                0,
-            ) catch "codemode tool call failed"
-        else
-            std.mem.printSentinel(
-                &message_buf,
-                "codemode tool {s} failed: {s}",
-                .{ tool.name, @errorName(err) },
-                0,
-            ) catch "codemode tool call failed";
-        if (io_mod.milliTimestamp() >= host.deadline_ms) host.timed_out = true;
-        return c.JS_ThrowPlainError(context, "%s", message.ptr);
+    host.pending.ensureTotalCapacity(host.allocator, host.pending.items.len + 1) catch
+        return c.JS_ThrowOutOfMemory(context);
+
+    // Every call returns a real Promise. The backend runs on a worker task
+    // when its tool is safe to overlap (or inline when it must serialize), and
+    // the host pump settles the Promise when the task publishes its outcome.
+    var resolving: [2]c.JSValue = undefined;
+    const promise = c.JS_NewPromiseCapability(context, &resolving);
+    if (c.JS_IsException(promise)) return promise;
+
+    const task = std.heap.c_allocator.create(TaskData) catch {
+        c.JS_FreeValue(context, resolving[0]);
+        c.JS_FreeValue(context, resolving[1]);
+        c.JS_FreeValue(context, promise);
+        return c.JS_ThrowOutOfMemory(context);
     };
-    if (io_mod.milliTimestamp() >= host.deadline_ms) host.timed_out = true;
-    defer host.allocator.free(result);
-    host.nested_result_seen = true;
-    return c.JS_NewStringLen(context, result.ptr, result.len);
+    const args_copy = std.heap.c_allocator.dupe(u8, args_ptr[0..args_len]) catch {
+        std.heap.c_allocator.destroy(task);
+        c.JS_FreeValue(context, resolving[0]);
+        c.JS_FreeValue(context, resolving[1]);
+        c.JS_FreeValue(context, promise);
+        return c.JS_ThrowOutOfMemory(context);
+    };
+    task.* = .{
+        .host = host,
+        .backend = backend,
+        .tool = tool,
+        .args_json = args_copy,
+    };
+    const concurrent = backend.call_outcome != null and
+        backend.can_run_concurrently != null and
+        backend.can_run_concurrently.?(backend.ctx, tool);
+    var future: ?std.Io.Future(void) = null;
+    if (concurrent) {
+        future = std.Io.concurrent(io_mod.getIo(), taskEntry, .{task}) catch null;
+    }
+    if (future == null) executeTask(task);
+    host.pending.appendAssumeCapacity(.{
+        .task = task,
+        .future = future,
+        .resolve = resolving[0],
+        .reject = resolving[1],
+    });
+    return promise;
 }
 
 const AppendOutcome = enum { complete, truncated, out_of_memory };
@@ -2079,4 +3108,72 @@ test "codemode nested call returning after the budget died raises Timeout" {
         \\text('never');
     ));
     try std.testing.expect(host.timed_out);
+}
+
+test "codemode image captures every accepted data URI form" {
+    var host = Host.init(std.testing.allocator, .{});
+    defer host.deinit();
+    var result = try host.eval(
+        \\image('data:image/png;base64,iVBORw0KGg==');
+        \\image({ image_url: 'data:image/png;base64,/9j/AAAA' });
+        \\image({ type: 'image', data: 'R0lGODlhAAAA', mimeType: 'image/gif' });
+        \\image({ type: 'image', data: 'UklG' + 'AAAAAAAA' + 'RUJQ' });
+        \\image('data:text/plain;charset=utf-8;base64, iVBOR\nw0KGg==');
+    );
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 5), result.images.len);
+    const mimes = [_][]const u8{ "image/png", "image/jpeg", "image/gif", "image/webp", "image/png" };
+    const datas = [_][]const u8{
+        "iVBORw0KGg==",
+        "/9j/AAAA",
+        "R0lGODlhAAAA",
+        "UklG" ++ "AAAAAAAA" ++ "RUJQ",
+        "iVBORw0KGg==",
+    };
+    for (result.images, mimes, datas) |image, mime, data| {
+        try std.testing.expectEqualStrings(mime, image.mime_type);
+        try std.testing.expectEqualStrings(data, image.data);
+    }
+    try std.testing.expectEqual(@as(usize, 0), host.images.items.len);
+}
+
+test "codemode image rejects malformed values and clears images between evals" {
+    var host = Host.init(std.testing.allocator, .{});
+    defer host.deinit();
+    const rejected = [_][]const u8{
+        "image('https://example.com/a.png')",
+        "image('iVBORw0KGg==')",
+        "image('data:text/plain,abc')",
+        "image('data:image/png;base64,AAAA')",
+        "image('data:image/png;base64,A')",
+        "image('data:image/png;base64,iVBORw0KGg?=')",
+        "image({ type: 'text', data: 'iVBORw0KGg==' })",
+        "image({ type: 'image', data: '' })",
+        "image([])",
+        "image()",
+    };
+    for (rejected) |script| {
+        try std.testing.expectError(error.ScriptError, host.eval(script));
+        const message = host.lastExceptionMessage() orelse return error.TestUnexpectedResult;
+        try std.testing.expect(message.len > 0);
+    }
+    try std.testing.expectEqual(@as(usize, 0), host.images.items.len);
+
+    // A failed eval drops images it emitted before failing.
+    try std.testing.expectError(
+        error.ScriptError,
+        host.eval(
+            \\image('data:image/png;base64,iVBORw0KGg==');
+            \\throw new Error('after image');
+        ),
+    );
+    try std.testing.expectEqual(@as(usize, 0), host.images.items.len);
+
+    // A clean eval after a successful image eval starts with no carried images.
+    var first = try host.eval("image('data:image/png;base64,iVBORw0KGg==');");
+    defer first.deinit();
+    try std.testing.expectEqual(@as(usize, 1), first.images.len);
+    var second = try host.eval("text('plain');");
+    defer second.deinit();
+    try std.testing.expectEqual(@as(usize, 0), second.images.len);
 }

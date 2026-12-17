@@ -2,6 +2,7 @@ const std = @import("std");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const tool_runtime = @import("../../core/tooling/tool_runtime.zig");
 const types = @import("../../core/shared/types.zig");
+const io_mod = @import("../../core/shared/io.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -148,7 +149,7 @@ pub const NestedOutputExcerpt = struct {
 /// reads it right after the call returns. Truncation is the only
 /// degradation; nothing here changes which calls are accepted.
 pub const NestedArgumentError = struct {
-    bytes: [400]u8 = undefined,
+    bytes: [768]u8 = undefined,
     text: []const u8 = "",
 
     pub fn clear(self: *NestedArgumentError) void {
@@ -177,11 +178,17 @@ pub const NestedCallSnapshot = struct {
 };
 
 pub const CodemodeHostState = struct {
-    /// Whether this call's sandbox forwards the registry-derived face
-    /// rather than the shipped four names.
-    derived_surface: bool = false,
     runtime: tool_runtime.Context,
     script_call: types.ToolCall,
+    /// Guards nested call records, the call sequence, and the legacy error
+    /// buffer because Promise-returning tool calls settle on worker tasks.
+    mutex: std.Io.Mutex = .init,
+    /// Serializes progress snapshot publication so concurrent completions
+    /// reach the transcript publisher one at a time.
+    publish_mutex: std.Io.Mutex = .init,
+    /// Set when the eval stops (exit, timeout, cancel): in-flight nested
+    /// calls see it through their dispatch cancel flag and wind down.
+    eval_cancel: std.atomic.Value(bool) = .init(false),
     /// Counts nested tool calls a codemode script made through the bridge;
     /// each gets a distinct nested call id.
     call_sequence: usize = 0,
@@ -207,12 +214,42 @@ pub const CodemodeHostState = struct {
     /// Cleared by every exit that carries no output text; past record
     /// capacity it freezes so the excerpt never names a dropped record.
     nested_output_excerpt: NestedOutputExcerpt = .{},
+    /// Mints the next nested-call id. Safe to call from concurrent tasks.
+    pub fn nextCallSequence(self: *CodemodeHostState) usize {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.call_sequence += 1;
+        return self.call_sequence;
+    }
+
+    /// Stores the legacy bridge argument-error detail under the state lock.
+    pub fn setArgumentError(self: *CodemodeHostState, text: []const u8) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.nested_argument_error.set(text);
+    }
+
+    /// The legacy argument-error detail, copied into the caller's buffer by
+    /// the host immediately after a synchronous call.
+    pub fn argumentErrorText(self: *CodemodeHostState) ?[]const u8 {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.nested_argument_error.text.len == 0) return null;
+        return self.nested_argument_error.text;
+    }
+
     /// Opens one nested call's record as `running` and returns its slot,
     /// or null when the fixed capacity is spent: a call past capacity
     /// raises the overflow flag, records nothing, and leaves the excerpt
     /// frozen. Callers record at the call's start so a reader can see the
     /// call while it runs, then update the slot at its exit.
     pub fn startNestedCall(self: *CodemodeHostState, alloc: Allocator, name: []const u8, raw_args_summary: []const u8) ?usize {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         if (self.nested_call_count >= max_nested_call_records) {
             self.nested_call_overflow = true;
             return null;
@@ -240,6 +277,9 @@ pub const CodemodeHostState = struct {
         output_text: ?[]const u8,
     ) void {
         const index = slot orelse return;
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         if (index >= self.nested_call_count) return;
         const record = &self.nested_calls[index];
         // An errdefer closes a call that a prompt cancellation or an
@@ -254,24 +294,29 @@ pub const CodemodeHostState = struct {
 
     pub fn nestedCallRunning(self: *const CodemodeHostState, slot: ?usize) bool {
         const index = slot orelse return false;
+        const io = io_mod.getIo();
+        const mutex = @constCast(&self.mutex);
+        mutex.lockUncancelable(io);
+        defer mutex.unlock(io);
         return index < self.nested_call_count and self.nested_calls[index].outcome == .running;
     }
 
     pub fn nestedCallCount(self: *const CodemodeHostState) usize {
+        const io = io_mod.getIo();
+        const mutex = @constCast(&self.mutex);
+        mutex.lockUncancelable(io);
+        defer mutex.unlock(io);
         return self.nested_call_count;
     }
 
     /// The recorded nested calls, in the order the script made them. The
-    /// slice borrows the state's fixed array.
+    /// slice borrows the state's fixed array; callers read it after the eval
+    /// has joined every task.
     pub fn nestedCallRecords(self: *const CodemodeHostState) []const NestedCallRecord {
         return self.nested_calls[0..self.nested_call_count];
     }
 
-    /// One recorded call as the stable read view a surface outside the tool
-    /// call (a UI card) consumes, or null past the recorded count. Every
-    /// slice borrows the record's fixed buffers or its static name, so the
-    /// snapshot neither allocates nor outlives the state.
-    pub fn nestedCallSnapshot(self: *const CodemodeHostState, index: usize) ?NestedCallSnapshot {
+    fn snapshotLocked(self: *const CodemodeHostState, index: usize) ?NestedCallSnapshot {
         if (index >= self.nested_call_count) return null;
         const record = &self.nested_calls[index];
         return .{
@@ -283,19 +328,71 @@ pub const CodemodeHostState = struct {
         };
     }
 
+    /// One recorded call as the stable read view a surface outside the tool
+    /// call (a UI card) consumes, or null past the recorded count. Every
+    /// slice borrows the record's fixed buffers or its static name, so the
+    /// snapshot neither allocates nor outlives the state.
+    pub fn nestedCallSnapshot(self: *const CodemodeHostState, index: usize) ?NestedCallSnapshot {
+        const io = io_mod.getIo();
+        const mutex = @constCast(&self.mutex);
+        mutex.lockUncancelable(io);
+        defer mutex.unlock(io);
+        return self.snapshotLocked(index);
+    }
+
     /// Fills `out` with the recorded calls in order and returns the filled
     /// prefix. No allocation: this is the read accessor a UI card calls
     /// while the call that owns this state is still running.
     pub fn nestedCallSnapshots(self: *const CodemodeHostState, out: []NestedCallSnapshot) []NestedCallSnapshot {
+        const io = io_mod.getIo();
+        const mutex = @constCast(&self.mutex);
+        mutex.lockUncancelable(io);
+        defer mutex.unlock(io);
         const count = @min(out.len, self.nested_call_count);
         for (0..count) |index| {
-            out[index] = self.nestedCallSnapshot(index) orelse unreachable;
+            out[index] = self.snapshotLocked(index) orelse unreachable;
         }
         return out[0..count];
     }
 
-    pub fn cancelled(self: CodemodeHostState) bool {
+    /// Writes the progress card's JSON snapshot while holding the record
+    /// lock, so concurrent completions cannot tear the array mid-copy.
+    pub fn writeSnapshotJson(self: *CodemodeHostState, writer: *std.Io.Writer, elapsed_ms: i64) !void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        try writer.writeAll("{\"overflow\":");
+        try writer.writeAll(if (self.nested_call_overflow) "true" else "false");
+        try writer.print(",\"elapsed_ms\":{d},\"calls\":[", .{elapsed_ms});
+        const count = @min(self.nested_call_count, self.nested_calls.len);
+        for (self.nested_calls[0..count], 0..) |*record, index| {
+            if (index > 0) try writer.writeByte(',');
+            try writer.writeAll("{\"name\":");
+            try text_utils.writeJsonString(writer, record.name);
+            try writer.writeAll(",\"args\":");
+            try text_utils.writeJsonString(writer, record.argsSummary());
+            try writer.writeAll(",\"status\":");
+            try text_utils.writeJsonString(writer, nestedOutcomeDisplayLabel(record.outcome));
+            if (record.outcome != .running) {
+                try writer.print(",\"duration_ms\":{d}", .{record.duration_ms});
+            }
+            if (record.errorText().len > 0) {
+                try writer.writeAll(",\"error\":");
+                try text_utils.writeJsonString(writer, record.errorText());
+            }
+            try writer.writeByte('}');
+        }
+        try writer.writeAll("]}");
+    }
+
+    pub fn cancelled(self: *const CodemodeHostState) bool {
         return self.runtime.worker.worker_cancel_requested.load(.seq_cst);
+    }
+
+    /// Whether the script stopped (cancel or early eval end) and nested work
+    /// still running should wind down.
+    pub fn stopRequested(self: *const CodemodeHostState) bool {
+        return self.eval_cancel.load(.acquire) or self.cancelled();
     }
 };
 

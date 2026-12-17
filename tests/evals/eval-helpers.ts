@@ -12,7 +12,16 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-export const FX_BIN = resolve(import.meta.dirname, process.platform === "win32" ? "../../zig-out/bin/fx.exe" : "../../zig-out/bin/fx");
+// Windows development builds install `fx-dev.exe` so a running `fx.exe` can
+// be replaced; release builds install `fx.exe`. Prefer the development
+// binary when it exists so local E2E runs exercise the current build.
+const windows_bin = existsSync(resolve(import.meta.dirname, "../../zig-out/bin/fx-dev.exe"))
+  ? "../../zig-out/bin/fx-dev.exe"
+  : "../../zig-out/bin/fx.exe";
+export const FX_BIN = resolve(
+  import.meta.dirname,
+  process.platform === "win32" ? windows_bin : "../../zig-out/bin/fx",
+);
 export const REPO_ROOT = resolve(import.meta.dirname, "../..");
 
 /** The Codex and Grok client versions this build of fx sends, read from its source. */
@@ -770,6 +779,15 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_ACP_PERMISSION_READY",
   "FX_TEST_ACP_PERMISSION_RELEASE",
   RUNNER_CANARY_ENV_KEY,
+  // A developer's terminal identity would pick an image protocol or stdin
+  // probe the test's own multiplexer (tmux/rmux) never answers, stalling fx
+  // before its first frame. Tests name the terminal they model themselves.
+  "KITTY_WINDOW_ID",
+  "ELY_CMD_PROMPT",
+  "ELY_TERMINAL",
+  "WT_SESSION",
+  "TERM_PROGRAM",
+  "WEZTERM_EXECUTABLE",
   // The tmux server and pane of the shell that ran the tests. They change
   // how an fx started with them draws, and would point a tmux command it
   // ran at the developer's server.

@@ -24,11 +24,11 @@ pub const max_hint_bytes: usize = 160;
 const entries = [_]Entry{
     .{
         .name = "run_command",
-        .text = "a JSON string: {exit_code, output, truncated}; output is the shell envelope JSON, whose output_delta holds the command text",
+        .text = "a JSON object: {exit_code, output, truncated}",
     },
     .{
         .name = "run_script",
-        .text = "a JSON string: {exit_code, output, truncated}; output is the shell envelope JSON, whose output_delta holds the command text",
+        .text = "a JSON object: {exit_code, output, truncated}",
     },
     .{
         .name = "glob_files",
@@ -70,6 +70,22 @@ const entries = [_]Entry{
         .name = "read_tool_result",
         .text = "the stored result text",
     },
+    .{
+        .name = "monitor",
+        .text = "text: the monitor id for start, or the monitor listing",
+    },
+    .{
+        .name = "install_skill",
+        .text = "a short installation confirmation",
+    },
+    .{
+        .name = "subagent",
+        .text = "a JSON status object; subagent actions answer with agent state",
+    },
+    .{
+        .name = "toolbox",
+        .text = "search/open listings, or the run tool's own result",
+    },
 };
 
 /// The result shape of one script-facing tool, or null when it resolves to
@@ -88,8 +104,10 @@ test "every hint is one bounded sentence and names its tool's shape" {
         try std.testing.expect(std.mem.findScalar(u8, entry.text, '\n') == null);
     }
     const run_command = hint("run_command") orelse return error.TestExpectedEqual;
-    try std.testing.expect(std.mem.find(u8, run_command, "output_delta") != null);
     try std.testing.expect(std.mem.find(u8, run_command, "exit_code") != null);
+    try std.testing.expect(std.mem.find(u8, run_command, "output") != null);
+    try std.testing.expect(std.mem.find(u8, run_command, "truncated") != null);
+    try std.testing.expect(std.mem.find(u8, run_command, "output_delta") == null);
     try std.testing.expect(hint("not_a_tool") == null);
 }
 

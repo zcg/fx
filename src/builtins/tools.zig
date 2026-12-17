@@ -299,9 +299,9 @@ const packed_schemas = model_tool_schema.packMany(.{
     },
     .codemode = model_tool_schema.ObjectSchemaSpec{
         .properties = &.{
-            .{ .name = "script", .json_type = .string, .description = "JavaScript source (the alias \"code\" is accepted in JSON too). Call fx tools with the named form await tools.read_file({...}) or tools.call(\"tool_name\", {args}); arguments are objects. tools.list() returns each tool's {name, description, parameters, result} so scripts can introspect argument and result shapes" },
+            .{ .name = "code", .json_type = .string, .description = "JavaScript source; top-level await/return work. Arguments are objects. No Node.js APIs." },
         },
-        .required = &.{"script"},
+        .required = &.{"code"},
         .additional_properties = false,
     },
 });
@@ -320,6 +320,7 @@ pub const toolbox = ToolSpec{
     .executor_kind = .toolbox,
     .activity_kind = .read,
     .requires_approval = false,
+    .sandbox_reachable = true,
     // Before its arguments arrive, a toolbox call may open, run, or search.
     .action_label = "Using",
     .completed_action_label = "Used",
@@ -647,6 +648,7 @@ pub const monitor = blk: {
     };
     spec.action_label = "Monitoring";
     spec.completed_action_label = "Monitored";
+    spec.sandbox_reachable = true;
     spec.label_arg_default = "monitor request";
     spec.presentation_fn = monitor_impl.presentation;
     spec.decode = monitor_impl.decode;
@@ -725,6 +727,7 @@ pub const install_skill = ToolSpec{
     .executor_kind = .install_skill,
     .activity_kind = .write,
     .requires_approval = true,
+    .sandbox_reachable = true,
     .action_label = "Installing skill",
     .completed_action_label = "Installed skill",
     .label_arg_kind = .source,
@@ -752,6 +755,7 @@ pub const subagent = ToolSpec{
     .executor_kind = .subagent,
     .activity_kind = .subagent,
     .requires_approval = false,
+    .sandbox_reachable = true,
     .action_label = "Managing",
     .completed_action_label = "Managed",
     .label_arg_kind = .none,
@@ -858,50 +862,34 @@ pub const read_tool_result = ToolSpec{
 };
 
 pub const codemode_description =
-    "JS sandbox for multi-step work in one call: batch independent or chained tool calls, filter large output, and finish with text(summary). Input is JSON with the JavaScript source in \"script\" (\"code\" is accepted as an alias). Use globals: await tools.read_file({...}) or tools.call(\"run_command\", {command: \"...\"}); arguments are objects; top-level return is invalid. Nested results are strings: shell results are JSON to parse, every other tool returns its text output (describeTool(name).result names the shape). Confirm names via searchTools, never from memory: tools.list() names every tool, searchTools(query) ranks them, describeTool(name) returns one full schema; searchTools/describeTool/text/console/store/load are globals, not tools.X. No Node.js API: no import/require of fs or process, no top-level tool functions. text(value) writes output (several calls are numbered); console.log collects in a <console_output> block. store(key, value)/load(key) keep JSON values across calls; failed scripts drop their writes. First non-empty line `// @options: {\"timeout_ms\": N, \"max_output_tokens\": N}` sets the budget (timeout " ++
+    "JS sandbox for multi-step tool calls: batch, filter output, return what's needed. JSON field \"code\" holds JavaScript (alias \"script\"); top-level await/return work. No Node.js APIs, timers, or network. Calls return Promises: await tools.call(\"name\", {args}), tools.<name>({args}), or tools.ns.tool({args}); they may overlap, so Promise.all runs together. run_command/run_script resolve to {exit_code, output, truncated} even on non-zero exit; other tools to text; failures and denials reject with Error (try/catch or Promise.allSettled). Globals: api(...), searchTools(query), describeTool(name), describeNamespace(name), ALL_TOOLS, text(value), image(dataUri), console.log, exit() (end successfully keeping output and store writes), store(key, value)/load(key) (JSON state; failed scripts drop writes); tools.list() and tools.call live on tools. Optional first line: // @options: {\"timeout_ms\": N, \"max_output_tokens\": N} (timeout " ++
     std.fmt.comptimePrint("{d}..{d}", .{ codemode_host.min_options_timeout_ms, codemode_host.max_options_timeout_ms }) ++
-    " ms cap, output 4 bytes/token, 1MiB clamp); defaults 30s/1MiB; text/console keep the head plus omitted bytes; nested shell results keep head+tail; read_tool_result reads the rest. Nested run_command gets min(requested, remaining budget) from its own start. Nested calls still pass fx permission checks; the script itself is not separately reviewed.";
+    " ms; defaults 30s and 1MiB capture). Nested calls pass fx permissions.";
 
-// ISSUE-23b: the description must state the nested command budget
-// truthfully (review C4 note 1) and must not grow (net word count).
-// T-29: T-27 changed the semantics to min(requested, remaining script
-// budget), sampled when the nested call starts, so the pin follows.
-test "codemode description states the nested command budget truthfully" {
-    // The whole-budget wording ("capped at it from its own start") is false
-    // since T-27: a nested run_command gets min(requested, remaining
-    // budget), and the command's own timeout counts from its own start.
-    try std.testing.expect(std.mem.find(u8, codemode_description, "also caps nested run_command") == null);
-    try std.testing.expect(std.mem.find(u8, codemode_description, "capped at it from its own start") == null);
-    try std.testing.expect(std.mem.find(u8, codemode_description, "min(requested, remaining budget) from its own start") != null);
-    // T-34 (ISSUE-34): the three recurring misuses are pinned up front, in
-    // the description the model reads before writing a script, not only in
-    // the after-the-fact error hints.
-    try std.testing.expect(std.mem.find(u8, codemode_description, "Confirm names via searchTools") != null);
-    try std.testing.expect(std.mem.find(u8, codemode_description, "never from memory") != null);
-    try std.testing.expect(std.mem.find(u8, codemode_description, "No Node.js API: no import/require of fs or process, no top-level tool functions") != null);
-    try std.testing.expect(std.mem.find(u8, codemode_description, "arguments are objects") != null);
-    try std.testing.expect(std.mem.find(u8, codemode_description, "tools.call(\"run_command\", {command: \"...\"})") != null);
-    // ISSUE-36 F-2: the script parameter description shows the object
-    // form and keeps no string-form concession wording.
-    const script_description = for (0..codemode.model_schema.input_schema.propertyCount()) |index| {
-        if (std.mem.eql(u8, codemode.model_schema.input_schema.propertyName(index), "script"))
+test "codemode description keeps the model contract compact and accurate" {
+    try std.testing.expect(codemode_description.len <= 1024);
+    try std.testing.expect(std.mem.find(u8, codemode_description, "Calls return Promises") != null);
+    try std.testing.expect(std.mem.find(u8, codemode_description, "run_command/run_script resolve to {exit_code, output, truncated} even on non-zero exit") != null);
+    try std.testing.expect(std.mem.find(u8, codemode_description, "failures and denials reject with Error") != null);
+    try std.testing.expect(std.mem.find(u8, codemode_description, "try/catch or Promise.allSettled") != null);
+    try std.testing.expect(std.mem.find(u8, codemode_description, "await tools.call(\"name\", {args})") != null);
+    try std.testing.expect(std.mem.find(u8, codemode_description, "No Node.js APIs") != null);
+    try std.testing.expect(std.mem.find(u8, codemode_description, "store(key, value)/load(key)") != null);
+    try std.testing.expect(std.mem.find(u8, codemode_description, "failed scripts drop writes") != null);
+    try std.testing.expect(std.mem.find(u8, codemode_description, "exit() (end successfully keeping output and store writes)") != null);
+    try std.testing.expect(std.mem.find(u8, codemode_description, "tools.list() and tools.call live on tools") != null);
+    try std.testing.expect(std.mem.find(u8, codemode_description, "searchTools(query), describeTool(name), describeNamespace(name), ALL_TOOLS") != null);
+    try std.testing.expect(std.mem.find(u8, codemode_description, "api(...)") != null);
+    try std.testing.expect(std.mem.find(u8, codemode_description, "image(dataUri)") != null);
+    try std.testing.expect(std.mem.find(u8, codemode_description, "min(requested, remaining budget)") == null);
+
+    const code_description = for (0..codemode.model_schema.input_schema.propertyCount()) |index| {
+        if (std.mem.eql(u8, codemode.model_schema.input_schema.propertyName(index), "code"))
             break codemode.model_schema.input_schema.propertyDescription(index);
     } else unreachable;
-    try std.testing.expect(std.mem.find(u8, script_description, "tools.call(\"tool_name\", {args})") != null);
-    try std.testing.expect(std.mem.find(u8, script_description, "still works") == null);
-    // The whole description must fit the model-facing cap, so a new sentence
-    // has a fixed budget to spend.
-    try std.testing.expect(codemode_description.len <= model_tool_schema.description_max_bytes);
-    // T-13 (ISSUE-13): store/load are model-visible, and the success-only
-    // persistence rule is stated so the model knows failed writes drop.
-    try std.testing.expect(std.mem.find(u8, codemode_description, "store(key, value)/load(key) keep JSON values across calls") != null);
-    try std.testing.expect(std.mem.find(u8, codemode_description, "failed scripts drop their writes") != null);
-    // ISSUE-39/43: the two recurring shape traps are pinned up front:
-    // shell results are JSON while every other tool returns text, and the
-    // discovery helpers are globals that must not be called through tools.X.
-    try std.testing.expect(std.mem.find(u8, codemode_description, "shell results are JSON to parse") != null);
-    try std.testing.expect(std.mem.find(u8, codemode_description, "every other tool returns its text output") != null);
-    try std.testing.expect(std.mem.find(u8, codemode_description, "are globals, not tools.X") != null);
+    try std.testing.expect(code_description.len <= 128);
+    try std.testing.expect(std.mem.find(u8, code_description, "top-level await/return work") != null);
+    try std.testing.expect(std.mem.find(u8, code_description, "Arguments are objects") != null);
 }
 
 pub const codemode = ToolSpec{
@@ -1160,7 +1148,7 @@ test "the codemode tool contract is byte exact" {
     hasher.update(schema_json);
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
-        "e2e34d2f67741e14827b0059806ee21a09d58a8021aca20b41aeb1280efecde5",
+        "d22306548a1b1c34da5f98b61afed67576b55b89366fbc5319abb69b02d654d6",
         &actual_hex,
     );
 

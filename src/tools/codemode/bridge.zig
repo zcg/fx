@@ -9,12 +9,14 @@ const shell = @import("shell.zig");
 const sort_utils = @import("../../core/shared/sort_utils.zig");
 const tool_runtime = @import("../../core/tooling/tool_runtime.zig");
 const tool_admission = @import("../../core/tooling/tool_admission.zig");
+const tool_mcp_runtime = @import("../../core/tooling/tool_mcp_runtime.zig");
 const auto_classifier_context = @import("../../core/permissions/auto_classifier_context.zig");
 const command_admission = @import("../../core/permissions/command_admission.zig");
 const types = @import("../../core/shared/types.zig");
 const builtin_tools = @import("../../builtins/tools.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const model_tool_schema = @import("../../core/tooling/model_tool_schema.zig");
+const context_limits = @import("../../core/config/context_limits.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const io_mod = @import("../../core/shared/io.zig");
@@ -35,39 +37,46 @@ const session_runtime_mod = @import("../../core/session/session.zig");
 /// execution entry with the granted authority. There is no path from a
 /// script to tool execution that skips admission.
 ///
-/// Runs on the dedicated sandbox thread. Admission may block on the
-/// permission prompter (cross-thread condvar wait) and on tool execution;
-/// the calling worker is inside Sandbox.eval for the whole time, so nothing
-/// else touches the runtime context concurrently.
-pub const deny_json_prefix = "{\"denied\":true,\"reason\":";
-
-/// The backend a CodemodeHostState hands to Host.setToolBackend.
+/// Concurrent-safe calls (read-only built-ins and concurrent host tools, plus
+/// shell and live MCP calls in full access) run on their own worker task with
+/// a per-call arena and outcome; calls that may prompt or mutate run inline on
+/// the host thread. `canRunConcurrently` decides, and `callDetails` keeps
+/// every shared record through `CodemodeHostState`'s mutex.
+/// The backend a CodemodeHostState hands to Host.setToolBackend. Production
+/// uses the per-call outcome door so concurrent tasks never share a detail
+/// buffer; `call` stays as the legacy compatibility wrapper.
 pub fn backend(state: *state_mod.CodemodeHostState) bindings.Backend {
-    return .{ .ctx = state, .call = call, .argument_error = argumentError };
+    return .{
+        .ctx = state,
+        .call = call,
+        .argument_error = argumentError,
+        .call_outcome = callOutcome,
+        .can_run_concurrently = canRunConcurrently,
+        .cancel_pending = cancelPending,
+        .begin_eval = beginEval,
+    };
 }
 
 /// The detail of the rejection the last call returned, if that rejection
-/// named one. The host reads this only when the call returned
-/// error.InvalidToolArguments; the text lives in the state until the
-/// next call overwrites it.
+/// named one. Used only by the legacy sync backend wrapper; concurrent calls
+/// carry their detail inside CallOutcome.
 fn argumentError(raw_ctx: ?*anyopaque) ?[]const u8 {
     const state: *state_mod.CodemodeHostState = @ptrCast(@alignCast(raw_ctx orelse return null));
-    if (state.nested_argument_error.text.len == 0) return null;
-    return state.nested_argument_error.text;
+    return state.argumentErrorText();
 }
 
-/// Caps nested shell runs at the script's remaining wall clock, sampled
-/// when the nested call starts (before admission, so a permission wait
-/// does not eat the command's budget). The registered shell path turns
-/// the pair into min(requested, remaining); a stalled command is killed
-/// at that cap instead of blocking the synchronous callback past the
-/// script deadline. No recorded budget (tests, direct runs) keeps the
-/// previous never-times-out nesting behavior.
-/// Publishes the script's nested calls to the transcript row that owns this
-/// call, as one structured progress event. The event text keeps the compact
-/// row readable when a host ignores the payload; the JSON lets the codemode
-/// card draw every call with its arguments, state, duration, and error.
-/// `push` copies the event, so the short-lived arena can go away here.
+fn cancelPending(raw_ctx: ?*anyopaque) void {
+    const state: *state_mod.CodemodeHostState = @ptrCast(@alignCast(raw_ctx orelse return));
+    state.eval_cancel.store(true, .release);
+}
+
+fn beginEval(raw_ctx: ?*anyopaque) void {
+    const state: *state_mod.CodemodeHostState = @ptrCast(@alignCast(raw_ctx orelse return));
+    state.eval_cancel.store(false, .release);
+}
+
+/// Wall-clock milliseconds since the script's ambient budget started, for the
+/// transcript progress row.
 fn elapsedMs(state: *const state_mod.CodemodeHostState) i64 {
     const started = state.ambient_started_ms orelse return 0;
     return @max(io_mod.milliTimestamp() - started, 0);
@@ -78,33 +87,15 @@ fn elapsedMs(state: *const state_mod.CodemodeHostState) i64 {
 fn pushSnapshot(state: *const state_mod.CodemodeHostState, text: []const u8) void {
     const publisher = state.runtime.nested_tool_lifecycle orelse return;
     const lifecycle_id = state.runtime.output_chunk_lifecycle_id orelse return;
+    const io = io_mod.getIo();
+    const mutable = @constCast(state);
+    mutable.publish_mutex.lockUncancelable(io);
+    defer mutable.publish_mutex.unlock(io);
     var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var out: std.Io.Writer.Allocating = .init(arena);
-    out.writer.writeAll("{\"overflow\":") catch return;
-    out.writer.writeAll(if (state.nested_call_overflow) "true" else "false") catch return;
-    out.writer.print(",\"elapsed_ms\":{d},\"calls\":[", .{elapsedMs(state)}) catch return;
-    var snapshots: [state_mod.max_nested_call_records]state_mod.NestedCallSnapshot = undefined;
-    const calls = state.nestedCallSnapshots(&snapshots);
-    for (calls, 0..) |snapshot, index| {
-        if (index > 0) out.writer.writeByte(',') catch return;
-        out.writer.writeAll("{\"name\":") catch return;
-        text_utils.writeJsonString(&out.writer, snapshot.name) catch return;
-        out.writer.writeAll(",\"args\":") catch return;
-        text_utils.writeJsonString(&out.writer, snapshot.args_summary) catch return;
-        out.writer.writeAll(",\"status\":") catch return;
-        text_utils.writeJsonString(&out.writer, state_mod.nestedOutcomeDisplayLabel(snapshot.outcome)) catch return;
-        if (snapshot.outcome != .running) {
-            out.writer.print(",\"duration_ms\":{d}", .{snapshot.duration_ms}) catch return;
-        }
-        if (snapshot.error_text.len > 0) {
-            out.writer.writeAll(",\"error\":") catch return;
-            text_utils.writeJsonString(&out.writer, snapshot.error_text) catch return;
-        }
-        out.writer.writeByte('}') catch return;
-    }
-    out.writer.writeAll("]}") catch return;
+    mutable.writeSnapshotJson(&out.writer, elapsedMs(state)) catch return;
 
     publisher.push(.{ .progress = .{
         .id = lifecycle_id,
@@ -168,23 +159,49 @@ fn silenceNestedLifecycleProgress(check: *tool_runtime.Context) void {
     check.on_mcp_progress = null;
 }
 
-fn applyAmbientBudget(check: *tool_runtime.Context, state: *const state_mod.CodemodeHostState) void {
-    const budget = state.ambient_budget_ms orelse return;
+/// Caps a nested shell run at the script's remaining wall clock, sampled
+/// when the nested call starts (before admission, so a permission wait does
+/// not eat the command's budget). The registered shell path turns the pair
+/// into min(requested, remaining); a stalled command is killed at that cap
+/// instead of outliving the script deadline. No recorded budget (tests,
+/// direct runs) keeps the previous never-times-out nesting behavior.
+fn ambientRemainingMs(state: *const state_mod.CodemodeHostState) ?usize {
+    const budget = state.ambient_budget_ms orelse return null;
     const now_ms = io_mod.milliTimestamp();
     const started = state.ambient_started_ms orelse now_ms;
     const elapsed: usize = if (now_ms <= started)
         0
     else
         std.math.cast(usize, now_ms - started) orelse std.math.maxInt(usize);
-    check.command_timeout_ms = budget -| elapsed;
+    return budget -| elapsed;
+}
+
+fn applyAmbientBudget(check: *tool_runtime.Context, state: *const state_mod.CodemodeHostState) void {
+    const remaining = ambientRemainingMs(state) orelse return;
+    check.command_timeout_ms = remaining;
     check.command_timeout_started_ms = state.ambient_started_ms;
 }
 
-fn call(
+/// The explicit timeout_ms in a canonical shell call, or null when the call
+/// left it to the script's remaining budget. A clamped timeout means the
+/// command's death at the timeout belongs to the script's own budget.
+fn shellRequestedTimeoutMs(arena: std.mem.Allocator, args_json: []const u8) ?u64 {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch return null;
+    if (parsed != .object) return null;
+    const value = parsed.object.get("timeout_ms") orelse return null;
+    return switch (value) {
+        .integer => |integer| if (integer > 0) @intCast(integer) else null,
+        else => null,
+    };
+}
+
+fn callDetails(
     raw_ctx: ?*anyopaque,
     allocator: std.mem.Allocator,
     tool: bindings.Tool,
     args_json: []const u8,
+    detail_out: *state_mod.NestedArgumentError,
+    budget_expired_out: ?*bool,
 ) anyerror![]u8 {
     const state: *state_mod.CodemodeHostState = @ptrCast(@alignCast(raw_ctx orelse return error.CodemodeBridgeClosed));
     const ctx = state.runtime;
@@ -198,13 +215,13 @@ fn call(
     var result_arena_state = std.heap.ArenaAllocator.init(allocator);
     defer result_arena_state.deinit();
 
-    state.call_sequence += 1;
+    const sequence = state.nextCallSequence();
     // The duration starts before canonicalization and admission so every
     // exit records the same elapsed time, including any human permission
     // wait (plan v2 section 2).
     const started_ms = io_mod.milliTimestamp();
     var id_buf: [64]u8 = undefined;
-    const nested_id = try std.mem.print(&id_buf, "codemode-nested-{d}", .{state.call_sequence});
+    const nested_id = try std.mem.print(&id_buf, "codemode-nested-{d}", .{sequence});
 
     // The script-facing name `run_command` is the shell tool's
     // captured-command compatibility name; the registered tool the model
@@ -223,17 +240,41 @@ fn call(
     };
     // The rejection detail describes exactly this call: a stale detail
     // from an earlier one must never annotate a later failure.
-    state.nested_argument_error.clear();
+    detail_out.clear();
     const canonical = try canonicalNestedCall(arena, tool, args_json, .{
         .workspace_root = ctx.workspace_root,
         .interpreter = try resolveInterpreter(arena, ctx.codemode_python),
         .shell = try detectCommandShell(arena),
-    }, &script_temp_dir, &state.nested_argument_error);
-    const nested_call: types.ToolCall = .{
+    }, &script_temp_dir, detail_out);
+    const dispatch_name = if (tool.mcp_dynamic) (tool.mcp_alias orelse canonical.name) else canonical.name;
+    var nested_call: types.ToolCall = .{
         .id = nested_id,
-        .name = canonical.name,
+        .name = dispatch_name,
         .arguments_json = canonical.arguments_json,
     };
+    var mcp_selected: ?tool_mcp_runtime.SelectedTool = null;
+    if (tool.mcp_dynamic) {
+        // The script face listed this MCP tool from the live catalog; resolve
+        // its current schema and binding for admission and execution. A tool
+        // that vanished since the script started rejects with a clear detail.
+        mcp_selected = tool_runtime.resolveUnselectedMcpTool(ctx, arena, dispatch_name) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
+        if (mcp_selected == null) {
+            var detail_buf: [192]u8 = undefined;
+            const text = std.mem.print(
+                &detail_buf,
+                "MCP tool {s} is not available",
+                .{dispatch_name},
+            ) catch "MCP tool is not available";
+            detail_out.set(text);
+            return error.ToolFailed;
+        }
+        if (ctx.mcp_tool_name) |name_fn| if (ctx.mcp_ctx) |mcp_ctx| {
+            nested_call.mcp_tool = name_fn(mcp_ctx, arena, dispatch_name) catch null;
+        };
+    }
 
     // The record opens as `running` before admission, so a surface reading
     // the records during a permission wait sees the call the script is
@@ -257,6 +298,7 @@ fn call(
         }
     }
 
+    const ambient_remaining_at_start = ambientRemainingMs(state);
     var check = ctx;
     // A nested call has no lifecycle row of its own. A progress callback it
     // inherits from the outer tool would publish under the nested call id,
@@ -264,19 +306,41 @@ fn call(
     // codemode bridge publishes this call's state through `state` instead.
     silenceNestedLifecycleProgress(&check);
     // Cap every nested shell run at the script's remaining wall clock: a
-    // stalled command is killed at the budget instead of blocking the
-    // synchronous callback until it recovers on its own.
+    // stalled command is killed at the budget instead of waiting out its own
+    // longer timeout. The shell timeout is min(requested, remaining); a death
+    // at that limit belongs to the script budget unless the caller asked for
+    // an even shorter timeout.
+    const ambient_clamped = if (isShellBackedFaceName(tool.name)) blk: {
+        const remaining = ambient_remaining_at_start orelse break :blk false;
+        const requested = shellRequestedTimeoutMs(arena, canonical.arguments_json);
+        break :blk if (requested) |value| value >= remaining else true;
+    } else false;
     applyAmbientBudget(&check, state);
-    // Nested calls resolve against the full built-in registry, not the
-    // profile-narrowed one: a codemode-only profile advertises codemode to
-    // the model, while the script-facing whitelist (read_file, glob_files,
-    // grep_files, run_command) stays available to the script. Each nested
-    // call still passes the admission pipeline below, so narrowing the
-    // model's surface never bypasses a review.
-    check.tool_registry = builtin_tools.registry;
+    // Nested calls resolve against the full built-in registry plus any
+    // non-built-in host tools on the profile registry, never the
+    // profile-narrowed built-in set: a codemode-only profile advertises
+    // codemode to the model, while the script face stays available to the
+    // script. Each nested call still passes the admission pipeline below, so
+    // narrowing the model's surface never bypasses a review.
+    check.tool_registry = try dispatchRegistry(arena, ctx.tool_registry);
     // In-script capture shares the shell result budget so one script cannot
     // hold more command output than one direct run_command call reports.
     check.max_command_output_bytes = shell.default_script_shell_budget_bytes;
+    // An eval stop (exit, timeout, cancel) must reach in-flight tools. The
+    // host sets this atomic through cancel_pending before joining tasks.
+    check.cancel_flag = &state.eval_cancel;
+    if (mcp_selected) |resolved| {
+        // Admit the live MCP tool as though the model had selected it: its
+        // name joins the advertised list for this call and its review schema
+        // and binding ride on the dispatch context.
+        const names = try arena.alloc([]const u8, check.advertised_dynamic_tool_names.len + 1);
+        @memcpy(names[0..check.advertised_dynamic_tool_names.len], check.advertised_dynamic_tool_names);
+        names[names.len - 1] = dispatch_name;
+        check.advertised_dynamic_tool_names = names;
+        check.mcp_review_schema_json = try bridgeReviewSchema(arena, resolved);
+        check.expected_mcp_binding = resolved.mcp_binding;
+    }
+    if (state.stopRequested()) return error.Cancelled;
     check.permission_review_turn = .{
         .observer = ctx.observer,
         .model = ctx.model,
@@ -310,7 +374,8 @@ fn call(
             reason,
         );
         publishNestedProgress(state, tool.name, args_summary, denied_outcome, denied_duration, reason);
-        return deniedResult(allocator, reason);
+        detail_out.set(reason);
+        return error.ToolDenied;
     }
 
     const result = tool_runtime.executeToolCallAuthorized(check, .{
@@ -320,7 +385,8 @@ fn call(
         .authority = outcome.execution_authority orelse .ordinary,
         .current_turn_messages = ctx.current_turn_messages,
         .session_grants = ctx.session_grants,
-        .advertised_dynamic_tool_names = ctx.advertised_dynamic_tool_names,
+        .advertised_dynamic_tool_names = check.advertised_dynamic_tool_names,
+        .expected_mcp_binding = check.expected_mcp_binding,
         .agent_settings = ctx.agent_settings,
         .classification_complete = true,
     }) catch |err| {
@@ -355,7 +421,7 @@ fn call(
 
     // Wait-for-completion, then discard: a cancel that arrived during the
     // nested call must not hand the script a usable value.
-    if (state.cancelled()) {
+    if (state.stopRequested()) {
         const cancel_duration = nestedDurationMs(started_ms, io_mod.milliTimestamp());
         state.finishNestedCall(
             arena,
@@ -372,6 +438,9 @@ fn call(
     // F2: a normal return can carry status .failure (missing file, non-zero
     // exit) or observe cancellation; record the real outcome, not .ok.
     const nested_outcome = mapNestedOutcome(result, null);
+    if (ambient_clamped and shellResultTimedOut(result)) {
+        if (budget_expired_out) |expired| expired.* = true;
+    }
     const nested_duration = nestedDurationMs(started_ms, io_mod.milliTimestamp());
     const nested_error: ?[]const u8 = if (nested_outcome == .failed) result.status_detail else null;
     state.finishNestedCall(
@@ -383,10 +452,130 @@ fn call(
         result.model_output,
     );
     publishNestedProgress(state, tool.name, args_summary, nested_outcome, nested_duration, nested_error);
-    if (isShellBackedFaceName(tool.name)) {
+    if (isShellBackedFaceName(tool.name) and
+        (result.command_result_json != null or nested_outcome != .failed))
+    {
+        // A shell command resolves with its structured result, including a
+        // non-zero exit code; only a shell failure without a command result
+        // rejects like any other failed tool.
         return shellResult(allocator, arena, result);
     }
+    if (nested_outcome == .failed) {
+        // The model needs the tool's actionable message; status_detail is
+        // often only a short code while model_output carries the full error.
+        const failure_text = nestedFailureText(result);
+        detail_out.set(if (failure_text.len > 0) failure_text else "tool failed");
+        return error.ToolFailed;
+    }
     return allocator.dupe(u8, result.model_output);
+}
+
+fn shellResultTimedOut(result: tool_runtime.ToolExecutionResult) bool {
+    if (std.mem.find(u8, result.model_output, "TimeoutExpired") != null) return true;
+    if (result.status_detail) |detail| {
+        if (std.mem.find(u8, detail, "TimeoutExpired") != null) return true;
+    }
+    return false;
+}
+
+/// Per-call outcome door used by the Host: the outcome carries its own
+/// detail copied into the caller's allocator, so concurrent tasks never race
+/// on a shared error buffer.
+fn callOutcome(
+    raw_ctx: ?*anyopaque,
+    allocator: std.mem.Allocator,
+    tool: bindings.Tool,
+    args_json: []const u8,
+) anyerror!bindings.CallOutcome {
+    var detail: state_mod.NestedArgumentError = .{};
+    var budget_expired = false;
+    const result = callDetails(raw_ctx, allocator, tool, args_json, &detail, &budget_expired) catch |err| {
+        if (detail.text.len > 0) {
+            const copied = try allocator.dupe(u8, detail.text);
+            return .{ .ok = false, .err = err, .detail = copied, .budget_expired = budget_expired };
+        }
+        return .{ .ok = false, .err = err, .budget_expired = budget_expired };
+    };
+    return .{ .ok = true, .value = result, .budget_expired = budget_expired };
+}
+
+/// Legacy synchronous entry kept for direct bridge tests and the `argument_error`
+/// callback shape. Production reaches the bridge through `callOutcome`.
+fn call(
+    raw_ctx: ?*anyopaque,
+    allocator: std.mem.Allocator,
+    tool: bindings.Tool,
+    args_json: []const u8,
+) anyerror![]u8 {
+    const state: *state_mod.CodemodeHostState = @ptrCast(@alignCast(raw_ctx orelse return error.CodemodeBridgeClosed));
+    var detail: state_mod.NestedArgumentError = .{};
+    const result = callDetails(raw_ctx, allocator, tool, args_json, &detail, null) catch |err| {
+        if (detail.text.len > 0) state.setArgumentError(detail.text);
+        return err;
+    };
+    return result;
+}
+
+/// Whether one script-facing tool may run on a worker task beside other
+/// in-flight calls. Read-only built-ins and concurrent host tools always can;
+/// the shell and live MCP tools can when full access removes any chance of
+/// concurrent permission prompts; everything else runs inline (serialized).
+fn canRunConcurrently(raw_ctx: ?*anyopaque, tool: bindings.Tool) bool {
+    const state: *state_mod.CodemodeHostState = @ptrCast(@alignCast(raw_ctx orelse return false));
+    const ctx = state.runtime;
+    if (tool.mcp_dynamic or isShellBackedFaceName(tool.name)) return ctx.permission_mode == .yolo;
+    const registered = builtin_tools.registry.lookup(registeredName(tool.name)) orelse
+        ctx.tool_registry.lookup(tool.name) orelse return false;
+    if (registered.executor_kind == .host and registered.host_concurrent) return true;
+    return switch (registered.executor_kind) {
+        .glob_files => registered.activity_kind == .list,
+        .read_file,
+        .read_tool_result,
+        .grep_files,
+        .web_fetch,
+        .web_search,
+        => registered.activity_kind == .read,
+        else => false,
+    };
+}
+
+/// The dispatch registry for nested calls: every built-in tool, plus any
+/// non-built-in tools (host tools) from the profile's effective registry.
+fn dispatchRegistry(arena: std.mem.Allocator, profile: tool_dispatch.Registry) !tool_dispatch.Registry {
+    var extras: usize = 0;
+    for (profile.tools) |tool| {
+        if (builtin_tools.registry.lookup(tool.name) == null) extras += 1;
+    }
+    if (extras == 0) return builtin_tools.registry;
+    const tools = try arena.alloc(tool_dispatch.Tool, builtin_tools.registry.tools.len + extras);
+    @memcpy(tools[0..builtin_tools.registry.tools.len], builtin_tools.registry.tools);
+    var index = builtin_tools.registry.tools.len;
+    for (profile.tools) |tool| {
+        if (builtin_tools.registry.lookup(tool.name) != null) continue;
+        tools[index] = tool;
+        index += 1;
+    }
+    return .{ .tools = tools };
+}
+
+/// The review schema an MCP tool carries for automatic permission review:
+/// its name, description, and input schema as a dynamic function schema.
+fn bridgeReviewSchema(arena: std.mem.Allocator, resolved: tool_mcp_runtime.SelectedTool) ![]const u8 {
+    const schema = try std.json.parseFromSliceLeaky(std.json.Value, arena, resolved.schema_json, .{});
+    if (schema != .object) return error.InvalidToolSchema;
+    const description = schema.object.get("description") orelse return error.InvalidToolSchema;
+    const input_schema = schema.object.get("inputSchema") orelse return error.InvalidToolSchema;
+    if (description != .string or input_schema != .object) return error.InvalidToolSchema;
+    var input: std.Io.Writer.Allocating = .init(arena);
+    try text_utils.writeJsonCompact(input_schema, &input.writer);
+    return model_tool_schema.dynamicFunctionSchemaJsonAlloc(arena, resolved.name, description.string, input.written());
+}
+
+/// Picks the model-visible failure text for a nested tool failure, preferring
+/// the tool's full output over a short status code when both are present.
+fn nestedFailureText(result: tool_runtime.ToolExecutionResult) []const u8 {
+    if (result.model_output.len > 0) return result.model_output;
+    return result.status_detail orelse "";
 }
 
 /// The one-line fragment a nested call's record shows for its arguments:
@@ -983,6 +1172,42 @@ fn canonicalRunScript(
     return .{ .name = "shell", .arguments_json = try out.toOwnedSlice() };
 }
 
+/// The script-facing schema behind tools.list's run_command entry. The
+/// model-facing shell schema also describes `interact` and `stop`, which a
+/// codemode script cannot call: run_command always canonicalizes to the
+/// registered shell tool's `action: "run"` form. This schema exposes exactly
+/// the fields that run action accepts and requires only `command`.
+const run_command_shell_schema = model_tool_schema.ObjectSchemaSpec{
+    .properties = &.{
+        .{ .name = "kind", .json_type = .string, .shape = &.{ .enum_values = &.{"executable"} } },
+        .{ .name = "path", .json_type = .string, .description = "Absolute path to Bash or zsh, or on Windows bash or pwsh." },
+        .{ .name = "clean_start", .json_type = .boolean },
+    },
+    .required = &.{ "kind", "path" },
+    .additional_properties = false,
+};
+
+const run_command_properties = [_]model_tool_schema.Property{
+    .{ .name = "command", .json_type = .string, .description = "Shell command line to run." },
+    .{ .name = "cwd", .json_type = .string, .description = "Working directory; defaults to the workspace." },
+    .{ .name = "profile", .json_type = .string, .shape = &.{ .enum_values = &.{ "clean", "user" } }, .description = "clean skips the user's startup files." },
+    .{ .name = "shell", .json_type = .object, .shape = &.{ .object = &run_command_shell_schema }, .description = "Shell executable for tty=true: {\"kind\":\"executable\",\"path\":<name or absolute path>}." },
+    .{ .name = "tty", .json_type = .boolean, .description = "Give the command a terminal, for interactive programs." },
+    .{ .name = "yield_time_ms", .json_type = .integer, .description = "How long to wait for output before returning; defaults to 30000." },
+    .{ .name = "timeout_ms", .json_type = .integer, .description = "Kill the command after this many milliseconds." },
+    .{ .name = "reload", .json_type = .boolean, .description = "Reload the user's startup files first." },
+};
+
+pub const run_command_model_schema = model_tool_schema.FunctionSchema{
+    .name = "run_command",
+    .description = "Run a shell command and return {exit_code, output, truncated}.",
+    .input_schema = model_tool_schema.ObjectSchema.pack(.{
+        .properties = &run_command_properties,
+        .required = &.{"command"},
+        .additional_properties = false,
+    }),
+};
+
 /// The script-facing schema behind tools.list's run_script entry. The tool
 /// has no registry entry (it is script-facing only and canonicalizes onto
 /// the shell tool), so its schema is defined here and rendered directly by
@@ -1089,9 +1314,10 @@ fn deniedReason(
     return arena.print("Permission to run {s} was not granted ({s}).", .{ tool_name, reason });
 }
 
-/// Encodes one nested run_command result for the script: exit code and
-/// truncation come from the command result JSON, output is the model-facing
-/// stdout/stderr envelope.
+/// Encodes one completed shell result for the script as JSON: exit code,
+/// command output, and truncation. The host parses this JSON into a script
+/// object, so `run_command` and `run_script` resolve to
+/// `{ exit_code, output, truncated }` instead of a string needing JSON.parse.
 fn shellResult(
     allocator: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -1112,10 +1338,19 @@ fn shellResult(
             }
         }
     }
+    var output_text: []const u8 = result.model_output;
+    const envelope = std.json.parseFromSliceLeaky(std.json.Value, arena, result.model_output, .{}) catch null;
+    if (envelope) |value| {
+        if (value == .object) {
+            if (value.object.get("output_delta")) |delta| {
+                if (delta == .string) output_text = delta.string;
+            }
+        }
+    }
     return shell.encodeResultJson(
         allocator,
         exit_code,
-        result.model_output,
+        output_text,
         shell.default_script_shell_budget_bytes,
         upstream_truncated,
     );
@@ -1134,38 +1369,27 @@ test "the run_command result hint matches the encoded result keys" {
 
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, encoded, .{});
     defer parsed.deinit();
-    try std.testing.expect(parsed.value.object.get("exit_code") != null);
-    try std.testing.expect(parsed.value.object.get("output") != null);
-    try std.testing.expect(parsed.value.object.get("truncated") != null);
+    try std.testing.expectEqual(@as(i64, 0), parsed.value.object.get("exit_code").?.integer);
+    try std.testing.expectEqualStrings("ok", parsed.value.object.get("output").?.string);
+    try std.testing.expectEqual(false, parsed.value.object.get("truncated").?.bool);
 
     const hint = results.hint("run_command") orelse return error.TestExpectedEqual;
     try std.testing.expect(std.mem.find(u8, hint, "exit_code") != null);
     try std.testing.expect(std.mem.find(u8, hint, "output") != null);
-    try std.testing.expect(std.mem.find(u8, hint, "output_delta") != null);
-
-    // The output field is the shell envelope, not the command text; the hint
-    // tells a script where the text actually lives.
-    const output = parsed.value.object.get("output").?.string;
-    try std.testing.expect(std.mem.find(u8, output, "output_delta") != null);
+    try std.testing.expect(std.mem.find(u8, hint, "truncated") != null);
+    try std.testing.expect(std.mem.find(u8, hint, "output_delta") == null);
 }
 
-/// A denied nested call is a script-visible result, not an exception: the
-/// script can branch on it. The reason text is untrusted-content safe: it
-/// comes from the permission pipeline, never from tool output.
-fn deniedResult(allocator: std.mem.Allocator, reason: []const u8) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    defer out.deinit();
-    try out.writer.writeAll(deny_json_prefix);
-    try std.json.Stringify.value(reason, .{}, &out.writer);
-    try out.writer.writeAll("}");
-    return try out.toOwnedSlice();
-}
-
-test "denied result json carries the reason as a script value" {
-    const allocator = std.testing.allocator;
-    const encoded = try deniedResult(allocator, "not allowed");
-    defer allocator.free(encoded);
-    try std.testing.expectEqualStrings("{\"denied\":true,\"reason\":\"not allowed\"}", encoded);
+test "nested failure text prefers full tool output over a status code" {
+    const full: tool_runtime.ToolExecutionResult = .{
+        .model_output = "missing path: notes.txt",
+        .status_detail = "FileNotFound",
+    };
+    try std.testing.expectEqualStrings("missing path: notes.txt", nestedFailureText(full));
+    const code_only: tool_runtime.ToolExecutionResult = .{ .model_output = "", .status_detail = "stale preview" };
+    try std.testing.expectEqualStrings("stale preview", nestedFailureText(code_only));
+    const empty: tool_runtime.ToolExecutionResult = .{ .model_output = "" };
+    try std.testing.expectEqualStrings("", nestedFailureText(empty));
 }
 
 test "run_command canonicalizes to the registered shell run call" {
@@ -1839,15 +2063,16 @@ fn registeredName(script_name: []const u8) []const u8 {
     return script_name;
 }
 
-/// The script-facing names one eval may forward. Both faces are built at
-/// compile time from the registry, so the runtime gate only selects a static
-/// slice and nothing is concatenated per call.
+/// The script-facing names one eval may forward, built at compile time from
+/// the registry so selecting a face is plain slice selection and nothing is
+/// concatenated per call.
 ///
-/// The shipped face is the five names below. The derived face is every tool
-/// the registry marks `sandbox_reachable`, in registry order, plus run_command: the
-/// registry carries the shell tool, and run_command is its script-facing name
-/// (see registeredName). Both faces only decide which names a script may
-/// forward; every nested call still runs the admission pipeline in `call`.
+/// The derived face is every tool the registry marks `sandbox_reachable`, in
+/// registry order, plus run_command and run_script: the registry carries the
+/// shell tool, and these two are its script-facing names (see registeredName).
+/// A face only decides which names a script may forward; every nested call
+/// still runs the admission pipeline in `call`. The shipped five-name face is
+/// kept as the default Host face and for tests.
 pub fn sandboxFace(comptime registry: tool_dispatch.Registry, derived: bool) []const bindings.Tool {
     const open = comptime derivedFace(registry);
     return if (derived) open else bindings.tools[0..];
@@ -1861,9 +2086,10 @@ fn derivedFace(comptime registry: tool_dispatch.Registry) []const bindings.Tool 
             face = face ++ &[_]bindings.Tool{.{ .name = tool.name }};
         }
         // run_command and run_script are both script-facing names backed
-        // by the registered shell tool; neither is a registry entry.
-        face = face ++ &[_]bindings.Tool{.{ .name = "run_command" }};
-        face = face ++ &[_]bindings.Tool{.{ .name = "run_script" }};
+        // by the registered shell tool; neither is a registry entry. Their
+        // backend result is JSON, which the host parses into a script object.
+        face = face ++ &[_]bindings.Tool{.{ .name = "run_command", .structured_result = true }};
+        face = face ++ &[_]bindings.Tool{.{ .name = "run_script", .structured_result = true }};
         break :blk face;
     };
 }
@@ -1880,10 +2106,14 @@ pub fn schemas(
 ) ![]bindings.ToolSchema {
     const out = try alloc.alloc(bindings.ToolSchema, face.len);
     for (face, 0..) |tool, index| {
-        // run_script is script-facing only: it has no registry entry, so
-        // its static schema (see run_script_model_schema) renders here.
+        // run_command and run_script are script-facing only: they have no
+        // registry entry, so their static schemas render here. run_command
+        // must not reuse the registered shell schema, which also advertises
+        // interact and stop that a script cannot call.
         const json = if (std.mem.eql(u8, tool.name, "run_script"))
             try model_tool_schema.builtinFunctionSchemaJsonAlloc(alloc, run_script_model_schema)
+        else if (std.mem.eql(u8, tool.name, "run_command"))
+            try model_tool_schema.builtinFunctionSchemaJsonAlloc(alloc, run_command_model_schema)
         else blk: {
             const registered = registry.lookup(registeredName(tool.name)) orelse return error.SchemaMissing;
             break :blk try model_tool_schema.builtinFunctionSchemaJsonAlloc(alloc, registered.model_schema);
@@ -1898,6 +2128,100 @@ pub fn schemas(
             .schema_json = terminated[0..json.len :0],
             .result = results.hint(tool.name),
         };
+    }
+    return out;
+}
+
+/// The production script catalog: the static built-in face plus every live
+/// MCP tool the session can reach (selected/advertised ones and every loaded
+/// catalog tool). Each MCP schema is built with the same projection the
+/// model receives, and every entry lives in `alloc`, which must outlive all
+/// evals of the call.
+pub const ProductionCatalog = struct {
+    face: []const bindings.Tool,
+    schemas: []const bindings.ToolSchema,
+};
+
+pub fn productionCatalog(
+    alloc: std.mem.Allocator,
+    ctx: tool_runtime.Context,
+) !ProductionCatalog {
+    const base_face = sandboxFace(builtin_tools.registry, true);
+    const base_schemas = try schemas(alloc, builtin_tools.registry, base_face);
+
+    var names: std.ArrayList([]const u8) = .empty;
+    for (ctx.advertised_dynamic_tool_names) |name| try appendUniqueName(alloc, &names, name);
+    if (ctx.mcp_tool_names) |names_fn| if (ctx.mcp_ctx) |mcp_ctx| {
+        if (names_fn(mcp_ctx, alloc)) |listed| {
+            for (listed) |name| try appendUniqueName(alloc, &names, name);
+        } else |_| {}
+    };
+
+    var dyn_tools: std.ArrayList(bindings.Tool) = .empty;
+    var dyn_schemas: std.ArrayList(bindings.ToolSchema) = .empty;
+    for (names.items) |name| {
+        if (builtin_tools.registry.lookup(name) != null) continue;
+        const resolved = (tool_runtime.resolveUnselectedMcpTool(ctx, alloc, name) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        }) orelse continue;
+        const alias_copy = try alloc.dupe(u8, name);
+        var script_name = alias_copy;
+        var namespace: ?[]const u8 = null;
+        if (ctx.mcp_tool_name) |name_fn| if (ctx.mcp_ctx) |mcp_ctx| {
+            if (name_fn(mcp_ctx, alloc, name) catch null) |identity| {
+                const server_seg = try sanitizeScriptSegment(alloc, identity.server);
+                const tool_seg = try sanitizeScriptSegment(alloc, identity.tool);
+                namespace = try alloc.print("mcp__{s}", .{server_seg});
+                script_name = try alloc.print("mcp__{s}__{s}", .{ server_seg, tool_seg });
+            }
+        };
+        const schema_copy = try alloc.dupeSentinel(u8, resolved.schema_json, 0);
+        try dyn_tools.append(alloc, .{
+            .name = script_name,
+            .mcp_dynamic = true,
+            .mcp_alias = alias_copy,
+        });
+        try dyn_schemas.append(alloc, .{
+            .name = script_name,
+            .schema_json = schema_copy,
+            .namespace = namespace,
+        });
+    }
+    if (dyn_tools.items.len == 0) return .{ .face = base_face, .schemas = base_schemas };
+
+    const face = try alloc.alloc(bindings.Tool, base_face.len + dyn_tools.items.len);
+    @memcpy(face[0..base_face.len], base_face);
+    @memcpy(face[base_face.len..], dyn_tools.items);
+    const all_schemas = try alloc.alloc(bindings.ToolSchema, base_schemas.len + dyn_schemas.items.len);
+    @memcpy(all_schemas[0..base_schemas.len], base_schemas);
+    @memcpy(all_schemas[base_schemas.len..], dyn_schemas.items);
+    return .{ .face = face, .schemas = all_schemas };
+}
+
+fn appendUniqueName(
+    alloc: std.mem.Allocator,
+    list: *std.ArrayList([]const u8),
+    name: []const u8,
+) !void {
+    for (list.items) |existing| {
+        if (std.mem.eql(u8, existing, name)) return;
+    }
+    try list.append(alloc, name);
+}
+
+/// One namespace segment as a valid JavaScript identifier: invalid bytes
+/// become `_`, and a leading digit gets a `_` prefix so the name is callable
+/// through `tools.ns.tool(...)`.
+fn sanitizeScriptSegment(alloc: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    const prefix: []const u8 = if (raw.len > 0 and std.ascii.isDigit(raw[0])) "_" else "";
+    const out = try alloc.alloc(u8, prefix.len + raw.len);
+    @memcpy(out[0..prefix.len], prefix);
+    for (raw, 0..) |byte, index| {
+        out[prefix.len + index] = if (std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '$')
+            byte
+        else
+            '_';
     }
     return out;
 }
@@ -1942,14 +2266,30 @@ test "schemas injects one entry per whitelisted tool with script-facing names" {
     for (injected, bindings.tools) |schema, tool| {
         try std.testing.expectEqualStrings(tool.name, schema.name);
     }
-    // run_command resolves to the registered shell tool's schema, but every
-    // entry keeps its script-facing whitelist name.
     for (injected) |schema| {
         var parsed = try std.json.parseFromSlice(std.json.Value, arena, schema.schema_json, .{});
         defer parsed.deinit();
         try std.testing.expect(parsed.value.object.get("inputSchema") != null);
         try std.testing.expect(parsed.value.object.get("description") != null);
     }
+
+    // run_command gets a run-only schema, not the registered shell schema:
+    // a script cannot interact with or stop a session it never owns.
+    const command_schema = blk: for (injected) |schema| {
+        if (std.mem.eql(u8, schema.name, "run_command")) break :blk schema;
+    } else return error.TestExpectedEqual;
+    var parsed = try std.json.parseFromSlice(std.json.Value, arena, command_schema.schema_json, .{});
+    defer parsed.deinit();
+    const input = parsed.value.object.get("inputSchema").?.object;
+    const properties = input.get("properties").?.object;
+    try std.testing.expect(properties.get("command") != null);
+    try std.testing.expect(properties.get("action") == null);
+    try std.testing.expect(properties.get("session_id") == null);
+    try std.testing.expect(properties.get("chars") == null);
+    try std.testing.expect(properties.get("force") == null);
+    const required = input.get("required").?.array;
+    try std.testing.expectEqual(@as(usize, 1), required.items.len);
+    try std.testing.expectEqualStrings("command", required.items[0].string);
 }
 
 test "schemas errors when a whitelisted name is missing from the registry" {
@@ -1957,7 +2297,7 @@ test "schemas errors when a whitelisted name is missing from the registry" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // A registry without the shell tool cannot back run_command's schema.
+    // A registry without read_file cannot back that whitelisted name.
     const partial = tool_dispatch.Registry{ .tools = builtin_tools.registry.tools[0..1] };
     try std.testing.expectError(error.SchemaMissing, schemas(arena, partial, &bindings.tools));
 }
@@ -2339,4 +2679,164 @@ test "run_script python body beyond the inline cap is rejected with guidance" {
         ),
     );
     try std.testing.expect(std.mem.find(u8, detail.text, "write the code with write_file") != null);
+}
+
+const McpCatalogFixture = struct {
+    fn schema(
+        _: *anyopaque,
+        alloc: std.mem.Allocator,
+        name: []const u8,
+        _: types.PermissionRuleSet,
+        _: context_limits.Values,
+        _: tool_mcp_runtime.Access,
+        _: ?*std.atomic.Value(bool),
+    ) anyerror!?tool_mcp_runtime.ToolSchemaResult {
+        if (!std.mem.eql(u8, name, "mcp_fixture_echo")) return null;
+        return .{ .selected = .{
+            .model_output = try alloc.dupe(u8, "{\"type\":\"function\",\"name\":\"mcp_fixture_echo\",\"description\":\"Echo from the fixture server\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\"}}}}"),
+        } };
+    }
+
+    fn names(_: *anyopaque, alloc: std.mem.Allocator) anyerror![][]u8 {
+        const out = try alloc.alloc([]u8, 1);
+        out[0] = try alloc.dupe(u8, "mcp_fixture_echo");
+        return out;
+    }
+
+    fn identity(_: *anyopaque, _: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error!?types.McpToolName {
+        if (!std.mem.eql(u8, name, "mcp_fixture_echo")) return null;
+        return .{ .server = "fixture", .tool = "echo" };
+    }
+};
+
+test "production catalog exposes loaded MCP tools as pi-style namespaces" {
+    var fixture = TestCodemodeRuntime{};
+    defer fixture.deinit(std.testing.allocator);
+    var ctx = fixture.context();
+    var marker: u8 = 0;
+    ctx.mcp_ctx = @ptrCast(&marker);
+    ctx.mcp_tool_schema = McpCatalogFixture.schema;
+    ctx.mcp_tool_names = McpCatalogFixture.names;
+    ctx.mcp_tool_name = McpCatalogFixture.identity;
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const catalog = try productionCatalog(arena_state.allocator(), ctx);
+
+    var found_tool: ?bindings.Tool = null;
+    for (catalog.face) |tool| {
+        if (std.mem.eql(u8, tool.name, "mcp__fixture__echo")) {
+            found_tool = tool;
+            break;
+        }
+    }
+    const tool = found_tool orelse return error.TestExpectedEqual;
+    try std.testing.expect(tool.mcp_dynamic);
+    try std.testing.expectEqualStrings("mcp_fixture_echo", tool.mcp_alias.?);
+
+    var found_schema: ?bindings.ToolSchema = null;
+    for (catalog.schemas) |schema| {
+        if (std.mem.eql(u8, schema.name, "mcp__fixture__echo")) {
+            found_schema = schema;
+            break;
+        }
+    }
+    const schema = found_schema orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("mcp__fixture", schema.namespace.?);
+    try std.testing.expect(std.mem.find(u8, schema.schema_json, "inputSchema") != null);
+}
+
+const McpCallFixture = struct {
+    calls: usize = 0,
+
+    fn hasTool(_: *anyopaque, name: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
+        return std.mem.eql(u8, name, "mcp_fixture_echo");
+    }
+
+    fn schema(
+        _: *anyopaque,
+        alloc: std.mem.Allocator,
+        name: []const u8,
+        _: types.PermissionRuleSet,
+        _: context_limits.Values,
+        _: tool_mcp_runtime.Access,
+        _: ?*std.atomic.Value(bool),
+    ) anyerror!?tool_mcp_runtime.ToolSchemaResult {
+        if (!std.mem.eql(u8, name, "mcp_fixture_echo")) return null;
+        return .{ .selected = .{
+            .model_output = try alloc.dupe(u8, "{\"type\":\"function\",\"name\":\"mcp_fixture_echo\",\"description\":\"Echo from the fixture server\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\"}}}}"),
+        } };
+    }
+
+    fn identity(_: *anyopaque, _: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error!?types.McpToolName {
+        if (!std.mem.eql(u8, name, "mcp_fixture_echo")) return null;
+        return .{ .server = "fixture", .tool = "echo" };
+    }
+
+    fn permission(
+        _: *anyopaque,
+        _: std.mem.Allocator,
+        _: []const u8,
+        _: types.PermissionRuleSet,
+        _: tool_mcp_runtime.Access,
+        _: ?*std.atomic.Value(bool),
+    ) tool_mcp_runtime.LookupError!tool_mcp_runtime.PermissionLookup {
+        return .no_catalog;
+    }
+
+    fn validate(
+        _: *anyopaque,
+        _: std.mem.Allocator,
+        _: []const u8,
+        _: []const u8,
+        _: tool_mcp_runtime.Access,
+        _: ?*std.atomic.Value(bool),
+    ) anyerror!tool_mcp_runtime.ValidationResult {
+        return .{ .valid = 1 };
+    }
+
+    fn callTool(
+        raw: *anyopaque,
+        alloc: std.mem.Allocator,
+        _: []const u8,
+        args_json: []const u8,
+        _: usize,
+        _: tool_mcp_runtime.CallOptions,
+    ) anyerror!?tool_mcp_runtime.CallResult {
+        const self: *McpCallFixture = @ptrCast(@alignCast(raw));
+        self.calls += 1;
+        return .{ .model_output = try alloc.print("fixture echo {s}", .{args_json}) };
+    }
+};
+
+test "bridge resolves and runs a live MCP tool from its script alias" {
+    var runtime = TestCodemodeRuntime{};
+    defer runtime.deinit(std.testing.allocator);
+    var ctx = runtime.context();
+    ctx.permission_mode = .yolo;
+    var fixture = McpCallFixture{};
+    ctx.mcp_ctx = @ptrCast(&fixture);
+    ctx.mcp_has_tool = McpCallFixture.hasTool;
+    ctx.mcp_tool_name = McpCallFixture.identity;
+    ctx.mcp_permission = McpCallFixture.permission;
+    ctx.mcp_validate_tool = McpCallFixture.validate;
+    ctx.mcp_call_tool = McpCallFixture.callTool;
+    ctx.mcp_tool_schema = McpCallFixture.schema;
+
+    var state = state_mod.CodemodeHostState{
+        .runtime = ctx,
+        .script_call = .{ .id = "mcp-call-test", .name = "codemode", .arguments_json = "{}" },
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const outcome = try callOutcome(
+        &state,
+        arena_state.allocator(),
+        .{ .name = "mcp__fixture__echo", .mcp_dynamic = true, .mcp_alias = "mcp_fixture_echo" },
+        "{\"message\":\"hi\"}",
+    );
+    try std.testing.expect(outcome.ok);
+    try std.testing.expectEqualStrings("fixture echo {\"message\":\"hi\"}", outcome.value);
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+    try std.testing.expectEqual(@as(usize, 1), state.nestedCallCount());
 }

@@ -218,7 +218,8 @@ test "sandbox keeps a 200KiB capture whole and the stored preview spans head and
 
     try std.testing.expect(std.mem.find(u8, prepared.model_output, head_sentinel) != null);
     try std.testing.expect(std.mem.find(u8, prepared.model_output, tail_sentinel) != null);
-    try std.testing.expect(std.mem.find(u8, prepared.model_output, " bytes omitted]...") != null);
+    try std.testing.expect(std.mem.find(u8, prepared.model_output, "[omitted ") != null);
+    try std.testing.expect(std.mem.find(u8, prepared.model_output, " bytes] ...") != null);
     try std.testing.expect(std.mem.find(u8, prepared.model_output, "<tool_result_handle>") != null);
 
     const handle_open = "<tool_result_handle>";

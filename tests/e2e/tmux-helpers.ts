@@ -6,7 +6,7 @@
  *
  * Requires: tmux installed and available in PATH.
  */
-import { execFileSync, execSync, spawnSync, type ExecFileSyncOptions, type SpawnSyncOptions } from "node:child_process";
+import { execFileSync, spawnSync, type ExecFileSyncOptions, type SpawnSyncOptions } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -59,6 +59,101 @@ export function terminalFixtureShell(): string {
 /// tmux.conf cannot change a test's server. It acts only when the call starts
 /// the server: a server that already runs keeps the config it loaded.
 export const TMUX_NO_CONFIG = ["-f", "/dev/null"] as const;
+
+/// On Windows the harness drives rmux, a native ConPTY multiplexer with a
+/// tmux-compatible CLI. Scoop's shim wraps the binary in a job that does not
+/// keep the daemon alive, so resolve the app binary beside the shim.
+let windowsTmuxBinary: string | null | undefined;
+function tmuxExecutable(): string {
+  if (process.platform !== "win32") return "tmux";
+  if (windowsTmuxBinary !== undefined) return windowsTmuxBinary ?? "rmux";
+  let found: string | null = null;
+  try {
+    found = Bun.which("rmux");
+  } catch {}
+  const scoop = process.env.SCOOP;
+  const candidates = [
+    process.env.FX_RMUX_BIN,
+    scoop ? join(scoop, "apps", "rmux", "current", "rmux.exe") : undefined,
+    found,
+  ].filter((path): path is string => Boolean(path));
+  const real = candidates.find((path) => !/[\\/]shims[\\/]/i.test(path) && existsSync(path));
+  windowsTmuxBinary = real ?? found ?? "rmux";
+  return windowsTmuxBinary;
+}
+
+/// An empty private config for rmux on Windows. It keeps a developer's
+/// rmux.conf out of a test's server; rmux's default shell is already pwsh7.
+let windowsTmuxConfig: string | null | undefined;
+function tmuxNoConfig(): readonly string[] {
+  if (process.platform !== "win32") return TMUX_NO_CONFIG;
+  if (windowsTmuxConfig === undefined) {
+    const path = join(tmpdir(), `fx-rmux-${process.pid}.conf`);
+    writeFileSync(path, "", { mode: 0o600 });
+    windowsTmuxConfig = path;
+    process.once("exit", () => {
+      try {
+        rmSync(path, { force: true });
+      } catch {}
+    });
+  }
+  return ["-f", windowsTmuxConfig];
+}
+
+/// On Windows, Bun's direct child spawn of rmux.exe stalls for seconds at a
+/// time; starting the same binary through cmd.exe takes ~130 ms and never
+/// stalls. Only arguments without cmd metacharacters, quotes, newlines, or
+/// non-ASCII bytes take this fast path; arbitrary text falls back to a direct
+/// spawn.
+function canUseWindowsCmdWrapper(args: readonly string[]): boolean {
+  if (process.platform !== "win32") return false;
+  for (const arg of args) {
+    if (arg.length === 0) continue;
+    if (arg.endsWith("\\")) return false;
+    for (let index = 0; index < arg.length; index += 1) {
+      const code = arg.charCodeAt(index);
+      if (code < 0x20 || code > 0x7e) return false;
+    }
+    if (/[%!"&|<>^()]/.test(arg)) return false;
+  }
+  return true;
+}
+
+function quoteWindowsCmdArg(arg: string): string {
+  if (arg.length === 0) return '""';
+  return /[ \t]/.test(arg) ? `"${arg}"` : arg;
+}
+
+type TmuxInvocation = {
+  file: string;
+  args: string[];
+  verbatim: boolean;
+};
+
+function tmuxInvocation(args: readonly string[], options: { input?: unknown } = {}): TmuxInvocation {
+  if (options.input === undefined && canUseWindowsCmdWrapper(args)) {
+    const line = `"${tmuxExecutable()}" ${args.map(quoteWindowsCmdArg).join(" ")}`;
+    return {
+      file: "cmd.exe",
+      args: ["/d", "/v:off", "/s", "/c", `"${line}"`],
+      verbatim: true,
+    };
+  }
+  return { file: tmuxExecutable(), args: [...args], verbatim: false };
+}
+
+function execTmuxFileSync(
+  args: readonly string[],
+  options: ExecFileSyncOptions & { encoding: BufferEncoding },
+): string;
+function execTmuxFileSync(args: readonly string[], options?: ExecFileSyncOptions): Buffer;
+function execTmuxFileSync(args: readonly string[], options: ExecFileSyncOptions = {}): string | Buffer {
+  const invocation = tmuxInvocation(args, options as { input?: unknown });
+  const merged = invocation.verbatim
+    ? ({ ...options, windowsVerbatimArguments: true } as ExecFileSyncOptions)
+    : options;
+  return execFileSync(invocation.file, invocation.args, merged) as string | Buffer;
+}
 
 /// The tmux server of this test process. Every tmux command a test runs names
 /// a server of the test's own with `-L`, and tmux reads `TMUX` only for a
@@ -134,20 +229,28 @@ export function tmux(args: readonly string[], options: TmuxRunOptions & { encodi
 export function tmux(args: readonly string[], options?: TmuxRunOptions): Buffer;
 export function tmux(args: readonly string[], options: TmuxRunOptions = {}): string | Buffer {
   const { server = TEST_TMUX_SERVER, ...rest } = options;
-  return execFileSync("tmux", tmuxServerArgs(args, server), rest.env ? { ...rest, env: plainEnv(rest.env) } : rest);
+  return execTmuxFileSync(
+    tmuxServerArgs(args, server),
+    rest.env ? { ...rest, env: plainEnv(rest.env) } : rest,
+  );
 }
 
 /// The exit status of tmux with `args` on `server`, or null when it did not
 /// exit, such as when tmux is missing.
 export function tmuxStatus(args: readonly string[], options: SpawnSyncOptions & { server?: string } = {}): number | null {
   const { server = TEST_TMUX_SERVER, ...rest } = options;
-  return spawnSync("tmux", tmuxServerArgs(args, server), rest.env ? { ...rest, env: plainEnv(rest.env) } : rest).status;
+  const invocation = tmuxInvocation(tmuxServerArgs(args, server));
+  const withEnv = rest.env ? { ...rest, env: plainEnv(rest.env) } : rest;
+  const merged = invocation.verbatim
+    ? ({ ...withEnv, windowsVerbatimArguments: true } as SpawnSyncOptions)
+    : withEnv;
+  return spawnSync(invocation.file, invocation.args, merged).status;
 }
 
 /// `tmux -L server args...` as an argv, for a spawn such as a client that
 /// attaches to a session.
 export function tmuxArgv(args: readonly string[], server: string = TEST_TMUX_SERVER): string[] {
-  return ["tmux", ...tmuxServerArgs(args, server)];
+  return [tmuxExecutable(), ...tmuxServerArgs(args, server)];
 }
 
 /// A word of a shell command line that the shell reads as written, such as
@@ -166,12 +269,15 @@ export function tmuxShellCommand(args: readonly (string | ShellWord)[], server: 
   const command = args[commandIndex(args)];
   if (typeof command !== "string") throw new Error("a tmux shell command needs its command as a plain word");
   const words = args.map((arg) => (typeof arg === "string" ? shellQuote(arg) : arg.shell));
-  return ["tmux", "-L", shellQuote(privateServer(server)), ...words].join(" ");
+  const executable = process.platform === "win32"
+    ? shellQuote(posixShellPath(tmuxExecutable()))
+    : "tmux";
+  return [executable, "-L", shellQuote(privateServer(server)), ...words].join(" ");
 }
 
 const TMUX_RAW_PASTE_FLAGS = (() => {
   try {
-    const version = execFileSync("tmux", ["-V"], { encoding: "utf8" })
+    const version = execTmuxFileSync(["-V"], { encoding: "utf8" })
       .trim()
       .match(/^tmux (\d+)\.(\d+)/);
     if (!version) return [] as const;
@@ -357,19 +463,27 @@ function processCommandLine(pid: number): string {
   }
 }
 
+/// A path handed to the POSIX `/bin/sh` observer. On Windows, Git Bash's sh
+/// reads drive-letter paths with forward slashes; a backslash is an escape in
+/// shell words and a Windows script path needs the MSYS form to open.
+function posixShellPath(path: string): string {
+  return process.platform === "win32" ? path.replaceAll("\\", "/") : path;
+}
+
 export function buildObservedCommand(
   command: string,
   stderrPath: string | undefined,
   exitStatusPath: string,
   cwd: string,
 ): string {
-  const childCommand = stderrPath
-    ? `/bin/sh -c ${shellQuote(`exec ${command} 2>${shellQuote(stderrPath)}`)}`
+  const shellStderrPath = stderrPath === undefined ? undefined : posixShellPath(stderrPath);
+  const childCommand = shellStderrPath
+    ? `/bin/sh -c ${shellQuote(`exec ${command} 2>${shellQuote(shellStderrPath)}`)}`
     : command;
-  const changeDirectory = `cd -- ${shellQuote(resolve(cwd))}${stderrPath ? ` 2>${shellQuote(stderrPath)}` : ""}`;
+  const changeDirectory = `cd -- ${shellQuote(posixShellPath(resolve(cwd)))}${shellStderrPath ? ` 2>${shellQuote(shellStderrPath)}` : ""}`;
   const observer = `/bin/sh -c ${shellQuote([
     `if ${changeDirectory}; then ${childCommand}; status=$?; else status=125; fi`,
-    `printf '%s\\n' \"$status\" > ${shellQuote(exitStatusPath)}`,
+    `printf '%s\\n' \"$status\" > ${shellQuote(posixShellPath(exitStatusPath))}`,
     'exit "$status"',
   ].join("; "))}`;
   return stderrPath ? `${observer} 2>/dev/null` : observer;
@@ -1118,16 +1232,6 @@ export function buildTmuxLaunchCommand(opts: {
   );
   const env = localCreditsEnv(opts.env);
   const authEnvKeys = new Set<string>(CREDENTIAL_ENV_KEYS);
-  const unsetArgs = Object.entries(env).flatMap(([key, value]) =>
-    value === undefined ? ["-u", shellQuote(key)] : []
-  );
-  // The pane keeps the TMUX and TMUX_PANE that its own server set.
-  const defaultUnsetArgs = DEFAULT_UNSET_ENV_KEYS.flatMap((key) =>
-    Object.prototype.hasOwnProperty.call(env, key) || PANE_OWN_ENV_KEYS.includes(key) ? [] : ["-u", shellQuote(key)]
-  );
-  const assignmentArgs = Object.entries(env).flatMap(([key, value]) =>
-    value === undefined || authEnvKeys.has(key) ? [] : [shellQuote(`${key}=${value}`)]
-  );
   const sessionEnvArgs = Object.entries(env).flatMap(([key, value]) =>
     value === undefined || !authEnvKeys.has(key) ? [] : ["-e", `${key}=${value}`]
   );
@@ -1136,28 +1240,78 @@ export function buildTmuxLaunchCommand(opts: {
       ? []
       : [[key, inherited[key]] as const]
   );
-  const mirroredUnsetArgs = mirroredEnv.flatMap(([key, value]) =>
-    value === undefined ? ["-u", shellQuote(key)] : []
-  );
-  const mirroredAssignmentArgs = mirroredEnv.flatMap(([key, value]) =>
-    value === undefined ? [] : [shellQuote(`${key}=${value}`)]
-  );
-  const defaultArgs = [
+  const envUnsets: string[] = [];
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined) envUnsets.push(key);
+  }
+  const mirroredSets: Array<readonly [string, string]> = [];
+  for (const [key, value] of mirroredEnv) {
+    if (value === undefined) envUnsets.push(key);
+    else mirroredSets.push([key, value]);
+  }
+  // The pane keeps the TMUX and TMUX_PANE that its own server set.
+  for (const key of DEFAULT_UNSET_ENV_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(env, key) && !PANE_OWN_ENV_KEYS.includes(key)) {
+      envUnsets.push(key);
+    }
+  }
+  const envSets: Array<readonly [string, string]> = [];
+  const defaultPairs: Array<readonly [string, string]> = [
     ["FX_DISABLE_KEYCHAIN", "1"],
     ["FX_TEST_SKIP_ONBOARDING", "1"],
     ...Object.entries(fxEnvChanges().set),
     // fx panics if it makes a network request on the input loop.
     ["FX_TEST_INPUT_LOOP_NETWORK_GUARD", "1"],
-  ].flatMap(([key, value]) =>
-    Object.prototype.hasOwnProperty.call(env, key) ? [] : [shellQuote(`${key}=${value}`)]
-  );
+  ];
+  for (const [key, value] of defaultPairs) {
+    if (!Object.prototype.hasOwnProperty.call(env, key)) envSets.push([key, value]);
+  }
+  for (const entry of mirroredSets) envSets.push(entry);
+  for (const [key, value] of Object.entries(env)) {
+    if (value !== undefined && !authEnvKeys.has(key)) envSets.push([key, value]);
+  }
+  if (process.platform === "win32") {
+    const psQuote = (value: string) => `'${value.replaceAll("'", "''")}'`;
+    const lines = [
+      "$ErrorActionPreference = 'Continue'",
+      "$status = 0",
+      "try {",
+      `  Set-Location -LiteralPath ${psQuote(opts.cwd)}`,
+      ...envUnsets.map((key) =>
+        `  Remove-Item -LiteralPath ${psQuote(`Env:${key}`)} -ErrorAction SilentlyContinue`
+      ),
+      ...envSets.map(([key, value]) =>
+        `  Set-Item -LiteralPath ${psQuote(`Env:${key}`)} -Value ${psQuote(value)}`
+      ),
+    ];
+    if (opts.startGate) {
+      lines.push(`  & ${psQuote(tmuxExecutable())} wait-for ${psQuote(opts.startGate)}`);
+      lines.push("  if ($LASTEXITCODE -ne 0) { throw 'start gate failed' }");
+    }
+    const redirect = opts.stderrPath ? ` 2> ${psQuote(opts.stderrPath)}` : "";
+    lines.push(`  & ${opts.cmd}${redirect}`);
+    lines.push("  if ($null -ne $LASTEXITCODE) { $status = $LASTEXITCODE } elseif (-not $?) { $status = 1 }");
+    lines.push("} catch {");
+    lines.push("  if ($status -eq 0) { $status = 1 }");
+    lines.push("  Write-Error $_");
+    lines.push("}");
+    lines.push(`Set-Content -LiteralPath ${psQuote(opts.exitStatusPath)} -Value $status -Encoding ascii`);
+    lines.push("exit $status");
+    // An unquoted script path keeps this command line free of double
+    // quotes, so Windows' cmd.exe fast path can launch the session;
+    // double quotes only when the path itself needs them.
+    const launchScriptPath = /[\s"]/.test(opts.launchScriptPath)
+      ? `"${opts.launchScriptPath}"`
+      : opts.launchScriptPath;
+    return {
+      sessionEnvArgs,
+      launchScript: lines.join("\n") + "\n",
+      tmuxCommand: `pwsh -NoLogo -NoProfile -ExecutionPolicy Bypass -File ${launchScriptPath}`,
+    };
+  }
   const envArgs = [
-    ...unsetArgs,
-    ...mirroredUnsetArgs,
-    ...defaultUnsetArgs,
-    ...defaultArgs,
-    ...mirroredAssignmentArgs,
-    ...assignmentArgs,
+    ...envUnsets.flatMap((key) => ["-u", shellQuote(key)]),
+    ...envSets.flatMap(([key, value]) => [shellQuote(`${key}=${value}`)]),
   ];
   const envStr = envArgs.length > 0 ? `/usr/bin/env ${envArgs.join(" ")}` : "";
   const command = envStr ? `${envStr} ${opts.cmd}` : opts.cmd;
@@ -1166,7 +1320,7 @@ export function buildTmuxLaunchCommand(opts: {
   // still run their trailing statements.
   const launchScript = opts.stderrPath ? `exec ${command}\n` : `${command}\n`;
   const observedCmd = buildObservedCommand(
-    `/bin/sh ${shellQuote(opts.launchScriptPath)}`,
+    `/bin/sh ${shellQuote(posixShellPath(opts.launchScriptPath))}`,
     opts.stderrPath,
     opts.exitStatusPath,
     opts.cwd,
@@ -1235,7 +1389,9 @@ export class TmuxSession {
     paneBackground?: string;
   }): Promise<TmuxSession> {
     const {
-      cmd = shellQuote(FX_BIN),
+      cmd = process.platform === "win32"
+        ? `'${FX_BIN.replaceAll("'", "''")}'`
+        : shellQuote(FX_BIN),
       cwd = REPO_ROOT,
       env: requestedEnv = {},
       width = 120,
@@ -1265,7 +1421,10 @@ export class TmuxSession {
       : TEST_TMUX_SERVER);
     const startGate = `${name}-start`;
     const exitStatusPath = join(tmpdir(), `${name}.exit-status`);
-    const launchScriptPath = join(tmpdir(), `${name}.launch.sh`);
+    const launchScriptPath = join(
+      tmpdir(),
+      process.platform === "win32" ? `${name}.launch.ps1` : `${name}.launch.sh`,
+    );
     rmSync(exitStatusPath, { force: true });
     rmSync(launchScriptPath, { force: true });
 
@@ -1285,12 +1444,11 @@ export class TmuxSession {
     // and so every pane, fxChildEnv's mark as `fxChildEnv=true`.
     const processEnv = plainEnv(fxChildEnv({ FX_DISABLE_KEYCHAIN: "1" }));
 
-    const tmuxPrefix = tmuxServerArgs(TMUX_NO_CONFIG, resolvedSocketName);
+    const tmuxPrefix = tmuxServerArgs(tmuxNoConfig(), resolvedSocketName);
     const setupSessionName = `${name}-setup`;
     const killSetupSession = () => {
       try {
-        execFileSync(
-          "tmux",
+        execTmuxFileSync(
           [...tmuxPrefix, "kill-session", "-t", setupSessionName],
           { ...TMUX_STOP_CALL_OPTIONS, env: processEnv },
         );
@@ -1298,8 +1456,7 @@ export class TmuxSession {
     };
     let serverHistoryLines: number | undefined;
     if (minimumHistoryLines !== undefined) {
-      execFileSync(
-        "tmux",
+      execTmuxFileSync(
         [
           ...tmuxPrefix,
           "new-session",
@@ -1311,8 +1468,7 @@ export class TmuxSession {
         { env: processEnv, stdio: "pipe" },
       );
       try {
-        const value = execFileSync(
-          "tmux",
+        const value = execTmuxFileSync(
           [
             ...tmuxPrefix,
             "show-options",
@@ -1363,29 +1519,39 @@ export class TmuxSession {
       ];
     writeFileSync(launchScriptPath, launchScript, { mode: 0o600 });
     try {
-      execFileSync(
-        "tmux",
-        [
-          ...launchPrefix,
-          "new-session",
-          "-d",
-          "-s",
-          name,
-          "-x",
-          String(width),
-          "-y",
-          String(height),
-          ...sessionEnvArgs,
-          tmuxCommand,
-          ...launchSuffix,
-        ],
-        { cwd, stdio: "pipe", env: processEnv },
-      );
+      const newSessionArgs = [
+        ...launchPrefix,
+        "new-session",
+        "-d",
+        "-s",
+        name,
+        "-x",
+        String(width),
+        "-y",
+        String(height),
+        ...sessionEnvArgs,
+        tmuxCommand,
+        ...launchSuffix,
+      ];
+      // rmux's first daemon start on Windows can exceed its own 5s socket
+      // wait under load; retry the launch when the server socket was not
+      // ready in time instead of failing the whole TUI test.
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          execTmuxFileSync(newSessionArgs, { cwd, stdio: "pipe", env: processEnv });
+          break;
+        } catch (err) {
+          const retryable = process.platform === "win32" &&
+            attempt < 3 &&
+            String(err).includes("timed out after 5s waiting for rmux server socket");
+          if (!retryable) throw err;
+          await Bun.sleep(400 * (attempt + 1));
+        }
+      }
     } catch (err) {
       if (minimumHistoryLines !== undefined) {
         try {
-          execFileSync(
-            "tmux",
+          execTmuxFileSync(
             [
               ...tmuxPrefix,
               "set-option",
@@ -1397,7 +1563,7 @@ export class TmuxSession {
           );
         } catch {}
         try {
-          execFileSync("tmux", [...tmuxPrefix, "kill-session", "-t", name], {
+          execTmuxFileSync([...tmuxPrefix, "kill-session", "-t", name], {
             ...TMUX_STOP_CALL_OPTIONS,
             env: processEnv,
           });
@@ -1425,8 +1591,7 @@ export class TmuxSession {
     try {
       for (const key of CREDENTIAL_ENV_KEYS) {
         try {
-          execFileSync(
-            "tmux",
+          execTmuxFileSync(
             [...tmuxPrefix, "set-environment", "-u", "-t", name, key],
             { env: processEnv, stdio: "pipe" },
           );
@@ -1435,13 +1600,11 @@ export class TmuxSession {
         }
       }
       if (remainOnExit) {
-        execFileSync(
-          "tmux",
+        execTmuxFileSync(
           [...tmuxPrefix, "set-option", "-w", "-t", `${name}:0`, "remain-on-exit", "on"],
           { stdio: "pipe" },
         );
-        const value = execFileSync(
-          "tmux",
+        const value = execTmuxFileSync(
           [...tmuxPrefix, "show-options", "-w", "-v", "-t", `${name}:0`, "remain-on-exit"],
           { stdio: "pipe", encoding: "utf-8" },
         ).trim();
@@ -1462,11 +1625,11 @@ export class TmuxSession {
       }
 
       if (paneBackground !== undefined) {
-        execFileSync("tmux", [...tmuxPrefix, "select-pane", "-t", `${name}:0`, "-P", `bg=${paneBackground}`], { stdio: "pipe" });
+        execTmuxFileSync([...tmuxPrefix, "select-pane", "-t", `${name}:0`, "-P", `bg=${paneBackground}`], { stdio: "pipe" });
       }
 
       if (gatedLaunch) {
-        execFileSync("tmux", [...tmuxPrefix, "wait-for", "-S", startGate], {
+        execTmuxFileSync([...tmuxPrefix, "wait-for", "-S", startGate], {
           stdio: "pipe",
         });
       }
@@ -1479,7 +1642,8 @@ export class TmuxSession {
   }
 
   async sendKeys(keys: string): Promise<void> {
-    execSync(tmuxShellCommand(["send-keys", "-t", this.name, shellWord(keys)], this.server), {
+    const keyArgs = keys.trim().split(/\s+/).filter(Boolean);
+    execTmuxFileSync(this.tmuxArgs(["send-keys", "-t", this.name, ...keyArgs]), {
       stdio: "pipe",
     });
     await sleep(100);
@@ -1506,16 +1670,14 @@ export class TmuxSession {
   }
 
   sendKeysImmediate(keys: readonly string[]): void {
-    execFileSync(
-      "tmux",
+    execTmuxFileSync(
       this.tmuxArgs(["send-keys", "-t", this.name, ...keys]),
       { stdio: "pipe" },
     );
   }
 
   sendRepeatedKeyThenImmediate(key: string, count: number, nextKey: string): void {
-    execFileSync(
-      "tmux",
+    execTmuxFileSync(
       this.tmuxArgs([
         "send-keys",
         "-N",
@@ -1534,8 +1696,7 @@ export class TmuxSession {
   }
 
   sendLiteralImmediate(text: string): void {
-    execFileSync(
-      "tmux",
+    execTmuxFileSync(
       this.tmuxArgs(["send-keys", "-t", this.name, "-l", "--", text]),
       { stdio: "pipe" },
     );
@@ -1552,12 +1713,11 @@ export class TmuxSession {
 
   async pasteText(text: string): Promise<void> {
     const buffer = `${this.name}-paste`;
-    execFileSync("tmux", this.tmuxArgs(["load-buffer", "-b", buffer, "-"]), {
+    execTmuxFileSync(this.tmuxArgs(["load-buffer", "-b", buffer, "-"]), {
       input: text,
       stdio: ["pipe", "pipe", "pipe"],
     });
-    execFileSync(
-      "tmux",
+    execTmuxFileSync(
       this.tmuxArgs(["paste-buffer", "-d", "-p", "-b", buffer, "-t", this.name]),
       { stdio: "pipe" },
     );
@@ -1565,8 +1725,7 @@ export class TmuxSession {
   }
 
   async sendLiteralText(text: string): Promise<void> {
-    execFileSync(
-      "tmux",
+    execTmuxFileSync(
       this.tmuxArgs(["send-keys", "-t", this.name, "-l", "--", text]),
       { stdio: "pipe" },
     );
@@ -1575,8 +1734,7 @@ export class TmuxSession {
 
   async sendHexBytes(hexBytes: readonly string[]): Promise<void> {
     for (let offset = 0; offset < hexBytes.length; offset += TMUX_HEX_CHUNK_BYTES) {
-      execFileSync(
-        "tmux",
+      execTmuxFileSync(
         this.tmuxArgs([
           "send-keys",
           "-t",
@@ -1605,7 +1763,7 @@ export class TmuxSession {
       ).join("\n") + "\n",
     );
     for (const [index, byte] of hexBytes.entries()) {
-      execFileSync("tmux", this.tmuxArgs(["send-keys", "-t", this.name, "-H", byte]), {
+      execTmuxFileSync(this.tmuxArgs(["send-keys", "-t", this.name, "-H", byte]), {
         stdio: "pipe",
       });
       if (index + 1 < hexBytes.length) await sleep(delayMs);
@@ -1627,8 +1785,7 @@ export class TmuxSession {
 
   async captureFullScrollback(): Promise<string> {
     try {
-      return execFileSync(
-        "tmux",
+      return execTmuxFileSync(
         this.tmuxArgs(["capture-pane", "-t", this.name, "-p", "-S", "-"]),
         {
           stdio: "pipe",
@@ -1648,8 +1805,7 @@ export class TmuxSession {
    */
   async captureFullScrollbackEscapes(): Promise<string> {
     try {
-      return execFileSync(
-        "tmux",
+      return execTmuxFileSync(
         this.tmuxArgs(["capture-pane", "-t", this.name, "-e", "-p", "-S", "-"]),
         {
           stdio: "pipe",
@@ -1668,8 +1824,7 @@ export class TmuxSession {
    */
   async paneTitle(): Promise<string> {
     try {
-      return execFileSync(
-        "tmux",
+      return execTmuxFileSync(
         this.tmuxArgs(["display-message", "-p", "-t", this.name, "#{pane_title}"]),
         {
           stdio: "pipe",
@@ -1731,8 +1886,7 @@ export class TmuxSession {
    * preserves control bytes such as BEL before tmux applies them to its grid.
    */
   startPaneOutputCapture(path: string): void {
-    execFileSync(
-      "tmux",
+    execTmuxFileSync(
       this.tmuxArgs([
         "pipe-pane",
         "-O",
@@ -1800,8 +1954,7 @@ export class TmuxSession {
   }
 
   panePid(): number {
-    const raw = execFileSync(
-      "tmux",
+    const raw = execTmuxFileSync(
       this.tmuxArgs([
         "display-message",
         "-t",
@@ -1849,8 +2002,7 @@ export class TmuxSession {
   }
 
   historyLimit(): number {
-    const raw = execFileSync(
-      "tmux",
+    const raw = execTmuxFileSync(
       this.tmuxArgs([
         "display-message",
         "-t",
@@ -1872,8 +2024,7 @@ export class TmuxSession {
     let reply: PaneStatusReply;
     try {
       reply = {
-        output: execFileSync(
-          "tmux",
+        output: execTmuxFileSync(
           this.tmuxArgs(["display-message", "-t", target, "-p", PANE_STATUS_FORMAT]),
           { stdio: "pipe", encoding: "utf-8" },
         ),
@@ -1890,8 +2041,7 @@ export class TmuxSession {
   /// `display-message` then still exits 0, with an empty `pane_id`.
   remainOnExitFormat(): string {
     const target = `${this.name}:0.0`;
-    const raw = execFileSync(
-      "tmux",
+    const raw = execTmuxFileSync(
       this.tmuxArgs(["display-message", "-t", target, "-p", "#{pane_id}|#{remain-on-exit-format}"]),
       { stdio: "pipe", encoding: "utf-8" },
     ).replace(/\n$/, "");
@@ -2169,8 +2319,7 @@ export class TmuxSession {
     let missingServerChecks = 0;
     while (Date.now() < deadline) {
       try {
-        execFileSync(
-          "tmux",
+        execTmuxFileSync(
           this.tmuxArgs(["list-sessions", "-F", "#{session_name}"]),
           TMUX_STOP_CALL_OPTIONS,
         );
@@ -2233,7 +2382,7 @@ export class TmuxSession {
   /// Closes the session's pane, as a closed terminal window does: tmux hangs
   /// up the pane's program.
   killPane(): void {
-    execFileSync("tmux", this.tmuxArgs(["kill-pane", "-t", this.name]), { stdio: "pipe" });
+    execTmuxFileSync(this.tmuxArgs(["kill-pane", "-t", this.name]), { stdio: "pipe" });
   }
 
   /// The fx process's exit status once the pane has ended, or null.
@@ -2335,7 +2484,7 @@ export function captureFailure(what: string, session: string, error: unknown): E
 
 export function tmuxAvailable(): boolean {
   try {
-    execSync("tmux -V", { stdio: "pipe" });
+    execTmuxFileSync(["-V"], { stdio: "pipe" });
     return true;
   } catch (error) {
     // CI sets this so a missing tmux fails the run instead of skipping the

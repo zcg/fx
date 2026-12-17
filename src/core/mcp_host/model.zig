@@ -221,6 +221,7 @@ pub const Catalog = struct {
         tc.mcp_call_tool = ops.callTool;
         tc.mcp_search_tools = ops.searchTools;
         tc.mcp_tool_schema = ops.toolSchema;
+        tc.mcp_tool_names = ops.toolNames;
         tc.mcp_snapshot_tool = ops.snapshotTool;
     }
 
@@ -1393,6 +1394,13 @@ fn Operations(comptime Source: type) type {
             const c = source.acquireCatalog() orelse return null;
             defer source.releaseCatalog(c);
             return c.toolSchema(alloc, name, rules, limits, access, cancel);
+        }
+
+        fn toolNames(raw: *anyopaque, alloc: Allocator) anyerror![][]u8 {
+            const source = sourceOf(raw);
+            const c = source.acquireCatalog() orelse return alloc.alloc([]u8, 0);
+            defer source.releaseCatalog(c);
+            return c.snapshotToolNames(alloc);
         }
 
         fn snapshotTool(raw: *anyopaque, alloc: Allocator, name: []const u8, known_binding: Binding, rules: types.PermissionRuleSet, limits: context_limits.Values, access: Access) anyerror!tool_mcp_runtime.DefinitionSnapshot {

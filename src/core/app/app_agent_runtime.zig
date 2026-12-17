@@ -565,7 +565,6 @@ pub fn Runtime(comptime App: type) type {
                 .gateway_models_path = if (comptime @hasField(App, "web_search_models_path")) app.web_search_models_path else "/v1/models",
                 .agent_step_limit = app.agent_step_limit,
                 .tool_registry = if (comptime @hasDecl(App, "toolRegistry")) app.toolRegistry(agent) else .{},
-                .codemode_derived_surface = true,
                 .codemode_python = if (comptime @hasDecl(App, "codemodePython"))
                     app.codemodePython()
                 else

@@ -19,12 +19,12 @@ repository, not add another ID.
 | ISSUE-20 | The bridge closes the record of a nested call whose cleanup the caller's defer cannot reach. |
 | ISSUE-23a | A timeout headline names the elapsed wall, the effective budget, its source, and the `@options` fix. |
 | ISSUE-23b | A failure body keeps the last nested output excerpt under the headline, before the partial output sections. |
-| ISSUE-28 | A nested shell run receives the script's remaining wall clock, not its own requested timeout. |
+| ISSUE-28 | A nested shell run receives min(its requested timeout, the script's remaining wall clock), sampled at the nested call's start; a request below the remaining budget keeps its requested timeout, and a stalled command cannot outlive the script deadline. |
 | ISSUE-29 | The bridge owns a result's memory across the dispatch boundary. |
 | ISSUE-33 | A deadline opens a short grace window so work already queued can settle; a promise no job can settle is a stall, not a spent budget (`host.EvalError.Stalled`). |
 | T-33c | The raised timeout range keeps the previous cap legal. |
 | C1 | The declared output-token ceiling matches the 1 MiB capture cap. |
-| C4 | The model-facing description stays within its byte budget and keeps its wording. |
+| C4 | The model-facing description stays within its byte budget and names only the contract the script actually sees. |
 
 ## Nested calls and feedback
 
@@ -34,11 +34,12 @@ repository, not add another ID.
 | ISSUE-25 | Common script mistakes get a model-visible correction line, not a bare engine error. |
 | ISSUE-31 / T-31b | A residual JSON escape in a script gets a directed hint that says to write quotes directly. |
 | ISSUE-32 | A bare string argument coerces onto the tool's single required field. |
-| ISSUE-34 | The description states the three recurring misuses up front: confirm names via searchTools, no Node.js APIs, and arguments are objects. |
+| ISSUE-34 | The description states the recurring misuses up front in compact form, and error hints name the exact correction after a failure. |
 | ISSUE-36 | The description and the `script` parameter keep one wording for the named call form and the object argument. |
-| ISSUE-39 | A nested tool result is a JSON string; reading a field on it needs `JSON.parse` first. |
-| ISSUE-43 | `searchTools` and `describeTool` are globals; the `tools.` prefix gets a hint naming the global form. |
+| ISSUE-39 | Nested tool calls return real Promises: each call runs through a per-call task that publishes its own result or error detail, so `Promise.all` genuinely overlaps concurrent-safe calls. Awaiting `tools.call`/`tools.<name>` resolves shell results to `{exit_code, output, truncated}` and other tools to text; failures reject with Error and read-the-field-without-await mistakes get a directed hint. |
+| ISSUE-43 | `searchTools`, `describeTool`, `describeNamespace`, `api`, `text`, `image`, `console`, `store`, and `load` are globals; the `tools.` prefix gets a hint naming the global form. |
 | F2 | A normal return can carry a failed status or an observed cancellation; the record keeps the real outcome, not `ok`. |
+| Discovery | `api(...)` prints compact TypeScript signatures from the tool catalog; comparable-name lookups resolve `tools.Bash`-style spellings; namespace proxies resolve `tools.mcp.fixture.echo`; live MCP tools join the script face as `mcp__server__tool` with `describeNamespace` metadata. |
 
 ## Result contracts, catalog, and store
 
@@ -49,6 +50,7 @@ repository, not add another ID.
 | F1 | The failure body places the last output excerpt where the model can read it. |
 | F4 / F5 | Retired with the catalog selector: the twelve-tool face is always whole, so there is no budget or omission notice to name. |
 | F6 | A search limit above the cap is not a shape error; it gets its own message. |
+| Image output | `image(value)` accepts a base64 data URI, `{ image_url }`, or an image block like pi; it detects PNG/JPEG/GIF/WebP, enforces the 16 MiB / 100k-item output cap, and forwards retained `ToolImage` values in the rich codemode result so image-capable models receive them. |
 
 ## Review findings without an ID
 

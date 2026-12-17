@@ -4,6 +4,7 @@ const host_mod = @import("host.zig");
 const shell = @import("shell.zig");
 const bridge = @import("bridge.zig");
 const builtin_tools = @import("../../builtins/tools.zig");
+const io_mod = @import("../../core/shared/io.zig");
 
 const Host = host_mod.Host;
 
@@ -17,10 +18,9 @@ test "codemode tool registry holds four read-only tools plus run_command" {
     try std.testing.expect(bindings.find("write_file") == null);
 }
 
-test "sandbox face locks the shipped five names and the twelve-name derived face" {
+test "sandbox face keeps the shipped five names and lists the registry-derived face" {
     const registry = builtin_tools.registry;
-    // The shipped face is what a fresh profile gets; the default-face
-    // lookups below are about that face, not the gate-open one.
+    // The shipped face is the default Host face and the narrow test face.
     const closed = bridge.sandboxFace(registry, false);
     try std.testing.expectEqual(@as(usize, 5), closed.len);
     const closed_names = [_][]const u8{ "glob_files", "grep_files", "read_file", "read_tool_result", "run_command" };
@@ -31,7 +31,8 @@ test "sandbox face locks the shipped five names and the twelve-name derived face
     try std.testing.expect(bindings.findIn(closed, "run_script") == null);
 
     // The derived face is every marked tool in registry order, then
-    // run_command, then run_script. The gate selects this face; it never
+    // run_command, then run_script; production codemode always selects it.
+    // It only decides which names a script can write down and never
     // authorizes a call, so write and edit tools appear here and are still
     // admitted per call. run_script is script-facing only: it has no
     // registry entry and canonicalizes onto the shell tool like run_command.
@@ -44,9 +45,13 @@ test "sandbox face locks the shipped five names and the twelve-name derived face
         "edit_file",
         "web_fetch",
         "web_search",
+        "monitor",
+        "install_skill",
+        "subagent",
         "ask_user_question",
         "vision",
         "read_tool_result",
+        "toolbox",
         "run_command",
         "run_script",
     };
@@ -59,7 +64,10 @@ test "sandbox face locks the shipped five names and the twelve-name derived face
     try std.testing.expectEqual(true, builtin_tools.registry.lookup("read_file").?.sandbox_reachable);
     try std.testing.expectEqual(true, builtin_tools.registry.lookup("read_tool_result").?.sandbox_reachable);
     try std.testing.expectEqual(false, builtin_tools.registry.lookup("shell").?.sandbox_reachable);
-    try std.testing.expectEqual(false, builtin_tools.registry.lookup("subagent").?.sandbox_reachable);
+    try std.testing.expectEqual(true, builtin_tools.registry.lookup("subagent").?.sandbox_reachable);
+    try std.testing.expectEqual(true, builtin_tools.registry.lookup("toolbox").?.sandbox_reachable);
+    try std.testing.expectEqual(true, builtin_tools.registry.lookup("monitor").?.sandbox_reachable);
+    try std.testing.expectEqual(true, builtin_tools.registry.lookup("install_skill").?.sandbox_reachable);
     // codemode itself is not in the builtin registry (the tool set adds it),
     // so reachability for it cannot be asserted here.
     try std.testing.expect(builtin_tools.registry.lookup("codemode") == null);
@@ -83,14 +91,16 @@ test "read_tool_result joins the shipped and derived sandbox faces" {
     const closed_run_command = faceIndexOf(closed, "run_command").?;
     try std.testing.expect(closed_read_file < closed_pos);
     try std.testing.expect(closed_pos < closed_run_command);
-    // Derived face: registry order, so read_tool_result lands after vision
-    // and before the appended script-facing names.
+    // Derived face: registry order, so read_tool_result lands before the
+    // appended script-facing names.
     const open = bridge.sandboxFace(registry, true);
     const open_pos = faceIndexOf(open, "read_tool_result").?;
     const open_vision = faceIndexOf(open, "vision").?;
+    const open_toolbox = faceIndexOf(open, "toolbox").?;
     const open_run_command = faceIndexOf(open, "run_command").?;
     try std.testing.expect(open_vision < open_pos);
-    try std.testing.expect(open_pos < open_run_command);
+    try std.testing.expect(open_pos < open_toolbox);
+    try std.testing.expect(open_toolbox < open_run_command);
 }
 
 const FakeBackend = struct {
@@ -102,6 +112,10 @@ const FakeBackend = struct {
     /// When set, the call returns error.InvalidToolArguments so tests can
     /// pin the message the host throws, with and without the detail.
     fail_invalid_args: bool = false,
+    /// When set, the call returns error.ToolFailed (or error.ToolDenied),
+    /// with arg_detail carrying the model-visible tool error text.
+    fail_tool: bool = false,
+    fail_denied: bool = false,
     arg_detail: []const u8 = "",
     request_cancel: ?*std.atomic.Value(bool) = null,
     shell_exit_code: i64 = 0,
@@ -123,6 +137,8 @@ const FakeBackend = struct {
         if (self.request_cancel) |flag| flag.store(true, .seq_cst);
         if (self.fail) return error.FakeToolFailure;
         if (self.fail_invalid_args) return error.InvalidToolArguments;
+        if (self.fail_tool) return error.ToolFailed;
+        if (self.fail_denied) return error.ToolDenied;
 
         // The bridge carries JSON text; parsing proves the script sent JSON.
         var parsed = try std.json.parseFromSlice(std.json.Value, allocator, args_json, .{});
@@ -139,6 +155,50 @@ const FakeBackend = struct {
         return self.arg_detail;
     }
 };
+
+test "codemode run_command returns a structured object to the script" {
+    var host = Host.init(std.testing.allocator, .{});
+    defer host.deinit();
+    var fake = FakeBackend{ .shell_exit_code = 2, .shell_output = "hi\n" };
+    host.setToolBackend(.{ .ctx = &fake, .call = FakeBackend.call });
+
+    var result = try host.eval(
+        \\const r = await tools.run_command({ command: "echo hi" });
+        \\typeof r + "|" + r.exit_code + "|" + r.output + "|" + r.truncated
+    );
+    defer result.deinit();
+    try std.testing.expectEqualStrings("object|2|hi\n|false", result.value);
+}
+
+test "codemode failed and denied nested calls throw the tool error text" {
+    var host = Host.init(std.testing.allocator, .{});
+    defer host.deinit();
+    var failed = FakeBackend{ .fail_tool = true, .arg_detail = "file not found" };
+    host.setToolBackend(.{
+        .ctx = &failed,
+        .call = FakeBackend.call,
+        .argument_error = FakeBackend.errorDetail,
+    });
+    var failed_result = try host.eval(
+        \\try { await tools.call("read_file", { path: "missing" }); "did not throw"; }
+        \\catch (e) { e.message; }
+    );
+    defer failed_result.deinit();
+    try std.testing.expectEqualStrings("file not found", failed_result.value);
+
+    var denied = FakeBackend{ .fail_denied = true, .arg_detail = "user denied the command" };
+    host.setToolBackend(.{
+        .ctx = &denied,
+        .call = FakeBackend.call,
+        .argument_error = FakeBackend.errorDetail,
+    });
+    var denied_result = try host.eval(
+        \\try { await tools.call("run_command", { command: "rm -rf /" }); "did not throw"; }
+        \\catch (e) { e.message; }
+    );
+    defer denied_result.deinit();
+    try std.testing.expectEqualStrings("user denied the command", denied_result.value);
+}
 
 const sample_schemas = [_]bindings.ToolSchema{
     .{ .name = "glob_files", .schema_json = "{\"type\":\"function\",\"name\":\"glob_files\",\"description\":\"match files\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"}},\"required\":[\"pattern\"]}}" },
@@ -191,7 +251,7 @@ test "codemode tools.call throws for a tool outside the whitelist" {
     host.setToolBackend(.{ .ctx = &fake, .call = FakeBackend.call });
 
     var result = try host.eval(
-        \\try { tools.call("write_file", "{}"); "did not throw"; }
+        \\try { await tools.call("write_file", "{}"); "did not throw"; }
         \\catch (e) { e.message; }
     );
     defer result.deinit();
@@ -206,7 +266,7 @@ test "codemode tools.call throws with the tool name when the backend fails" {
     host.setToolBackend(.{ .ctx = &fake, .call = FakeBackend.call });
 
     var result = try host.eval(
-        \\try { tools.call("grep_files", "{}"); "did not throw"; }
+        \\try { await tools.call("grep_files", "{}"); "did not throw"; }
         \\catch (e) { e.message; }
     );
     defer result.deinit();
@@ -313,17 +373,6 @@ test "codemode run_command bridge keeps the head and tail over the budget" {
     var marker_buf: [64]u8 = undefined;
     const marker = try std.mem.print(&marker_buf, "{} bytes omitted", .{omitted});
     try std.testing.expect(std.mem.find(u8, output, marker) != null);
-}
-
-test "codemode tools.call captures the script line of the call site" {
-    var host = Host.init(std.testing.allocator, .{});
-    defer host.deinit();
-    var fake = FakeBackend{};
-    host.setToolBackend(.{ .ctx = &fake, .call = FakeBackend.call });
-
-    var result = try host.eval("var a = 1;\ntools.call(\"read_file\", JSON.stringify({ path: \"notes.txt\" }));");
-    defer result.deinit();
-    // The call sits on the second line of the evaluated script.
 }
 
 test "codemode run_command bridge merges upstream truncation alone" {
@@ -535,7 +584,7 @@ test "tools.list and describeTool carry a tool's result shape" {
             .schema_json =
             \\{"description":"run a command","inputSchema":{"type":"object","properties":{"command":{"type":"string"}}}}
             ,
-            .result = "a JSON string: {exit_code, output, truncated}; output is the shell envelope JSON, whose output_delta holds the command text",
+            .result = "a JSON object: {exit_code, output, truncated}",
         },
         .{
             .name = "read_file",
@@ -554,7 +603,7 @@ test "tools.list and describeTool carry a tool's result shape" {
         \\var plain = listed.filter(function (entry) { return entry.name === "read_file"; })[0];
         \\var hint = "result" in described ? described.result : "";
         \\[
-        \\  hint.indexOf("output_delta") >= 0,
+        \\  hint.indexOf("exit_code") >= 0 && hint.indexOf("output_delta") < 0,
         \\  typeof listed[0].result === "string",
         \\  plain.result === undefined
         \\].join(",")
@@ -735,17 +784,100 @@ test "a tool on the face is callable and searchable" {
 // ISSUE-24 and ISSUE-25: failure feedback wording the model can act on.
 // These tests pin the exact strings; changing one means changing the pin.
 
-test "codemode top-level return explains the allowed shapes" {
+// pi's script body is an async function, so a top-level return supplies the
+// completion value like any other return.
+test "codemode top-level return supplies the completion value" {
     var host = Host.init(std.testing.allocator, .{});
     defer host.deinit();
 
-    try std.testing.expectError(error.ScriptError, host.eval("var a = 1;\nreturn a;"));
-    const message = host.lastExceptionMessage() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqualStrings(
-        "SyntaxError: return not in a function (codemode.js:2:1). " ++
-            "top-level return is not allowed; use text() or make the last expression the result",
-        message,
+    var result = try host.eval("var a = 1;\nreturn a;");
+    defer result.deinit();
+    try std.testing.expectEqualStrings("1", result.value);
+}
+
+test "codemode exit ends successfully with earlier output and store writes" {
+    var host = Host.init(std.testing.allocator, .{});
+    defer host.deinit();
+
+    var result = try host.eval(
+        \\text("before");
+        \\store("k", 1);
+        \\exit();
+        \\text("after");
     );
+    defer result.deinit();
+    try std.testing.expectEqualStrings("undefined", result.value);
+    try std.testing.expectEqualStrings("before", result.text);
+    const writes = (try host.storeWritesJson(std.testing.allocator)) orelse return error.TestUnexpectedResult;
+    defer std.testing.allocator.free(writes);
+    try std.testing.expect(std.mem.find(u8, writes, "\"set\"") != null);
+    try std.testing.expect(std.mem.find(u8, writes, "\"k\"") != null);
+}
+
+test "codemode exit stays terminal when the script catches its throw" {
+    var host = Host.init(std.testing.allocator, .{ .timeout_ms = 2000 });
+    defer host.deinit();
+
+    var result = try host.eval(
+        \\text("before");
+        \\try { exit(); } catch (e) {}
+        \\text("after");
+        \\store("late", 2);
+        \\while (true) {}
+    );
+    defer result.deinit();
+    try std.testing.expectEqualStrings("undefined", result.value);
+    try std.testing.expectEqualStrings("before", result.text);
+    try std.testing.expect((try host.storeWritesJson(std.testing.allocator)) == null);
+}
+
+test "codemode exit in a detached promise ends a script waiting forever" {
+    var host = Host.init(std.testing.allocator, .{ .timeout_ms = 2000 });
+    defer host.deinit();
+
+    var result = try host.eval(
+        \\Promise.resolve().then(function () {
+        \\    exit();
+        \\    while (true) {}
+        \\});
+        \\await new Promise(function () {});
+    );
+    defer result.deinit();
+    try std.testing.expectEqualStrings("undefined", result.value);
+    try std.testing.expectEqualStrings("", result.text);
+}
+
+test "codemode ALL_TOOLS lists full script tool entries and freezes them" {
+    var host = Host.init(std.testing.allocator, .{});
+    defer host.deinit();
+    host.setToolSchemas(&sample_schemas);
+
+    var result = try host.eval(
+        \\ALL_TOOLS.map(function (t) {
+        \\    return Object.keys(t).sort().join("+") + ":" + t.name + ":" + t.description +
+        \\        ":" + t.parameters.properties[Object.keys(t.parameters.properties)[0]].type +
+        \\        ":" + Object.isFrozen(t) + ":" + Object.isFrozen(ALL_TOOLS);
+        \\}).join("|")
+    );
+    defer result.deinit();
+    try std.testing.expectEqualStrings(
+        "description+name+parameters:glob_files:match files:string:true:true|" ++
+            "description+name+parameters:read_file:read a file:string:true:true",
+        result.value,
+    );
+}
+
+test "codemode searchTools hits carry the schema and result hint" {
+    var host = Host.init(std.testing.allocator, .{});
+    defer host.deinit();
+    host.setToolSchemas(&sample_schemas);
+
+    var result = try host.eval(
+        \\var h = searchTools("file")[0];
+        \\h.name + "|" + h.description + "|" + h.parameters.properties.path.type + "|" + typeof h.result
+    );
+    defer result.deinit();
+    try std.testing.expectEqualStrings("read_file|read a file|string|undefined", result.value);
 }
 
 test "codemode syntax errors name the failing line and column" {
@@ -788,9 +920,7 @@ test "codemode calling a missing tools method shows the call shape" {
     );
 }
 
-// ISSUE-39: a nested tool result is a JSON string; reading a field on it
-// fails with "of undefined". The directed line names JSON.parse.
-test "codemode shape trap on a nested result names JSON.parse" {
+test "codemode shape trap on an un-awaited result names await and try/catch" {
     var host = Host.init(std.testing.allocator, .{});
     defer host.deinit();
     var fake = FakeBackend{};
@@ -803,7 +933,7 @@ test "codemode shape trap on a nested result names JSON.parse" {
     const message = host.lastExceptionMessage() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings(
         "TypeError: cannot read property 'x' of undefined. " ++
-            "tool results are synchronous JSON strings, not promises; use JSON.parse(r) first",
+            "tool calls return Promises; await tools.<name>(args) before reading fields; failures reject with Error, so use try/catch",
         message,
     );
 }
@@ -823,23 +953,21 @@ test "codemode tools.searchTools misprefix names the global form" {
     );
 }
 
-// ISSUE-43: tool results are synchronous; .then on one gets the shared
-// synchronous-JSON-string line instead of the generic call-shape advice.
-test "codemode then on a nested result names the synchronous shape" {
+// ISSUE-43: tools.call returns a Promise, so .then on it reaches the resolved
+// tool result without the old synchronous-value error.
+test "codemode then on a nested result receives the resolved value" {
     var host = Host.init(std.testing.allocator, .{});
     defer host.deinit();
     var fake = FakeBackend{};
     host.setToolBackend(.{ .ctx = &fake, .call = FakeBackend.call });
 
-    try std.testing.expectError(error.ScriptError, host.eval(
-        \\tools.call("read_file", "{}").then(function(){});
-    ));
-    const message = host.lastExceptionMessage() orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqualStrings(
-        "TypeError: not a function. " ++
-            "tool results are synchronous JSON strings, not promises; use JSON.parse(r) first",
-        message,
+    var result = try host.eval(
+        \\var out = "";
+        \\await tools.call("read_file", "{}").then(function (value) { out = "then:" + value; });
+        \\out
     );
+    defer result.deinit();
+    try std.testing.expectEqualStrings("then:{\"ok\":true}", result.value);
 }
 
 // ISSUE-39 negative: an ordinary undefined read with no nested call in
@@ -879,7 +1007,7 @@ test "codemode misprefix needle off the failing line keeps the generic shape" {
 }
 
 // ISSUE-43 negative: .then on a plain string with no nested call keeps the
-// generic advice; the synchronous hint is gated on a real tool result.
+// generic advice; the Promise hint is gated on a real tool result.
 test "codemode then without a nested call keeps the generic shape" {
     var host = Host.init(std.testing.allocator, .{});
     defer host.deinit();
@@ -894,6 +1022,25 @@ test "codemode then without a nested call keeps the generic shape" {
     );
 }
 
+test "codemode then on an awaited nested result explains Promise placement" {
+    var host = Host.init(std.testing.allocator, .{});
+    defer host.deinit();
+    var fake = FakeBackend{};
+    host.setToolBackend(.{ .ctx = &fake, .call = FakeBackend.call });
+
+    try std.testing.expectError(error.ScriptError, host.eval(
+        \\var r = await tools.call("read_file", "{}");
+        \\r.then(function () {});
+    ));
+    const message = host.lastExceptionMessage() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(
+        "TypeError: not a function. " ++
+            ".then/.catch belong on the Promise returned by the tool call, before await; " ++
+            "the awaited result is not a Promise",
+        message,
+    );
+}
+
 test "codemode tools.call unknown name suggests close tool names" {
     var host = Host.init(std.testing.allocator, .{});
     defer host.deinit();
@@ -902,7 +1049,7 @@ test "codemode tools.call unknown name suggests close tool names" {
     host.setToolSchemas(&sample_schemas);
 
     var result = try host.eval(
-        \\try { tools.call("read_fil", "{}"); "did not throw"; }
+        \\try { await tools.call("read_fil", "{}"); "did not throw"; }
         \\catch (e) { e.message; }
     );
     defer result.deinit();
@@ -928,7 +1075,7 @@ test "codemode tools.call argument failure carries the field detail" {
     });
 
     var result = try host.eval(
-        \\try { tools.call("run_command", "{}"); "did not throw"; }
+        \\try { await tools.call("run_command", "{}"); "did not throw"; }
         \\catch (e) { e.message; }
     );
     defer result.deinit();
@@ -950,7 +1097,7 @@ test "codemode tools.call argument failure without detail stays plain" {
     });
 
     var result = try host.eval(
-        \\try { tools.call("run_command", "{}"); "did not throw"; }
+        \\try { await tools.call("run_command", "{}"); "did not throw"; }
         \\catch (e) { e.message; }
     );
     defer result.deinit();
@@ -964,7 +1111,7 @@ test "codemode eval reports the compile stage for unparsable scripts" {
     var host = Host.init(std.testing.allocator, .{});
     defer host.deinit();
 
-    try std.testing.expectError(error.ScriptError, host.eval("return 1;"));
+    try std.testing.expectError(error.ScriptError, host.eval("const x = ;"));
     try std.testing.expectEqual(host_mod.ErrorStage.compile, host.lastExceptionStage());
     // The next eval resets the stage: a script that runs and throws is
     // runtime, and every eval starts counted as one.
@@ -1132,4 +1279,136 @@ test "codemode store writes keep the last write per key" {
     const writes = try host.storeWritesJson(std.testing.allocator);
     defer if (writes) |w| std.testing.allocator.free(w);
     try std.testing.expectEqualStrings("{\"set\":{\"x\":2},\"delete\":[\"y\",\"z\"]}", writes.?);
+}
+
+const AsyncFakeBackend = struct {
+    mutex: std.Io.Mutex = .init,
+    active: usize = 0,
+    max_active: usize = 0,
+
+    fn call(_: ?*anyopaque, allocator: std.mem.Allocator, _: bindings.Tool, _: []const u8) anyerror![]u8 {
+        return allocator.dupe(u8, "sync");
+    }
+
+    fn outcome(
+        raw_ctx: ?*anyopaque,
+        allocator: std.mem.Allocator,
+        _: bindings.Tool,
+        args_json: []const u8,
+    ) anyerror!bindings.CallOutcome {
+        const self: *AsyncFakeBackend = @ptrCast(@alignCast(raw_ctx.?));
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        self.active += 1;
+        if (self.active > self.max_active) self.max_active = self.active;
+        self.mutex.unlock(io);
+        defer {
+            self.mutex.lockUncancelable(io);
+            self.active -= 1;
+            self.mutex.unlock(io);
+        }
+        io_mod.sleep(250 * std.time.ns_per_ms);
+        if (std.mem.find(u8, args_json, "fail") != null) {
+            return .{ .ok = false, .err = error.ToolFailed, .detail = try allocator.dupe(u8, "async boom") };
+        }
+        return .{ .ok = true, .value = try allocator.dupe(u8, args_json) };
+    }
+
+    fn concurrent(_: ?*anyopaque, _: bindings.Tool) bool {
+        return true;
+    }
+};
+
+test "codemode promise calls overlap on concurrent worker tasks" {
+    var host = Host.init(std.testing.allocator, .{ .timeout_ms = 5000 });
+    defer host.deinit();
+    var fake = AsyncFakeBackend{};
+    host.setToolBackend(.{
+        .ctx = &fake,
+        .call = AsyncFakeBackend.call,
+        .call_outcome = AsyncFakeBackend.outcome,
+        .can_run_concurrently = AsyncFakeBackend.concurrent,
+    });
+    const start = io_mod.milliTimestamp();
+    var result = try host.eval(
+        \\const results = await Promise.all([tools.read_file({id:1}), tools.read_file({id:2}), tools.read_file({id:3})]);
+        \\results.join(",");
+    );
+    defer result.deinit();
+    try std.testing.expectEqualStrings("{\"id\":1},{\"id\":2},{\"id\":3}", result.value);
+    const elapsed = io_mod.milliTimestamp() - start;
+    // Serial execution would take at least 3 * 250ms; overlap stays well under.
+    try std.testing.expect(elapsed < 650);
+    try std.testing.expect(fake.max_active >= 2);
+}
+
+test "codemode async rejections keep their per-call detail across threads" {
+    var host = Host.init(std.testing.allocator, .{ .timeout_ms = 5000 });
+    defer host.deinit();
+    var fake = AsyncFakeBackend{};
+    host.setToolBackend(.{
+        .ctx = &fake,
+        .call = AsyncFakeBackend.call,
+        .call_outcome = AsyncFakeBackend.outcome,
+        .can_run_concurrently = AsyncFakeBackend.concurrent,
+    });
+    var result = try host.eval(
+        \\const settled = await Promise.allSettled([
+        \\  tools.read_file({ ok: 1 }),
+        \\  tools.read_file({ fail: 1 }),
+        \\]);
+        \\settled[0].status + ":" + settled[0].value + ":" + settled[1].status + ":" + settled[1].reason.message;
+    );
+    defer result.deinit();
+    try std.testing.expectEqualStrings("fulfilled:{\"ok\":1}:rejected:async boom", result.value);
+}
+
+test "codemode api namespace proxy and describeNamespace cover MCP style tools" {
+    const schemas = [_]bindings.ToolSchema{
+        .{
+            .name = "mcp__fixture__echo",
+            .schema_json = "{\"description\":\"Echo a message back. Extra detail.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"message\":{\"type\":\"string\"}},\"required\":[\"message\"]}}",
+            .namespace = "mcp__fixture",
+        },
+        .{
+            .name = "read_file",
+            .schema_json = "{\"description\":\"Read a file.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}",
+        },
+    };
+    const face = [_]bindings.Tool{
+        .{ .name = "read_file" },
+        .{ .name = "mcp__fixture__echo" },
+    };
+    var host = Host.init(std.testing.allocator, .{});
+    defer host.deinit();
+    var fake = FakeBackend{};
+    host.setToolBackend(.{ .ctx = &fake, .call = FakeBackend.call });
+    host.setToolFace(&face);
+    host.setToolSchemas(&schemas);
+
+    var result = try host.eval(
+        \\const ns = describeNamespace("Fixture");
+        \\const sig = api("fixture");
+        \\const full = api("mcp__fixture__echo");
+        \\const direct = tools.mcp.fixture.echo({ message: "hi" });
+        \\const comparable = tools.MCP__Fixture__Echo({ message: "yo" });
+        \\const searched = searchTools("echo", { namespace: "fixture" });
+        \\const picked = await Promise.all([direct, comparable]);
+        \\[
+        \\  ns.name,
+        \\  ns.tools.join(","),
+        \\  sig.indexOf("mcp__fixture__echo") >= 0,
+        \\  sig.indexOf("message: string") >= 0,
+        \\  full.indexOf("Extra detail.") >= 0,
+        \\  picked[0],
+        \\  picked[1],
+        \\  searched.length,
+        \\  searched[0].name,
+        \\].join("|");
+    );
+    defer result.deinit();
+    try std.testing.expectEqualStrings(
+        "mcp__fixture|mcp__fixture__echo|true|true|true|{\"ok\":true}|{\"ok\":true}|1|mcp__fixture__echo",
+        result.value,
+    );
 }

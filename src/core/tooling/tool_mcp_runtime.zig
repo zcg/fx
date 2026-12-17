@@ -56,6 +56,9 @@ pub const CallToolFn = *const fn (*anyopaque, Allocator, []const u8, []const u8,
 pub const SearchRequest = capability_retrieval.Request;
 pub const SearchToolsFn = *const fn (*anyopaque, Allocator, SearchRequest, types.PermissionRuleSet, context_limits.Values, Access, ?*std.atomic.Value(bool)) anyerror!SearchResult;
 pub const ToolSchemaFn = *const fn (*anyopaque, Allocator, []const u8, types.PermissionRuleSet, context_limits.Values, Access, ?*std.atomic.Value(bool)) anyerror!?ToolSchemaResult;
+/// The exact exposed aliases of every tool in every loaded server list. Each
+/// name is owned by `alloc`.
+pub const ToolNamesFn = *const fn (*anyopaque, Allocator) anyerror![][]u8;
 
 pub const Progress = mcp_contract.Progress;
 pub const ProgressSink = mcp_contract.ProgressSink;

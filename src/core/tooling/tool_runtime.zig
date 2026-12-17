@@ -197,10 +197,6 @@ pub const Context = struct {
     gateway_models_path: []const u8 = "/v1/models",
     agent_step_limit: usize,
     tool_registry: tool_dispatch.Registry = .{},
-    /// Selects the codemode sandbox's script-facing tool surface: the full
-    /// registry-derived face. The reduced shipped face no longer exists, so
-    /// this is always true and remains only as a host contract field.
-    codemode_derived_surface: bool = true,
     /// Interpreter for codemode run_script python, from the profile setting
     /// codemode_python. Null keeps the bridge default python3.
     codemode_python: ?[]const u8 = null,
@@ -255,6 +251,7 @@ pub const Context = struct {
     mcp_call_tool: ?tool_mcp_runtime.CallToolFn = null,
     mcp_search_tools: ?tool_mcp_runtime.SearchToolsFn = null,
     mcp_tool_schema: ?tool_mcp_runtime.ToolSchemaFn = null,
+    mcp_tool_names: ?tool_mcp_runtime.ToolNamesFn = null,
     mcp_snapshot_tool: ?tool_mcp_runtime.SnapshotToolFn = null,
     expected_mcp_runtime_generation: ?u64 = null,
     expected_mcp_binding: ?types.McpToolBinding = null,
@@ -2054,8 +2051,8 @@ fn executeRunCommandBackend(
     };
     // The bridge's per-nested-call budget rides on the dispatch context,
     // while this backend keeps the turn's original runtime context. Copy the
-    // sampled budget across so a nested run_command dies at the script's
-    // remaining wall clock instead of its own requested timeout.
+    // sampled budget across so a nested run_command is capped by the script's
+    // remaining wall clock via min(its requested timeout, remaining).
     state.runtime.command_timeout_ms = dispatch_ctx.command_timeout_ms;
     state.runtime.command_timeout_started_ms = dispatch_ctx.command_timeout_started_ms;
     const execution = toolRunCommand(

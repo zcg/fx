@@ -100,6 +100,10 @@ test("a large text capture shows head and tail and reads the middle back", async
     'text(' + JSON.stringify(HEAD_SENTINEL) + ' + "a".repeat(' + FILL + ') + ' +
     JSON.stringify(MID_SENTINEL) + ' + "b".repeat(' + FILL + ') + ' +
     JSON.stringify(TAIL_SENTINEL) + ');\n1;';
+  // text() plus the trailing expression are two output items, so the stored
+  // body starts with the numbered text header before HEAD_SENTINEL.
+  const TEXT_ITEM_HEADER = "==> text 1/2 <==\n";
+  const midStart = TEXT_ITEM_HEADER.length + HEAD_SENTINEL.length + FILL + 1;
   let step = 0;
   let canonicalHandle = "";
   const gateway = startDynamicFakeGateway((body: string) => {
@@ -110,7 +114,8 @@ test("a large text capture shows head and tail and reads the middle back", async
         const output = toolResultOutput(body, "big-1");
         expect(output).toContain(HEAD_SENTINEL);
         expect(output).toContain(TAIL_SENTINEL);
-        expect(output).toContain(" bytes omitted]...");
+        expect(output).toContain("[omitted ");
+        expect(output).toContain(" bytes] ...");
         expect(output).toContain("<tool_result_handle>");
         expect(output).toContain("Full result is stored outside session JSON. Use read_tool_result");
         const match = output.match(
@@ -123,7 +128,7 @@ test("a large text capture shows head and tail and reads the middle back", async
         expect(output).not.toContain(MID_SENTINEL);
         return fakeGatewayToolCall("read-1", "read_tool_result", {
           handle: canonicalHandle.replace(/\.txt$/, ""),
-          start_byte: HEAD_SENTINEL.length + FILL + 1,
+          start_byte: midStart,
           byte_count: MID_SENTINEL.length + 16,
         });
       }
@@ -155,8 +160,9 @@ test("a nested codemode script reads the stored middle back through read_tool_re
     'text(' + JSON.stringify(HEAD_SENTINEL) + ' + "a".repeat(' + FILL + ') + ' +
     JSON.stringify(MID_SENTINEL) + ' + "b".repeat(' + FILL + ') + ' +
     JSON.stringify(TAIL_SENTINEL) + ');\n1;';
-  const midStart = HEAD_SENTINEL.length + FILL + 1;
   const midCount = MID_SENTINEL.length + 16;
+  const TEXT_ITEM_HEADER = "==> text 1/2 <==\n";
+  const midStart = TEXT_ITEM_HEADER.length + HEAD_SENTINEL.length + FILL + 1;
   let step = 0;
   let canonicalHandle = "";
   const gateway = startDynamicFakeGateway((body: string) => {
@@ -232,7 +238,8 @@ test("a large return value is stored and readable the same way", async () => {
         const output = toolResultOutput(body, "ret-1");
         expect(output).toContain("RETURN-HEAD|");
         expect(output).toContain("|RETURN-TAIL");
-        expect(output).toContain(" bytes omitted]...");
+        expect(output).toContain("[omitted ");
+        expect(output).toContain(" bytes] ...");
         expect(output).toContain("<tool_result_handle>");
         const match = output.match(
           /<tool_result_handle>([^<]+)<\/tool_result_handle>/,

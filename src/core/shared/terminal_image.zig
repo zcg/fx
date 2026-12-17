@@ -6,7 +6,8 @@
 //! terminals themselves are most specific about it:
 //!
 //! - Kitty's graphics protocol (`KITTY_WINDOW_ID`, or `TERM` naming a kitty
-//!   derivative). It draws a real raster image and reflows it on resize.
+//!   derivative, or ELYTerminal's own `ELY_*` variables). It draws a real
+//!   raster image and reflows it on resize.
 //! - iTerm2's `OSC 1337 File=`. WezTerm and mintty also accept it.
 //! - Sixel (`DECDMAC`-era raster), which xterm and mlterm speak.
 //! - Nothing. The caller falls back to a text badge, which is what every
@@ -14,7 +15,8 @@
 //!
 //! Detection is by environment only. There is no reliable capability query for
 //! graphics, and sending a probe to a terminal that does not understand it
-//! prints garbage into the middle of the conversation.
+//! prints garbage into the middle of the conversation; a terminal that ignores
+//! the query would also leave fx waiting before its first frame.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -36,11 +38,10 @@ pub const Protocol = enum {
 /// that supplies its own environment, such as the WebAssembly runtime, answers
 /// for itself.
 ///
-/// The environment is only a hint. A terminal can implement Kitty graphics
-/// without naming itself in `TERM` or setting `KITTY_WINDOW_ID`, which is what
-/// ELYTerminal does: it reports `TERM=xterm-256color` and marks itself with its
-/// own `ELY_*` variables instead. `probeKitty` asks the terminal directly and
-/// is what settles the question when a TTY is available.
+/// The environment is only a hint, and it is the whole answer here: tool
+/// images ask the terminal separately through the non-blocking theme monitor
+/// query (`image_protocol.zig`), while this environment choice covers the
+/// pasted-image preview.
 /// Whether a value answers `get(name)`, directly or through a pointer to the
 /// struct that declares it.
 fn hasGet(comptime T: type) bool {
@@ -113,72 +114,10 @@ fn mentionsSixel(term: []const u8) bool {
         mentions(term, "xterm-direct") or mentions(term, "yaft");
 }
 
-/// The protocol for this process, computed once.
+/// The protocol for this process.
 pub fn current() Protocol {
     if (comptime builtin.target.os.tag == .wasi) return .none;
-    if (probed) |answer| return answer;
     return detect(envLookup);
-}
-
-/// What the terminal answered when it was asked at startup. Null until a
-/// caller installs an answer.
-var probed: ?Protocol = null;
-
-/// Records what the terminal said about itself. `probeKitty` supplies the
-/// answer; a host without a TTY passes null and the environment decides.
-pub fn installProbe(answer: ?Protocol) void {
-    probed = answer;
-}
-
-/// Whether asking the terminal is worth the risk.
-///
-/// The query is an APC string, and a terminal that does not speak the protocol
-/// has no reason to recognize it: Windows Terminal drops APC silently and never
-/// answers, so the probe can only wait out its timeout while the input stream
-/// goes unread. Only a terminal that already names itself as Kitty -- or the
-/// one this was written against, which draws graphics while calling itself an
-/// xterm -- gets asked.
-pub fn probeWanted() bool {
-    if (comptime builtin.target.os.tag == .wasi) return false;
-    return detect(envLookup) == .kitty;
-}
-
-/// The query a terminal answers when it can draw Kitty graphics.
-pub const kitty_query = "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\";
-
-/// Asks the terminal whether it draws Kitty graphics, and reads its answer.
-///
-/// The environment is not enough: a terminal can implement the protocol without
-/// setting `KITTY_WINDOW_ID` or naming itself in `TERM`, which is what happened
-/// with the ELYTerminal build this was written against. The protocol's own
-/// query is the only answer that reflects what the terminal will actually do.
-///
-/// Returns `.kitty` when the terminal answers `OK`, and null when it stays
-/// silent or the handles are not a terminal. The caller keeps its environment
-/// answer as the fallback, because the probe needs a TTY.
-pub fn probeKitty(
-    zio: std.Io,
-    in_fd: std.posix.fd_t,
-    out_fd: std.posix.fd_t,
-    timeout_ms: u64,
-) ?Protocol {
-    if (comptime builtin.target.os.tag == .wasi) return null;
-
-    io_mod.writeFd(out_fd, kitty_query) catch return null;
-
-    var buffer: [256]u8 = undefined;
-    var waited_ms: u64 = 0;
-    while (waited_ms < timeout_ms) : (waited_ms += 20) {
-        std.Io.sleep(zio, .fromMilliseconds(20), .awake) catch {};
-        const read = io_mod.readFd(in_fd, &buffer) catch return null;
-        if (read == 0) continue;
-        const got = buffer[0..read];
-        // The reply is `ESC_Gi=31;OK ESC\`. `OK` alone is enough: nothing else
-        // in the stream uses that word as an answer here.
-        if (std.mem.find(u8, got, "OK") != null) return .kitty;
-        return null;
-    }
-    return null;
 }
 
 fn envLookup(name: []const u8) ?[]const u8 {
@@ -210,16 +149,19 @@ const Env = struct {
 };
 
 test "kitty wins when the window id or the terminal name says so" {
-    // `detect` takes a bare `get(name)` callable. This fixture keeps the
-    // variables in one place and answers from whichever test case filled it in,
-    // so each case reads as the environment it describes.
-    var env: Env = .{ .kitty_window = "1" };
+    // `detect` takes a bare `get(name)` callable, so this fixture keeps the
+    // variables in one place and answers from whichever case filled it in,
+    // so each case reads as the terminal it describes.
+    var env = Env{ .kitty_window = "1" };
     try std.testing.expectEqual(Protocol.kitty, detect(env));
 
     env = .{ .term = "xterm-kitty" };
     try std.testing.expectEqual(Protocol.kitty, detect(env));
 
     env = .{ .term = "xterm-ghostty" };
+    try std.testing.expectEqual(Protocol.kitty, detect(env));
+
+    env = .{ .ely_terminal = "1" };
     try std.testing.expectEqual(Protocol.kitty, detect(env));
 
     env = .{ .term_program = "iTerm.app" };

@@ -1466,7 +1466,6 @@ const AskContext = struct {
             .permission_grants = &.{},
             .permission_rules = self.permission_rules,
             .tool_registry = self.toolRegistry(),
-            .codemode_derived_surface = true,
             .codemode_python = self.codemodePython(),
             .subagent_host = self.subagent_host,
             .subagent_caller_id = self.activeSessionId(),

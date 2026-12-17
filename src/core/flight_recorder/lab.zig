@@ -189,7 +189,7 @@ pub fn openPrivateDir(io: std.Io, dir_path: []const u8) !std.Io.Dir {
     errdefer dir.close(io);
     const st = try dir.stat(io);
     if (st.permissions.toMode() & 0o777 != 0o700) {
-        try dir.setPermissions(io, io_mod.permissionsForMode(0o700));
+        try io_mod.setPermissions(dir, io_mod.permissionsForMode(0o700));
     }
     return dir;
 }
