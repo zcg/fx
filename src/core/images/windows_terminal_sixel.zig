@@ -6,7 +6,7 @@
 //! changes and 47 bands produced 27 KB of output and stalled the tab.
 //!
 //! This encoder is the opposite of a general image codec: 16 fixed colors,
-//! 96 x 48 pixels, no repeat commands, no raster attribute negotiation, and
+//! 64 x 24 pixels, no repeat commands, no raster attribute negotiation, and
 //! one color pass per six-pixel band. The result is a few kilobytes of plain
 //! `DCS q ... ST`, which the parser can walk without the slow paths. It is
 //! only used when the terminal identifies itself as Windows Terminal.
