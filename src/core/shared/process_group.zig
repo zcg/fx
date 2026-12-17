@@ -33,13 +33,15 @@
 //! save on, a start holds on the close's latch until the closer ends fx. A
 //! stop first waits for the starts that took a slot to list their child
 //! (`HeadlessClose.tla` NoStepAfterClose, ChildrenStopped). A child listed
-//! after the save is stopped at once. A child that must outlive fx, the
-//! shared MCP owner and the MCP stop helper, starts through
-//! `spawnOutliving`: it holds and is refused the same way, and is not
-//! listed. An owner's pid is kept only so that `reapOutliving` waits for it
-//! if it exits while fx lives; the stop helper's is not kept, because its
-//! owner may still signal that pid. scripts/check-process-door-boundary.sh refuses a
-//! start anywhere else.
+//! after the save is stopped at once. On Windows each listed child also owns
+//! a job object, keyed by the same slot, so the door ends the whole tree a
+//! child started; a caller that already owns its job is listed without one.
+//! A child that must outlive fx, the shared MCP owner and the MCP stop helper,
+//! starts through `spawnOutliving`: it holds and is refused the same way, and
+//! is not listed. An owner's pid is kept only so that `reapOutliving` waits for
+//! it if it exits while fx lives; the stop helper's is not kept, because its
+//! owner may still signal that pid. scripts/check-process-door-boundary.sh
+//! refuses a start anywhere else.
 //!
 //! No child gets the `fx mcp call` access that an outer fx's command gave
 //! this fx, whether it has an environment of its own or gets fx's
@@ -73,10 +75,13 @@ const child_wait = @import("child_wait.zig");
 const signal_disposition = @import("signal_disposition.zig");
 const child_env = @import("../child_env/child_env.zig");
 const process_tree = @import("../execution/process_tree.zig");
+const windows_job = @import("windows_job.zig");
 
 /// Windows has no POSIX signals and names a process by a handle, not a number.
-/// The door still lists and refuses starts there, but nothing is signalled: the
-/// job objects in `command_runner` and `mcp/io` end each tree.
+/// The door still lists and refuses starts there: a child gets a real slot and
+/// a job object keyed by that slot, so a close and a cancel end the tree. A
+/// caller that already owns the job is listed without a second one. POSIX uses
+/// process groups and signals instead (`tests/tla/process_group/ProcessGroup.tla`).
 const is_windows = builtin.target.os.tag == .windows;
 
 /// The `std.process.RunOptions` fields that fx's callers set.
@@ -203,7 +208,17 @@ pub const How = struct {
     /// The child is a terminal's launcher (`Stop.terminal`).
     terminal: bool = false,
     owner: Owner = 0,
+    /// Windows only: who owns the child's job object. `door` creates a job
+    /// with KILL_ON_JOB_CLOSE and keeps it in the side table keyed by the
+    /// slot; `caller` means the caller already created a job for this child
+    /// (the command runner's `ProcessObserver`), so the door lists it but
+    /// neither creates a second job nor terminates the caller's one. POSIX
+    /// has no job objects and ignores this field.
+    job_ownership: JobOwnership = .door,
 };
+
+/// Who owns the Windows job that contains a listed child.
+pub const JobOwnership = enum { door, caller };
 
 /// A listed child: its entry and the value the entry holds, which `release`
 /// frees only while it still holds it.
@@ -235,26 +250,71 @@ pub const SpawnError = std.process.SpawnError || error{
 /// caller reaps it as any other.
 pub fn spawn(io: std.Io, options: std.process.SpawnOptions, how: How) SpawnError!Spawned {
     input_loop_guard.noteBlockingWork(.process_spawn);
-    if (comptime is_windows) {
-        try takeStart();
-        defer endStart();
-        // Listed with a free slot: a Windows child is ended by its job, so the
-        // list only has to keep the start door honest.
-        return .{ .child = try std.process.spawn(io, options), .slot = .{ .index = 0, .value = 0 } };
-    }
     return spawnUnreported(io, options, how);
 }
 
 /// `spawn` for `run` and `runChild`, which report their own wait once.
 fn spawnUnreported(io: std.Io, options: std.process.SpawnOptions, how: How) SpawnError!Spawned {
     if (comptime is_windows) {
+        // Two callers already own the job and drive the suspend/resume
+        // themselves: the command runner's `ProcessObserver` (marked caller)
+        // and the MCP engine, which asks for a suspended start so it can put
+        // the server in its own job before any wrapper forks. A door that
+        // resumed such a child first would both double-assign it to a job and
+        // let early descendants escape the caller's job.
+        const caller_owns = how.job_ownership == .caller or options.start_suspended;
+        if (!caller_owns) return spawnWindowsListed(io, options, how);
+        // The door only lists the child under its real slot; no job is put in
+        // the side table, so no door stop terminates the caller's job.
+        var environment_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer environment_arena.deinit();
+        const filtered = try withoutInheritedBridgeNames(environment_arena.allocator(), options);
         try takeStart();
         defer endStart();
-        // Listed with a free slot: a Windows child is ended by its job, so the
-        // list only has to keep the start door honest.
-        return .{ .child = try std.process.spawn(io, options), .slot = .{ .index = 0, .value = 0 } };
+        const index = reserve() orelse {
+            debug_trace.logf("process_group", "refused kind=child reason=every list entry is taken", .{});
+            return error.TooManyChildren;
+        };
+        const child = std.process.spawn(io, filtered) catch |err| {
+            entries[index].store(0, .seq_cst);
+            return err;
+        };
+        const stop: Stop = if (how.supervisor) .supervisor else if (how.terminal) .terminal else .process;
+        const value = pack(child.id.?, stop, how.owner);
+        entries[index].store(value, .seq_cst);
+        return .{ .child = child, .slot = .{ .index = index, .value = value } };
     }
     return if (comptime can_start) spawnListed(io, options, how) else error.OperationUnsupported;
+}
+
+/// The Windows door-owned path: spawn suspended, put the child in a job while
+/// it cannot yet have started a descendant, publish the entry, then resume.
+fn spawnWindowsListed(io: std.Io, given: std.process.SpawnOptions, how: How) SpawnError!Spawned {
+    var environment_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer environment_arena.deinit();
+    var options = try withoutInheritedBridgeNames(environment_arena.allocator(), given);
+    options.start_suspended = true;
+    const stop: Stop = if (how.supervisor) .supervisor else if (how.terminal) .terminal else .process;
+    try takeStart();
+    defer endStart();
+    const index = reserve() orelse {
+        debug_trace.logf("process_group", "refused kind=child reason=every list entry is taken", .{});
+        return error.TooManyChildren;
+    };
+    if (builtin.is_test) if (test_after_slot) |hook| hook();
+    const child = std.process.spawn(io, options) catch |err| {
+        entries[index].store(0, .seq_cst);
+        return err;
+    };
+    const job = windows_job.assign(child.id.?);
+    putDoorJob(index, job);
+    const value = pack(child.id.?, stop, how.owner);
+    // Publish before resuming: a close's pass that sees the entry sees the
+    // job, and a list-check after the resume stops the tree at once.
+    entries[index].store(value, .seq_cst);
+    io_mod.resumeThread(child.thread_handle);
+    if (close_latch.isClosing() or stopBegun()) stopWindowsEntry(index, value);
+    return .{ .child = child, .slot = .{ .index = index, .value = value } };
 }
 
 /// wasm starts no process, and its word is too short to pack one.
@@ -324,7 +384,8 @@ fn startsInFlight() u32 {
 /// Ends a child's listing once its caller reaped it, or is about to, so no
 /// stop reaches the id after it is free. A second call does nothing.
 pub fn release(slot: Slot) void {
-    _ = entries[slot.index].cmpxchgStrong(slot.value, 0, .seq_cst, .seq_cst);
+    const cleared = entries[slot.index].cmpxchgStrong(slot.value, 0, .seq_cst, .seq_cst) != null;
+    if (comptime is_windows) if (cleared) clearDoorJob(slot.index);
 }
 
 /// Kills a listed child that may still run and reaps it, so no owned process
@@ -339,9 +400,12 @@ pub fn release(slot: Slot) void {
 pub fn killAndReap(child: *std.process.Child, slot: Slot, label: []const u8) void {
     if (comptime !can_start) return release(slot);
     if (comptime is_windows) {
-        // Windows has no SIGKILL to send: `Child.kill` ends the process with
-        // `TerminateProcess` and waits for it, which is the strongest stop
-        // there is, and `WaitForSingleObject` cannot be ignored.
+        // Windows has no SIGKILL to send, so the job ends the whole tree. A
+        // caller-owned job is never in the table; its caller ends it, and the
+        // direct child is killed here as a fallback either way. The listing
+        // ends before the reap, so a close's pass cannot name a freed handle.
+        stopWindowsEntry(slot.index, slot.value);
+        release(slot);
         child.kill(io_mod.getIo());
         return;
     }
@@ -673,7 +737,10 @@ pub fn runChild(gpa: std.mem.Allocator, io: std.Io, options: std.process.RunOpti
 /// closes its pipe, and a connection closes with fx. Async-signal-safe:
 /// atomic loads and kill(2).
 pub fn killLive() void {
-    if (comptime is_windows) return;
+    if (comptime is_windows) {
+        killWindowsEntries(.all);
+        return;
+    }
     for (&entries) |*entry| stopEntry(entry.load(.seq_cst));
 }
 
@@ -681,7 +748,10 @@ pub fn killLive() void {
 /// as `killLive`.
 pub fn killOwned(owner: Owner) void {
     std.debug.assert(owner != 0);
-    if (comptime is_windows) return;
+    if (comptime is_windows) {
+        killWindowsEntries(.{ .owner = owner });
+        return;
+    }
     for (&entries) |*entry| {
         const value = entry.load(.seq_cst);
         if (value != 0 and value != reserved and ownerOf(value) == owner) stopEntry(value);
@@ -694,10 +764,34 @@ pub fn killOwned(owner: Owner) void {
 /// (`tests/tla/recovery/HeadlessClose.tla` CancelScope). Signal-safe as
 /// `killLive`.
 pub fn killTurnChildren() void {
-    if (comptime is_windows) return;
+    if (comptime is_windows) {
+        killWindowsEntries(.owned);
+        return;
+    }
     for (&entries) |*entry| {
         const value = entry.load(.seq_cst);
         if (value != 0 and value != reserved and ownerOf(value) != 0) stopEntry(value);
+    }
+}
+
+/// Which door-owned entries a Windows bulk stop reaches: every one, only
+/// those of one owner, or only those a turn owns.
+const WindowsStopFilter = union(enum) {
+    all,
+    owned,
+    owner: Owner,
+};
+
+fn killWindowsEntries(filter: WindowsStopFilter) void {
+    for (&entries, 0..) |*entry, index| {
+        const value = entry.load(.seq_cst);
+        if (value == 0 or value == reserved) continue;
+        const matches = switch (filter) {
+            .all => true,
+            .owned => ownerOf(value) != 0,
+            .owner => |owner| ownerOf(value) == owner,
+        };
+        if (matches) stopWindowsEntry(index, value);
     }
 }
 
@@ -725,14 +819,23 @@ pub fn hasRoom() bool {
 /// `ProcessGroup.tla` HangupStop). Not for signal context.
 pub fn stopEvery(wait_ms: u32) usize {
     _ = door.fetchOr(door_stopping, .seq_cst);
-    if (comptime is_windows) {
-        // No signal reaches a child here, so only the terminals stop, by their
-        // own stop, and the caller never waits on a list nothing ends.
-        if (terminal_stop.load(.acquire)) |stop| stop();
-        return 0;
-    }
     var waited_ms: u32 = 0;
     while (startsInFlight() != 0 and waited_ms < wait_ms) : (waited_ms += stop_poll_ms) pause();
+    if (comptime is_windows) {
+        // Stop the door-owned jobs, then let the terminal stop its commands;
+        // the job pass leaves terminal launchers alone (StopsByKind).
+        killWindowsEntries(.all);
+        if (terminal_stop.load(.acquire)) |stop| stop();
+        while (liveCount() != 0 and waited_ms < wait_ms) : (waited_ms += stop_poll_ms) {
+            // A child's caller releases it after its reap, which the job
+            // terminate makes immediate; a run leaves after its kill.
+            pause();
+            killWindowsEntries(.all);
+        }
+        const left = liveCount();
+        debug_trace.logf("process_group", "event=close_children_stopped left={d} waited_ms={d}", .{ left, waited_ms });
+        return left;
+    }
     killLive();
     if (comptime can_start) shutConnections();
     if (terminal_stop.load(.acquire)) |stop| stop();
@@ -781,7 +884,12 @@ fn liveCount() usize {
 
 fn pause() void {
     if (comptime is_windows) {
-        io_mod.sleep(stop_poll_ms * std.time.ns_per_ms);
+        // A plain kernel wait: fx's normal exit stops from atexit, when its
+        // `std.Io` may be gone. `NtDelayExecution` is what kernel32's SleepEx
+        // uses and needs no Io; a negative 100ns interval is a relative wait
+        // that is not affected by changes to the system clock.
+        var interval: i64 = -@as(i64, stop_poll_ms) * std.time.ns_per_ms;
+        _ = std.os.windows.ntdll.NtDelayExecution(.FALSE, @ptrCast(&interval));
         return;
     }
     // A plain nanosleep: fx's normal exit stops from atexit, when its
@@ -880,13 +988,15 @@ pub fn listedCount() usize {
 /// `OwnerStop`, `OwnerEnd`). Not for signal context, since it waits.
 pub fn stopAll() void {
     _ = door.fetchOr(door_stopping, .seq_cst);
-    if (comptime is_windows) return;
-    killLive();
+    if (comptime is_windows) {
+        killWindowsEntries(.all);
+        if (terminal_stop.load(.acquire)) |stop| stop();
+    } else killLive();
     var waited_ms: u32 = 0;
     while ((in_flight.load(.seq_cst) != 0 or startsInFlight() != 0) and waited_ms < stop_wait_ms) : (waited_ms += stop_poll_ms) {
         pause();
         // A run that listed its group since the last pass.
-        killLive();
+        if (comptime is_windows) killWindowsEntries(.all) else killLive();
     }
 }
 
@@ -911,6 +1021,57 @@ const SigInt = @typeInfo(std.posix.SIG).@"enum".tag_type;
 var entries: [max_children]std.atomic.Value(Word) = @splat(.init(0));
 const max_children = 512;
 const reserved: Word = std.math.maxInt(Word);
+
+/// Windows only: the job the door created for each listed child, keyed by the
+/// same slot index as `entries`. HANDLEs are pointer-sized, so the job lives
+/// here rather than in the packed `entries` word. A caller-owned job is never
+/// stored here: the door still lists such a child but leaves its job alone.
+/// Every access is serialized by `windows_jobs_lock` (Windows has no signal
+/// handlers touching jobs), and `Job.terminate`/`Job.deinit` are idempotent.
+var windows_jobs: [max_children]windows_job.Job = @splat(windows_job.none);
+var windows_jobs_lock: std.atomic.Value(bool) = .init(false);
+
+fn lockJobs() void {
+    while (windows_jobs_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.Thread.yield() catch {};
+}
+
+fn unlockJobs() void {
+    windows_jobs_lock.store(false, .release);
+}
+
+/// Installs a door-owned job for `index` before the entry is published, so a
+/// close's pass that sees the entry always sees the job too.
+fn putDoorJob(index: usize, job: windows_job.Job) void {
+    lockJobs();
+    defer unlockJobs();
+    windows_jobs[index].deinit();
+    windows_jobs[index] = job;
+}
+
+/// Terminates the door-owned job at `index`, if any. A caller-owned job is
+/// never in the table, so it is left to its owner (StopsByKind, CancelScope).
+fn stopWindowsEntry(index: usize, value: Word) void {
+    if (index >= max_children or value == 0 or value == reserved) return;
+    // StopsByKind: a terminal's launcher and a connection are never stopped
+    // by the door's job pass. The terminal's own stop ends its command.
+    switch (stopOf(value)) {
+        .terminal, .connection => return,
+        .group, .process, .supervisor => {},
+    }
+    lockJobs();
+    defer unlockJobs();
+    windows_jobs[index].terminate();
+}
+
+/// Closes the door job at `index` without terminating a tree that already
+/// ended, and clears the slot for reuse.
+fn clearDoorJob(index: usize) void {
+    if (index >= max_children) return;
+    lockJobs();
+    defer unlockJobs();
+    windows_jobs[index].deinit();
+    windows_jobs[index] = windows_job.none;
+}
 /// Runs from before their spawn until their group is killed.
 var in_flight: std.atomic.Value(u32) = .init(0);
 /// The door's word: the starts that took their place and have not listed
@@ -1072,6 +1233,14 @@ fn killGroup(pid: std.posix.pid_t) void {
 /// child, and `kill` would send SIGTERM to a pid that may be free, so the
 /// child is only given up.
 fn stopUncollected(io: std.Io, child: *std.process.Child, slot: Slot) void {
+    if (comptime is_windows) {
+        // The job ends the whole tree while the child is still listed; then
+        // the listing ends before the direct child is reaped.
+        stopWindowsEntry(slot.index, slot.value);
+        release(slot);
+        if (child.id != null) child.kill(io);
+        return;
+    }
     killGroup(child.id.?);
     release(slot);
     if (process_tree.kernelCollectsExitedChildren()) return forget(io, child);
@@ -1720,6 +1889,15 @@ test "the time limit counts from the start of the run, not again after each read
 extern "c" fn getpgid(pid: std.posix.pid_t) std.posix.pid_t;
 
 fn sleeperOptions(pgid: ?std.posix.pid_t) std.process.SpawnOptions {
+    if (comptime is_windows) {
+        // A bounded child that stays alive until the door kills its job.
+        return .{
+            .argv = &.{ "cmd.exe", "/c", "ping -n 60 127.0.0.1 >nul" },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        };
+    }
     return .{
         .argv = &.{ "/bin/sh", "-c", "exec sleep 30" },
         .stdin = .ignore,
@@ -2028,6 +2206,56 @@ test "a full list refuses a start before it spawns" {
     defer for (filled[0..count]) |slot| release(slot);
     try std.testing.expect(!hasRoom());
     try std.testing.expectError(error.TooManyChildren, spawn(std.testing.io, sleeperOptions(0), .{}));
+}
+
+test "on Windows a spawned child is really listed and occupies a slot" {
+    if (comptime !is_windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var spawned = try spawn(io, sleeperOptions(null), .{});
+    defer {
+        release(spawned.slot);
+        spawned.child.kill(io);
+    }
+    try std.testing.expect(spawned.slot.index < capacity);
+    try std.testing.expect(spawned.slot.value != 0);
+    try std.testing.expect(isListed(spawned.child.id.?));
+    try std.testing.expectEqual(@as(usize, 1), listedCount());
+    // A door-owned job is installed before the entry was published.
+    lockJobs();
+    defer unlockJobs();
+    try std.testing.expect(windows_job.isActive(windows_jobs[spawned.slot.index]));
+}
+
+test "on Windows a full list refuses a start and hasRoom sees every slot" {
+    if (comptime !is_windows) return error.SkipZigTest;
+    var filled: [capacity]Slot = undefined;
+    const count = fillForTest(&filled);
+    defer for (filled[0..count]) |slot| release(slot);
+    try std.testing.expectEqual(capacity, count);
+    try std.testing.expect(!hasRoom());
+    try std.testing.expectError(error.TooManyChildren, spawn(std.testing.io, sleeperOptions(null), .{}));
+}
+
+test "on Windows a cancel stops only children a turn owns" {
+    if (comptime !is_windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var own = try spawn(io, sleeperOptions(null), .{});
+    defer {
+        release(own.slot);
+        own.child.kill(io);
+    }
+    var hook = try spawn(io, sleeperOptions(null), .{ .owner = 7 });
+    defer {
+        release(hook.slot);
+        hook.child.kill(io);
+    }
+    killTurnChildren();
+    // Only the owned child's job was terminated; the fx-owned one keeps its
+    // job handle (CancelScope).
+    lockJobs();
+    defer unlockJobs();
+    try std.testing.expect(windows_job.isActive(windows_jobs[own.slot.index]));
+    try std.testing.expect(!windows_job.isActive(windows_jobs[hook.slot.index]));
 }
 
 /// Replays each of pids 1 to 4 its own waitpid replies and counts its calls.

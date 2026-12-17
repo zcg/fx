@@ -1752,7 +1752,7 @@ fn executeProcessWithInput(
         .environ_map = &environment,
         .pgid = if (isolate_process_group and builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) 0 else null,
         .start_suspended = builtin.target.os.tag == .windows,
-    }, .{});
+    }, .{ .job_ownership = .caller });
     // Released at the end, after the cleanup below reaped the process.
     defer process_group.release(spawned.slot);
     var child = spawned.child;
@@ -1883,7 +1883,7 @@ fn executeProcessWithDetachedSession(
         .stderr = .pipe,
         .cwd = .{ .path = cwd },
         .environ_map = environ_map,
-    }, .{ .supervisor = true });
+    }, .{ .supervisor = true, .job_ownership = .caller });
     // Released at the end, after the cleanup below reaped the supervisor.
     defer process_group.release(spawned.slot);
     var child = spawned.child;
@@ -1975,7 +1975,7 @@ pub fn spawnDetachedSession(
         .stderr = .pipe,
         .cwd = .{ .path = cwd },
         .environ_map = environ_map,
-    }, .{ .supervisor = true });
+    }, .{ .supervisor = true, .job_ownership = .caller });
     errdefer process_group.release(spawned.slot);
     var child = spawned.child;
     debug_trace.logf("core", "detached session supervisor spawned pid={?d} elapsed_ms={d}", .{
@@ -2169,7 +2169,7 @@ fn executeProcessWithScriptUnisolated(
         .pgid = if (builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) 0 else null,
         .environ_map = environ_map,
         .start_suspended = builtin.target.os.tag == .windows,
-    }, .{});
+    }, .{ .job_ownership = .caller });
     // Released at the end, after the cleanup below reaped the process.
     defer process_group.release(spawned.slot);
     var child = spawned.child;
