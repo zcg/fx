@@ -766,6 +766,15 @@ jobs:
             target_flags: -Dtarget=x86_64-macos -Dcpu=baseline
           - platform: darwin-arm64
             target_flags: -Dtarget=aarch64-macos -Dcpu=baseline
+          # Windows builds only to prove the addon compiles with UCRT. The
+          # native core refuses createCore() there (LIBFX_UNSUPPORTED_PLATFORM)
+          # until its Unix socketpair readiness ABI is ported, so these entries
+          # do not feed the runtime SDK test jobs. They stay out of the
+          # publishable package set.
+          - platform: win32-x64
+            target_flags: -Dtarget=x86_64-windows -Dcpu=baseline
+          - platform: win32-arm64
+            target_flags: -Dtarget=aarch64-windows -Dcpu=baseline
     steps:
       - uses: actions/checkout@v4
 

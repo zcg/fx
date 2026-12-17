@@ -80,23 +80,30 @@ const ReadyNotifier = struct {
     writer: c_int,
 
     fn init() error{ReadyChannelFailed}!ReadyNotifier {
-        var pair: [2]c_int = undefined;
-        const flags = if (@import("builtin").target.os.tag == .macos) 0 else std.c.SOCK.CLOEXEC | std.c.SOCK.NONBLOCK;
-        const socket_type = std.c.SOCK.STREAM | flags;
-        if (std.c.socketpair(std.c.AF.UNIX, socket_type, 0, &pair) != 0) return error.ReadyChannelFailed;
-        errdefer for (pair) |fd| {
-            _ = std.c.close(fd);
-        };
-        // Darwin does not accept close-on-exec/nonblocking bits in socketpair's type.
-        if (flags == 0) for (pair) |fd| {
-            if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0 or
-                std.c.fcntl(fd, std.c.F.SETFL, @as(c_int, @bitCast(std.c.O{ .NONBLOCK = true }))) != 0)
-                return error.ReadyChannelFailed;
-        };
-        return .{ .reader = pair[0], .writer = pair[1] };
+        if (comptime @import("builtin").target.os.tag == .windows) {
+            // Unreachable: createCore() refuses Windows before any runtime is
+            // created. Kept so the addon compiles on Windows CI.
+            return error.ReadyChannelFailed;
+        } else {
+            var pair: [2]c_int = undefined;
+            const flags = if (@import("builtin").target.os.tag == .macos) 0 else std.c.SOCK.CLOEXEC | std.c.SOCK.NONBLOCK;
+            const socket_type = std.c.SOCK.STREAM | flags;
+            if (std.c.socketpair(std.c.AF.UNIX, socket_type, 0, &pair) != 0) return error.ReadyChannelFailed;
+            errdefer for (pair) |fd| {
+                _ = std.c.close(fd);
+            };
+            // Darwin does not accept close-on-exec/nonblocking bits in socketpair's type.
+            if (flags == 0) for (pair) |fd| {
+                if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0 or
+                    std.c.fcntl(fd, std.c.F.SETFL, @as(c_int, @bitCast(std.c.O{ .NONBLOCK = true }))) != 0)
+                    return error.ReadyChannelFailed;
+            };
+            return .{ .reader = pair[0], .writer = pair[1] };
+        }
     }
 
     fn notify(self: *ReadyNotifier) void {
+        if (comptime @import("builtin").target.os.tag == .windows) return;
         const byte: u8 = 1;
         while (true) {
             const written = std.c.send(self.writer, &byte, 1, std.c.MSG.NOSIGNAL);
@@ -115,6 +122,7 @@ const ReadyNotifier = struct {
     }
 
     fn deinit(self: *ReadyNotifier) void {
+        if (comptime @import("builtin").target.os.tag == .windows) return;
         if (self.reader) |fd| _ = std.c.close(fd);
         _ = std.c.close(self.writer);
     }
@@ -1014,6 +1022,7 @@ const CreateError = error{
     OutOfMemory,
     ThreadFailed,
     ReadyChannelFailed,
+    UnsupportedPlatform,
 };
 
 const max_provider_bytes = configured_provider.max_id_bytes;
@@ -1193,6 +1202,7 @@ fn throwCreateError(env: c.napi_env, err: CreateError) c.napi_value {
         error.OutOfMemory => throw(env, "LIBFX_NATIVE_OOM", "could not allocate native runtime"),
         error.ThreadFailed => throw(env, "LIBFX_NATIVE_THREAD", "could not start native runtime thread"),
         error.ReadyChannelFailed => throw(env, "LIBFX_NATIVE_IO", "could not create native readiness channel"),
+        error.UnsupportedPlatform => throw(env, "LIBFX_UNSUPPORTED_PLATFORM", "the libfx native addon is not supported on Windows; use the WebAssembly backend"),
     };
 }
 
@@ -1204,6 +1214,14 @@ fn finalizeRuntimeHandle(env: c.napi_env, data: ?*anyopaque, _: ?*anyopaque) cal
 }
 
 fn createCore(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
+    // The native core's readiness channel is a Unix socketpair whose reader is
+    // handed to JavaScript as a raw fd and adopted by `node:net`. UCRT has no
+    // socketpair and Node cannot adopt a Winsock SOCKET from that fd ABI on
+    // Windows, so the addon builds there only to prove it compiles. Refuse a
+    // core explicitly and let sdk/node.js select the WebAssembly backend.
+    if (comptime @import("builtin").target.os.tag == .windows) {
+        return throwCreateError(env, error.UnsupportedPlatform);
+    }
     var argv: [1]c.napi_value = undefined;
     if (!callbackArgs(env, info, &argv)) return null;
     const runtime = createRuntime(env, argv[0]) catch |err| return throwCreateError(env, err);

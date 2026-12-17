@@ -99,6 +99,14 @@ const nativePackages = {
   "darwin-x64": "@libfx/libfx-darwin-x64",
   "linux-arm64": "@libfx/libfx-linux-arm64-gnu",
   "linux-x64": "@libfx/libfx-linux-x64-gnu",
+  // Windows package names are declared so getBackendInfo() can name the exact
+  // optional dependency when the addon is absent. No Windows addon is built or
+  // published yet: the native core's Unix socketpair readiness channel cannot
+  // cross to Node's net.Socket on Windows, and createCore() throws
+  // LIBFX_UNSUPPORTED_PLATFORM there. With no package installed, discovery
+  // reports LIBFX_NATIVE_ARTIFACT_MISSING and "auto" uses WebAssembly.
+  "win32-arm64": "@libfx/libfx-win32-arm64",
+  "win32-x64": "@libfx/libfx-win32-x64",
 };
 
 // Each specifier is a literal, so Node, Turbopack, and file tracers find the
@@ -110,7 +118,7 @@ async function importNativePackage(name) {
   try {
     if (typeof __webpack_require__ === "function") {
       return await import(
-        /* webpackInclude: /[\\/]libfx-(darwin|linux)-[a-z0-9-]+[\\/]index\.js$/ */
+        /* webpackInclude: /[\\/]libfx-(darwin|linux|win32)-[a-z0-9-]+[\\/]index\.js$/ */
         `@libfx/libfx-${name.slice("@libfx/libfx-".length)}`
       );
     } else {
@@ -118,6 +126,8 @@ async function importNativePackage(name) {
       if (name === "@libfx/libfx-darwin-x64") return await import("@libfx/libfx-darwin-x64");
       if (name === "@libfx/libfx-linux-arm64-gnu") return await import("@libfx/libfx-linux-arm64-gnu");
       if (name === "@libfx/libfx-linux-x64-gnu") return await import("@libfx/libfx-linux-x64-gnu");
+      if (name === "@libfx/libfx-win32-arm64") return await import("@libfx/libfx-win32-arm64");
+      if (name === "@libfx/libfx-win32-x64") return await import("@libfx/libfx-win32-x64");
     }
   } catch (error) {
     return { error };

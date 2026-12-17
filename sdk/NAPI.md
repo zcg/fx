@@ -66,7 +66,7 @@ shared engine logic in sdk/engine.js
 - `cancelHostFetch()` aborts the host's HTTP fetch for a turn's `cancel()` and leaves the core's side of the request open. The core ends that side itself when it takes the turn's `session/cancel`, after it marks the turn cancelling and sets its cancel flags, so the turn always ends cancelled. The WebAssembly host has no such method, so there `cancel()` calls `abortHostEffects()`, which also ends the core's side.
 - `abortHostEffects()` aborts the host's HTTP fetch and the core's side of the request.
 
-Each core has one nonblocking Unix socketpair for readiness. The adapter takes ownership of the reader with `takeCoreReadyFd()` and watches it through `node:net`; Bun adopts the descriptor through `connect()`. The native writer signals when a fetch request becomes pending, output changes from empty to non-empty, semantic consumption completes, or the core exits. Wake bytes carry no state: JavaScript drains the bounded fetch and output queues to quiescence and then checks exit state. ACP output is accumulated to newline boundaries and parsed as JSON. Gateway requests are transferred to Node as a bounded JSON metadata record plus the raw request body; Node runs the configured `fetch`, streams bounded response chunks back to Zig, and owns the `AbortController`. This matches the WebAssembly host-fetch boundary and ensures the N-API core never uses the native `std.http` Gateway transport.
+Each core has one nonblocking Unix socketpair for readiness. The adapter takes ownership of the reader with `takeCoreReadyFd()` and watches it through `node:net`; Bun adopts the descriptor through `connect()`. This channel is why the addon is not usable on Windows: UCRT has no `socketpair`, and Node cannot adopt a Winsock `SOCKET` through the raw-fd ABI. The Windows build compiles only so CI can prove it builds, and `createCore()` throws `LIBFX_UNSUPPORTED_PLATFORM` there. The native writer signals when a fetch request becomes pending, output changes from empty to non-empty, semantic consumption completes, or the core exits. Wake bytes carry no state: JavaScript drains the bounded fetch and output queues to quiescence and then checks exit state. ACP output is accumulated to newline boundaries and parsed as JSON. Gateway requests are transferred to Node as a bounded JSON metadata record plus the raw request body; Node runs the configured `fetch`, streams bounded response chunks back to Zig, and owns the `AbortController`. This matches the WebAssembly host-fetch boundary and ensures the N-API core never uses the native `std.http` Gateway transport.
 
 The body pump observes the matching fetch through `coreFetchDisposition()` under one bridge lock. Separate consumption and active queries can produce a torn observation if the native worker completes between them. Explicit semantic consumption takes precedence over active or retired state and survives normal close and shutdown; HTTP EOF alone does not grant it. JavaScript stops forwarding consumed bytes and drains the remaining HTTP body within 100 ms and 64 KiB without delaying text or result delivery. Cancellation, failure, or an exceeded cleanup bound aborts the body. Runtime destruction waits for owned cleanup to settle. Older compatible addons without the disposition export retain the active-only conservative abort behavior.
 
@@ -83,7 +83,7 @@ The native kernel installs host-stream and host model-catalog providers. It does
 | Export | Purpose |
 | --- | --- |
 | `libfxApiVersion` | Checks compatibility with the JavaScript loader. Currently `4`. Low-level `createCore` backends must declare this exact version. |
-| `createCore(options)` | Allocates a runtime and readiness socketpair, then starts its ACP thread. |
+| `createCore(options)` | Allocates a runtime and readiness socketpair, then starts its ACP thread. Unsupported on Windows: throws `LIBFX_UNSUPPORTED_PLATFORM` before allocating anything; use the WebAssembly backend there. |
 | `takeCoreReadyFd(handle)` | Transfers the readiness reader descriptor to JavaScript exactly once. The caller owns its close. |
 | `writeCore(handle, buffer)` | Appends bytes to the bounded input queue. |
 | `closeCore(handle)` | Closes input and wakes a blocked ACP reader. |
@@ -292,10 +292,13 @@ Each supported tuple has one platform package:
 | `darwin-x64` | `@libfx/libfx-darwin-x64` | `darwin`, `x64` |
 | `darwin-arm64` | `@libfx/libfx-darwin-arm64` | `darwin`, `arm64` |
 
+Windows (`win32-x64`, `win32-arm64`) is reserved but not a supported native target. A Windows build of the addon compiles in CI with the UCRT, but the native core's readiness channel is a Unix socketpair whose reader crosses to JavaScript as a raw file descriptor and is adopted by `node:net`. UCRT has no `socketpair`, and Node cannot adopt a Winsock `SOCKET` from that fd ABI. `createCore()` therefore throws `LIBFX_UNSUPPORTED_PLATFORM` on Windows before any runtime is created, and `sdk/node.js` reports the native backend unavailable so `backend: "auto"` selects WebAssembly. The reserved package names (`@libfx/libfx-win32-x64` and `@libfx/libfx-win32-arm64`) are recorded in `sdk/node.js`, `sdk/scripts/package-libfx.mjs`, and `sdk/package.json`, but no Windows addon is published or installed as an optional dependency until that readiness ABI is ported. Keeping them out of the selectable set avoids advertising a native addon that cannot start.
 `package-libfx.mjs <out-dir> [libfx.<tuple>.node ...]` writes libfx to
 `<out-dir>/libfx` and each platform package beside it. A publishable set
-requires exactly one addon for each of the four tuples and rejects missing,
-duplicate, or unexpected addon names. With no addons, it packages
+requires exactly one addon for each of the four buildable tuples and rejects missing,
+duplicate, or unexpected addon names. The two Windows package names are pinned
+as optional dependencies but are not built or published, so they are absent
+from the artifact set. With no addons, it packages
 `zig-out/lib/libfx.node` as the local tuple's package. `LIBFX_VERSION` sets
 the version of every package and of libfx's optional dependencies.
 `node.cjs` is `module.exports = require("./node.js")`. Node.js 20.19 and 22.12

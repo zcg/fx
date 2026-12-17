@@ -565,14 +565,15 @@ A journal or `checkpoint` from a newer libfx fails with `FxJournalVersionError`.
 
 | Runtime | Backend |
 | --- | --- |
-| Node.js 20.19, 22.12, or newer on macOS or Linux, x64 or arm64 | Native addon. Linux needs glibc 2.34 or newer. |
+| Node.js 20.19, 22.12, or newer on macOS or Linux, x64 or arm64 | Native addon from a platform package. Linux needs glibc 2.34 or newer. |
+| Node.js on Windows x64 or arm64 | WebAssembly with JSPI. A native addon compiles in CI but is not usable: the native core's readiness channel needs a Unix socketpair and a raw file-descriptor ABI that Node cannot adopt on Windows. Some Node versions need `--experimental-wasm-jspi`. |
 | Node.js elsewhere | WebAssembly with JSPI. Some Node versions need `--experimental-wasm-jspi`. |
 | Browsers | WebAssembly with JSPI, from `libfx/browser` |
 | Bun | The same as Node.js. For WebAssembly, use Bun 1.4.2 or newer. |
 
 The default `backend: "auto"` tries the native addon first. Pass `"native"` or `"wasm"` to require one, and call `getBackendInfo()` to see what would load without creating anything.
 
-Each platform's addon is its own package, such as `@libfx/libfx-linux-x64-gnu`, and npm installs only the one for your machine as an optional dependency of libfx. When it is missing, for example because optional dependencies were omitted or the lockfile came from another platform, `getBackendInfo()` names the package and `"auto"` uses WebAssembly instead. Node.js loads the WebAssembly backend only for that fallback.
+Each platform's addon is its own package, such as `@libfx/libfx-linux-x64-gnu`, and npm installs only the one for your machine as an optional dependency of libfx. When it is missing, for example because optional dependencies were omitted or the lockfile came from another platform, `getBackendInfo()` names the package and `"auto"` uses WebAssembly instead. Node.js loads the WebAssembly backend only for that fallback. Windows package names (`@libfx/libfx-win32-x64` and `@libfx/libfx-win32-arm64`) are pinned as optional dependencies, but no Windows addon is published: `createCore()` throws `LIBFX_UNSUPPORTED_PLATFORM` there, so Windows uses WebAssembly even with `backend: "auto"`. Do not force `backend: "native"` on Windows.
 
 Next.js works in Node.js route handlers, with webpack or Turbopack, and doesn't need `serverExternalPackages`. CommonJS apps can `require("libfx")`. With TypeScript's `moduleResolution: "bundler"`, add `"node"` to `customConditions` to get the Node.js types.
 

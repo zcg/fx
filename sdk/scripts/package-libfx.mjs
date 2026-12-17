@@ -21,12 +21,21 @@ const requestedNativeAddons = process.argv.slice(3).map((path) => resolve(path))
 const defaultNativeAddon = resolve(repoRoot, "zig-out/lib/libfx.node");
 
 // One package per addon. node.js names the same packages in nativePackages.
+// win32 is listed so libfx pins its name and npm can skip the missing optional
+// dependency; no Windows addon is built or published yet (see sdk/NAPI.md), so
+// win32 is listed but not in `buildableTargets`.
 const nativeTargets = {
   "linux-x64": { name: "@libfx/libfx-linux-x64-gnu", os: "linux", cpu: "x64", libc: "glibc", label: "Linux x64 with glibc" },
   "linux-arm64": { name: "@libfx/libfx-linux-arm64-gnu", os: "linux", cpu: "arm64", libc: "glibc", label: "Linux arm64 with glibc" },
   "darwin-x64": { name: "@libfx/libfx-darwin-x64", os: "darwin", cpu: "x64", label: "macOS x64" },
   "darwin-arm64": { name: "@libfx/libfx-darwin-arm64", os: "darwin", cpu: "arm64", label: "macOS arm64" },
+  "win32-x64": { name: "@libfx/libfx-win32-x64", os: "win32", cpu: "x64", label: "Windows x64" },
+  "win32-arm64": { name: "@libfx/libfx-win32-arm64", os: "win32", cpu: "arm64", label: "Windows arm64" },
 };
+// Only these four have a published addon today; a publishable set must contain
+// one of each. Windows packages are pinned as optional dependencies but are
+// allowed to be absent from the artifact set.
+const buildableTargets = ["linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64"];
 const localPlatform = `${process.platform}-${process.arch}`;
 const nativeAddons = requestedNativeAddons.length
   ? requestedNativeAddons.map((path) => ({ path, platform: basename(path).replace(/^libfx\.(.*)\.node$/, "$1") }))
@@ -74,7 +83,7 @@ for (const { path } of nativeAddons) {
 if (requestedNativeAddons.length) {
   const names = nativeAddons.map(({ platform }) => platform);
   const duplicates = names.filter((name, index) => names.indexOf(name) !== index);
-  const missing = Object.keys(nativeTargets).filter((name) => !names.includes(name));
+  const missing = buildableTargets.filter((name) => !names.includes(name));
   const unexpected = requestedNativeAddons.filter((path, index) => !nativeTargets[names[index]]).map((path) => basename(path));
   if (duplicates.length || missing.length || unexpected.length) {
     throw new Error([

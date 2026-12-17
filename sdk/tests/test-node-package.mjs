@@ -12,14 +12,24 @@ const temp = await mkdtemp(join(tmpdir(), "libfx-node-package-"));
 const packageRoot = join(temp, "packages");
 const packageDir = join(packageRoot, "libfx");
 // The one platform package a local build produces, and the name node.js
-// imports it by.
+// imports it by. The win32 packages are reserved for a future native addon;
+// until one can be built locally, this test skips on Windows instead of
+// crashing on an undefined package name or a missing directory.
 const nativePackages = {
   "linux-x64": "@libfx/libfx-linux-x64-gnu",
   "linux-arm64": "@libfx/libfx-linux-arm64-gnu",
   "darwin-x64": "@libfx/libfx-darwin-x64",
   "darwin-arm64": "@libfx/libfx-darwin-arm64",
+  "win32-x64": "@libfx/libfx-win32-x64",
+  "win32-arm64": "@libfx/libfx-win32-arm64",
 };
-const localNativePackage = nativePackages[`${process.platform}-${process.arch}`];
+const localPlatform = `${process.platform}-${process.arch}`;
+const localNativePackage = nativePackages[localPlatform];
+if (localNativePackage === undefined || !existsSync(resolve(repoRoot, "zig-out/lib/libfx.node"))) {
+  console.log(`Node package test skipped: no local native addon for ${localPlatform}`);
+  await rm(temp, { recursive: true, force: true });
+  process.exit(0);
+}
 const localNativeDir = join(packageRoot, localNativePackage.slice("@libfx/".length));
 const consumerDir = join(temp, "consumer");
 const installedPackage = join(consumerDir, "node_modules", "libfx");
