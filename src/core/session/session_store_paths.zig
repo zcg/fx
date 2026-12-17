@@ -59,16 +59,31 @@ pub fn workspaceOverride(workspaces: std.json.ObjectMap, workspace_root: []const
     return workspaces.get(key);
 }
 
+/// Compares two normalized workspace roots for key identity. On Windows the
+/// file system is case-insensitive, so `D:\repo` and `d:\repo` name the same
+/// workspace and must map to the same override / session key. POSIX keeps
+/// bytewise comparison. This is deliberately narrower than lowercasing inside
+/// `normalizeWorkspaceRoot`: that function returns a borrowed sub-slice and is
+/// also used to hash remembered-session filenames, where changing the bytes
+/// would strand existing sessions.
+fn workspaceRootsEqual(a: []const u8, b: []const u8) bool {
+    if (comptime std.Io.Dir.path.sep == '\\') {
+        return std.ascii.eqlIgnoreCase(a, b);
+    }
+    return std.mem.eql(u8, a, b);
+}
+
 /// The key `workspaces` actually stores for `workspace_root`, or null. The
 /// exact spelling wins; otherwise the first key that normalizes to the same
 /// root does, which is how a hand-written `C:\work\` still matches a run that
-/// reports `C:\work`.
+/// reports `C:\work`. On Windows the comparison also folds ASCII case, so a
+/// profile keyed `D:\repo` matches a run that reports `d:\repo`.
 pub fn findWorkspaceKey(workspaces: std.json.ObjectMap, workspace_root: []const u8) ?[]const u8 {
     const wanted = normalizeWorkspaceRoot(workspace_root);
     if (workspaces.contains(wanted)) return wanted;
     var iterator = workspaces.iterator();
     while (iterator.next()) |entry| {
-        if (std.mem.eql(u8, normalizeWorkspaceRoot(entry.key_ptr.*), wanted)) {
+        if (workspaceRootsEqual(normalizeWorkspaceRoot(entry.key_ptr.*), wanted)) {
             return entry.key_ptr.*;
         }
     }
@@ -96,5 +111,32 @@ test "normalizeWorkspaceRoot strips both separator spellings on Windows" {
         try std.testing.expectEqualStrings("C:\\w", normalizeWorkspaceRoot("C:\\w\\"));
         try std.testing.expectEqualStrings("C:\\w", normalizeWorkspaceRoot("C:\\w///"));
         try std.testing.expectEqualStrings("C:\\", normalizeWorkspaceRoot("C:\\\\"));
+    }
+}
+
+test "workspaceRootsEqual folds case only on Windows" {
+    if (comptime std.Io.Dir.path.sep == '\\') {
+        try std.testing.expect(workspaceRootsEqual("D:\\Repo", "d:\\repo"));
+        try std.testing.expect(workspaceRootsEqual("d:\\REPO", "D:\\Repo"));
+        try std.testing.expect(!workspaceRootsEqual("D:\\Repo", "D:\\Other"));
+    } else {
+        try std.testing.expect(!workspaceRootsEqual("/Repo", "/repo"));
+        try std.testing.expect(workspaceRootsEqual("/Repo", "/Repo"));
+    }
+}
+
+test "findWorkspaceKey matches case-different roots only on Windows" {
+    const alloc = std.testing.allocator;
+    var workspaces: std.json.ObjectMap = .empty;
+    defer workspaces.deinit(alloc);
+    const stored_key = if (comptime std.Io.Dir.path.sep == '\\') "D:\\Repo" else "/Repo";
+    try workspaces.put(alloc, stored_key, .{ .object = .empty });
+
+    if (comptime std.Io.Dir.path.sep == '\\') {
+        try std.testing.expectEqualStrings(stored_key, findWorkspaceKey(workspaces, "d:\\repo").?);
+        try std.testing.expectEqualStrings(stored_key, findWorkspaceKey(workspaces, "D:\\REPO\\").?);
+    } else {
+        try std.testing.expectEqualStrings(stored_key, findWorkspaceKey(workspaces, "/Repo").?);
+        try std.testing.expect(findWorkspaceKey(workspaces, "/repo") == null);
     }
 }
