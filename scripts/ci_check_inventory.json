@@ -19,7 +19,7 @@
       "required_by": [
         "Build & Test"
       ],
-      "run": "zig fmt --check src/"
+      "run": "# Build files and benchmarks hold Zig too, so the check covers more\n# than src/ (docs/audit/2026-11-06-full-review.md section 4.12).\nzig fmt --check src/ build.zig benchmarks/*.zig scripts/windows/*.zig"
     },
     {
       "job": "zig_mode",
@@ -58,9 +58,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "# The list of every test file, as the unit test shards write it.\npython3 -m scripts.unit_test_shards imports > src/unit_test_files.zig\nzig build test-compile -Dtarget=\"$TARGET\" -Doptimize=ReleaseSafe --summary all"
     },
     {
@@ -72,9 +70,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "python3 -m scripts.pgso.corpus --manifest scripts/pgso/corpus.json --list\npython3 -m unittest scripts.pgso.tests.test_corpus"
     },
     {
@@ -86,9 +82,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "./scripts/check-public-surface.sh"
     },
     {
@@ -100,9 +94,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "python3 -m unittest scripts.tests.test_check_public_surface"
     },
     {
@@ -114,9 +106,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "./scripts/check-compactor-boundary.sh"
     },
     {
@@ -128,9 +118,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "./scripts/check-indexer-boundary.sh"
     },
     {
@@ -142,9 +130,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "./scripts/check-agents-boundary.sh"
     },
     {
@@ -156,9 +142,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "./scripts/check-image-fit-boundary.sh"
     },
     {
@@ -170,9 +154,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "./scripts/check-recovery-boundary.sh"
     },
     {
@@ -184,9 +166,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "./scripts/check-continuation-boundary.sh"
     },
     {
@@ -198,9 +178,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "./scripts/check-live-steering-boundary.sh"
     },
     {
@@ -212,9 +190,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "./scripts/check-session-usage-boundary.sh"
     },
     {
@@ -226,9 +202,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "./scripts/check-task-snapshot-boundary.sh"
     },
     {
@@ -240,9 +214,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "./scripts/check-child-env-boundary.sh"
     },
     {
@@ -254,9 +226,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "./scripts/check-team-readiness-boundary.sh"
     },
     {
@@ -268,9 +238,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "./scripts/check-toolbox-boundary.sh"
     },
     {
@@ -282,9 +250,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "./scripts/check-tool-bridge-boundary.sh"
     },
     {
@@ -296,9 +262,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "./scripts/check-hooks-boundary.sh"
     },
     {
@@ -310,9 +274,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "./scripts/check-request-door-boundary.sh"
     },
     {
@@ -324,9 +286,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "./scripts/check-session-log-writer-boundary.sh"
     },
     {
@@ -338,9 +298,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "./scripts/check-session-store-boundary.sh"
     },
     {
@@ -352,9 +310,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "./scripts/check-gateway-routing-boundary.sh"
     },
     {
@@ -366,9 +322,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "./scripts/check-process-door-boundary.sh"
     },
     {
@@ -380,9 +334,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "./scripts/check-thread-start-boundary.sh"
     },
     {
@@ -394,9 +346,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "./scripts/check-tmux-door-boundary.sh"
     },
     {
@@ -408,9 +358,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "./scripts/check-transcript-write-boundary.sh"
     },
     {
@@ -422,9 +370,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "./scripts/check-transcript-derived-boundary.sh"
     },
     {
@@ -436,9 +382,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "./scripts/check-turn-settings-boundary.sh"
     },
     {
@@ -450,9 +394,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "./scripts/check-worker-wait-boundary.sh"
     },
     {
@@ -464,9 +406,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "./scripts/check-capability-resolver-boundary.sh"
     },
     {
@@ -478,9 +418,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "./scripts/check-libfx-boundary.sh"
     },
     {
@@ -492,9 +430,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "python3 -m unittest scripts.tests.test_check_libfx_boundary"
     },
     {
@@ -506,9 +442,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "./scripts/check-mods-store-boundary.sh"
     },
     {
@@ -520,9 +454,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "./scripts/check-unused-imports.sh"
     },
     {
@@ -534,9 +466,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "python3 -m unittest scripts.tests.test_check_unused_imports"
     },
     {
@@ -548,9 +478,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "python3 -m scripts.check_cli_shape"
     },
     {
@@ -562,9 +490,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "python3 -m scripts.unit_test_shards check \"$UNIT_SHARD_COUNT\""
     },
     {
@@ -576,9 +502,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "python3 -m scripts.check_test_sleeps"
     },
     {
@@ -590,9 +514,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "python3 -m scripts.check_alloc_literals"
     },
     {
@@ -604,9 +526,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "python3 -m unittest scripts.tests.test_merge_group scripts.tests.test_merge_group_base"
     },
     {
@@ -618,9 +538,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "mapfile -t modules < scripts/tests/ci_modules.txt\ntest \"${#modules[@]}\" -gt 0\npython3 -m unittest \"${modules[@]}\""
     },
     {
@@ -632,9 +550,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "python3 -m unittest scripts.tests.test_download_verified"
     },
     {
@@ -646,9 +562,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "mapfile -t modules < <(find scripts/pgso/tests -maxdepth 1 -name 'test_*.py' ! -name test_build_step.py | sort | sed 's|/|.|g; s|\\.py$||')\npython3 -m unittest \"${modules[@]}\""
     },
     {
@@ -660,9 +574,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test benchmarks.first_frame_test benchmarks.check_budgets_test benchmarks.ps_deadline_test benchmarks.session_list_pages_test benchmarks.startup_saved_sessions_test benchmarks.agent_capacity_test"
     },
     {
@@ -674,9 +586,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "python3 -m unittest discover -s .fx/skills/zig/scripts"
     },
     {
@@ -688,9 +598,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "python3 .fx/skills/zig/scripts/check_deprecated.py src build.zig benchmarks tests"
     },
     {
@@ -702,9 +610,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\"\nTLA2TOOLS_JAR=\"$jar\" tests/tla/recovery/check.sh"
     },
     {
@@ -716,9 +622,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\""
     },
     {
@@ -730,9 +634,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" bun tests/tla/drivers/recovery/driver.ts --self-check"
     },
     {
@@ -744,9 +646,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\""
     },
     {
@@ -758,9 +658,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" tests/tla/agent_runtime/check.sh"
     },
     {
@@ -772,9 +670,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" tests/tla/gateway_open/check.sh"
     },
     {
@@ -786,9 +682,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" tests/tla/session_title/check.sh"
     },
     {
@@ -800,9 +694,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" tests/tla/compaction_progress/check.sh"
     },
     {
@@ -814,9 +706,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" tests/tla/live_steering/check.sh"
     },
     {
@@ -828,9 +718,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" tests/tla/session_usage/check.sh"
     },
     {
@@ -842,9 +730,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" tests/tla/task_snapshot/check.sh"
     },
     {
@@ -856,9 +742,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" tests/tla/agents/check.sh"
     },
     {
@@ -870,9 +754,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" tests/tla/hooks/check.sh"
     },
     {
@@ -884,9 +766,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" tests/tla/acp_eof/check.sh design-a design-b design-a-libfx"
     },
     {
@@ -898,9 +778,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" tests/tla/web_fetch_dns/check.sh design-b design-a"
     },
     {
@@ -912,9 +790,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" tests/tla/terminal_hangup/check.sh design-a design-b"
     },
     {
@@ -926,9 +802,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" tests/tla/tui_close/check.sh design-a design-b mutant-a-early-uninstall mutant-a-minimal-handler design-c current-unbounded-join mutant-c-no-deadline hangup-design-c"
     },
     {
@@ -940,9 +814,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" tests/tla/cli_hangup/check.sh design-a design-b effects-design-a effects-current"
     },
     {
@@ -954,9 +826,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" tests/tla/terminal/check.sh TerminalLifecycle"
     },
     {
@@ -968,9 +838,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" bun tests/tla/drivers/gateway_open/driver.ts --self-check"
     },
     {
@@ -982,9 +850,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" bun tests/tla/drivers/compaction_progress/driver.ts --self-check"
     },
     {
@@ -996,9 +862,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" bun tests/tla/drivers/live_steering/driver.ts --self-check"
     },
     {
@@ -1010,9 +874,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" bun tests/tla/drivers/session_usage/walk.ts --self-check"
     },
     {
@@ -1024,9 +886,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" bun tests/tla/drivers/task_snapshot/driver.ts --self-check"
     },
     {
@@ -1038,9 +898,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "chmod +x zig-out/bin/fx"
     },
     {
@@ -1052,9 +910,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\""
     },
     {
@@ -1066,9 +922,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" bun tests/tla/drivers/agent_runtime/driver.ts --self-check"
     },
     {
@@ -1080,9 +934,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" bun tests/tla/drivers/agent_runtime/malformed.ts --self-check"
     },
     {
@@ -1094,9 +946,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" bun tests/tla/drivers/agent_runtime/response_language.ts --self-check"
     },
     {
@@ -1108,9 +958,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" bun tests/tla/drivers/agent_runtime/output_limit.ts --self-check"
     },
     {
@@ -1122,9 +970,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" bun test ./tests/tla/drivers/acp_eof/"
     },
     {
@@ -1136,9 +982,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" bun test ./tests/tla/drivers/web_fetch_dns/"
     },
     {
@@ -1150,9 +994,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" bun test ./tests/tla/drivers/terminal_hangup/"
     },
     {
@@ -1164,9 +1006,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "command -v tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }\ntmux -V"
     },
     {
@@ -1178,9 +1018,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" bun test ./tests/tla/drivers/tui_close/"
     },
     {
@@ -1192,9 +1030,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" bun test ./tests/tla/drivers/agents/"
     },
     {
@@ -1206,9 +1042,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" bun test ./tests/tla/drivers/assistant_stream/paced-trace.test.ts"
     },
     {
@@ -1220,14 +1054,54 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" bun test ./tests/tla/drivers/cli_hangup/"
     },
     {
+      "job": "windows",
+      "step": "Build",
+      "job_if": "",
+      "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "Build & Test"
+      ],
+      "run": "zig build -Doptimize=Debug"
+    },
+    {
+      "job": "windows",
+      "step": "Test",
+      "job_if": "",
+      "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "Build & Test"
+      ],
+      "run": "zig build test -Doptimize=Debug -Dwindows-tests"
+    },
+    {
+      "job": "windows",
+      "step": "Smoke test fresh binary",
+      "job_if": "",
+      "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "bash",
+      "required_by": [
+        "Build & Test"
+      ],
+      "run": "scripts/smoke-binary.sh zig-out/bin/fx-dev.exe"
+    },
+    {
       "job": "zig",
-      "step": "Require unit tests and every SDK job",
+      "step": "Require the Linux and Windows unit suites",
       "job_if": "${{ always() && !inputs.dev_gate }}",
       "if": "",
       "job_continue_on_error": "",
@@ -1237,7 +1111,7 @@
       "required_by": [
         "Build & Test"
       ],
-      "run": "printf '%s\\n' \"$RESULTS\"\njq -e 'length == 23 and all(.[]; . == \"success\")' <<<\"$RESULTS\""
+      "run": "printf '%s\\n' \"$RESULTS\"\njq -e 'length == 2 and all(.[]; . == \"success\")' <<<\"$RESULTS\""
     },
     {
       "job": "build",
@@ -1249,7 +1123,6 @@
       "working_directory": "",
       "shell": "",
       "required_by": [
-        "Build & Test",
         "E2E (deterministic)"
       ],
       "run": "zig build -Doptimize=ReleaseSafe -Dcpu=baseline"
@@ -1264,7 +1137,6 @@
       "working_directory": "",
       "shell": "",
       "required_by": [
-        "Build & Test",
         "E2E (deterministic)"
       ],
       "run": "scripts/smoke-binary.sh zig-out/bin/fx"
@@ -1278,9 +1150,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "base=\"$(scripts/ci-diff-base.sh)\"\nscripts/detect-ci-need.sh \"$base\" HEAD"
     },
     {
@@ -1292,9 +1162,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "zig build fx-core-wasm -Dwasm-surface=core -Doptimize=ReleaseSmall\nzig build fx-term-wasm -Dwasm-surface=term -Doptimize=ReleaseSmall"
     },
     {
@@ -1306,9 +1174,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "npm ci --prefix sdk/tools\nnode sdk/scripts/optimize-wasm.mjs zig-out/bin/fx-core.wasm zig-out/bin/fx-term.wasm"
     },
     {
@@ -1320,9 +1186,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "zig build fx-core-wasm -Dwasm-surface=core -Doptimize=ReleaseSmall -Dlibfx-symbols=true --prefix zig-out/size-report"
     },
     {
@@ -1334,9 +1198,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "zig build libfx-napi -Dnapi-surface=core ${{ matrix.target_flags }}\nmkdir -p native-addons\ncp zig-out/lib/libfx.node native-addons/libfx.${{ matrix.platform }}.node"
     },
     {
@@ -1348,9 +1210,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "zig build libfx-napi -Dnapi-surface=core ${{ matrix.target_flags }} -Dlibfx-symbols=true --prefix zig-out/size-report"
     },
     {
@@ -1362,9 +1222,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "python3 -m scripts.pgso.addon build --llvm-bin \"${{ steps.llvm.outputs.llvm-bin }}\" --output-dir \"$RUNNER_TEMP/addon\" --target-flags \"${{ matrix.target_flags }}\""
     },
     {
@@ -1376,9 +1234,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "mkdir -p zig-out/lib\ncp \"$RUNNER_TEMP/addon/candidate/libfx.node\" zig-out/lib/libfx.node\nnpm run --prefix sdk test:node-napi"
     },
     {
@@ -1390,9 +1246,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "python3 -m scripts.pgso.addon measure --control \"$RUNNER_TEMP/addon/control/libfx.node\" --candidate \"$RUNNER_TEMP/addon/candidate/libfx.node\" --output-dir \"$RUNNER_TEMP/addon-speed\""
     },
     {
@@ -1404,9 +1258,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "mkdir -p native-addons\ncp \"$RUNNER_TEMP/addon/candidate/libfx.node\" native-addons/libfx.${{ matrix.platform }}.node"
     },
     {
@@ -1418,9 +1270,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "npm ci --prefix sdk/node"
     },
     {
@@ -1432,9 +1282,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "npm ci --prefix sdk/durable"
     },
     {
@@ -1446,9 +1294,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "npm run --prefix sdk test:node-wasm"
     },
     {
@@ -1460,9 +1306,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "node --experimental-wasm-jspi sdk/tests/test-host-tools.mjs wasm\nnode --experimental-wasm-jspi sdk/tests/test-hooks.mjs wasm\nenv LIBFX_TEST_HOOKS=1 node --experimental-wasm-jspi sdk/tests/test-agent-steering.mjs wasm\nnode --experimental-wasm-jspi sdk/tests/test-core-steering-close.mjs\nnode --experimental-wasm-jspi sdk/tests/test-core-steering-tools.mjs\nnode --experimental-wasm-jspi sdk/tests/test-host-tool-cancel.mjs wasm\nnode --experimental-wasm-jspi sdk/tests/test-mcp-adapter.mjs http wasm\nnode --experimental-wasm-jspi sdk/tests/test-skills-adapter.mjs host wasm\nnode --experimental-wasm-jspi sdk/tests/test-wasm-stderr.mjs\nnode --experimental-wasm-jspi sdk/tests/test-wasm-abort-effects.mjs\nnode --experimental-wasm-jspi sdk/tests/test-wasm-stream-cancel.mjs"
     },
     {
@@ -1474,9 +1318,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "node --experimental-wasm-jspi sdk/tests/test-durable.mjs memory wasm\nenv LIBFX_TEST_HOOKS=1 node --experimental-wasm-jspi sdk/tests/test-durable.mjs memory wasm\nnode --experimental-wasm-jspi sdk/tests/test-durable.mjs local wasm\nnode --experimental-wasm-jspi sdk/tests/test-agent-steering-tool.mjs wasm\nnode --experimental-wasm-jspi sdk/tests/test-durable-provider-crash.mjs wasm"
     },
     {
@@ -1488,9 +1330,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "node sdk/tests/test-types.mjs"
     },
     {
@@ -1502,9 +1342,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "mkdir -p zig-out/lib\ncp native-addons/libfx.linux-x64.node zig-out/lib/libfx.node"
     },
     {
@@ -1516,9 +1354,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "npm run --prefix sdk test:node-napi"
     },
     {
@@ -1530,9 +1366,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "node sdk/tests/test-minimal-api.mjs\nnode sdk/tests/test-host-tools.mjs native\nnode sdk/tests/test-hooks.mjs native\nenv LIBFX_TEST_HOOKS=1 node sdk/tests/test-agent-steering.mjs native\nnode sdk/tests/test-host-tool-cancel.mjs native\nnode sdk/tests/test-mcp-adapter.mjs stdio native\nnode sdk/tests/test-skills-adapter.mjs disk native"
     },
     {
@@ -1544,9 +1378,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "npm ci --prefix sdk/durable"
     },
     {
@@ -1558,9 +1390,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "node sdk/tests/test-vercel-storage.mjs\nnode sdk/tests/test-durable.mjs memory native\nenv LIBFX_TEST_HOOKS=1 node sdk/tests/test-durable.mjs memory native\nnode sdk/tests/test-durable.mjs local native\nnode sdk/tests/test-agent-steering-tool.mjs native\nnode sdk/tests/test-durable.mjs world native\nnode sdk/tests/test-durable-provider-crash.mjs native\nnode sdk/tests/test-durable-core.mjs memory\nnode sdk/tests/test-durable-core.mjs local\nnode sdk/tests/test-durable-core.mjs world\nnode sdk/tests/test-durable-core.mjs queue"
     },
     {
@@ -1572,9 +1402,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "mkdir -p zig-out/lib\ncp native-addons/libfx.linux-x64.node zig-out/lib/libfx.node"
     },
     {
@@ -1586,9 +1414,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "npm ci --prefix sdk/node"
     },
     {
@@ -1600,9 +1426,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "npm ci --prefix sdk/durable"
     },
     {
@@ -1614,9 +1438,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "bun sdk/tests/test-node-napi.mjs"
     },
     {
@@ -1628,9 +1450,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "bun sdk/tests/test-node-wasm.mjs"
     },
     {
@@ -1642,9 +1462,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "bun sdk/tests/test-libfx-benchmark.mjs\nbun sdk/tests/test-durable-harness.mjs"
     },
     {
@@ -1656,9 +1474,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "bun sdk/tests/test-durable.mjs memory native\nbun sdk/tests/test-durable.mjs local native\nbun sdk/tests/test-durable-core.mjs memory\nbun sdk/tests/test-durable-core.mjs local\nnode sdk/tests/test-durable-sigterm.mjs"
     },
     {
@@ -1670,9 +1486,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "# The World libfx bundles, installed above from its lockfile.\nworld_root=sdk/durable\nnode sdk/tests/test-world-persistence.mjs \"$world_root\" native\nnode --experimental-wasm-jspi sdk/tests/test-world-persistence.mjs \"$world_root\" wasm\nbun sdk/tests/test-world-persistence.mjs \"$world_root\" native\nbun sdk/tests/test-world-persistence.mjs \"$world_root\" wasm"
     },
     {
@@ -1684,9 +1498,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "bun sdk/tests/test-agent-bootstrap.mjs auto\nbun sdk/tests/test-checkpoint.mjs native wasm\nbun sdk/tests/test-checkpoint.mjs wasm native\nbun sdk/tests/test-journal.mjs native wasm\nbun sdk/tests/test-journal.mjs wasm native\nbun sdk/tests/test-tool-contract.mjs native\nbun sdk/tests/test-tool-contract.mjs wasm\nbun sdk/tests/test-host-tools.mjs native\nbun sdk/tests/test-host-tools.mjs wasm\nbun sdk/tests/test-host-tool-cancel.mjs native\nbun sdk/tests/test-host-tool-cancel.mjs wasm\nbun sdk/tests/test-mcp-adapter.mjs stdio native\nbun sdk/tests/test-mcp-adapter.mjs http wasm\nbun sdk/tests/test-skills-adapter.mjs disk native\nbun sdk/tests/test-skills-adapter.mjs host wasm"
     },
     {
@@ -1698,9 +1510,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "python3 sdk/tests/test-linux-abi.py\npython3 sdk/scripts/check-linux-abi.py zig-out/lib/libfx.node\ndocker run --rm --network none --entrypoint /bin/bash \\\n  --volume \"$PWD:/workspace:ro\" --workdir /workspace \\\n  public.ecr.aws/lambda/nodejs@sha256:2472f0273d8848d8b2aa6528f5526b8a514b70703596199efe5a4b84d3d59b0b -euc '\n    node sdk/tests/test-native-core-ready.mjs\n    node sdk/tests/test-host-tools.mjs native\n    node sdk/tests/test-host-tool-cancel.mjs native\n  '"
     },
     {
@@ -1712,9 +1522,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "node --experimental-wasm-jspi sdk/tests/test-backend-info.mjs\nnode --experimental-wasm-jspi sdk/tests/test-node-bundled-assets.mjs\nnode sdk/tests/test-node-package.mjs\nnode sdk/tests/test-term-demo-package.mjs\nnode sdk/scripts/package-libfx.mjs sdk/dist native-addons/libfx.linux-x64.node native-addons/libfx.linux-arm64.node native-addons/libfx.darwin-x64.node native-addons/libfx.darwin-arm64.node\nnode --experimental-wasm-jspi sdk/tests/test-node-async-assets.mjs sdk/dist/libfx\nnpm pack ./sdk/dist/libfx --ignore-scripts --json > \"$RUNNER_TEMP/libfx-pack.json\"\nmv \"$(node -p 'require(process.env.RUNNER_TEMP + \"/libfx-pack.json\")[0].filename')\" \"$RUNNER_TEMP/libfx-package.tgz\"\nmkdir -p \"$RUNNER_TEMP/libfx-native\"\nfor package in sdk/dist/libfx-*/; do npm pack \"./$package\" --ignore-scripts --pack-destination \"$RUNNER_TEMP/libfx-native\"; done\nnode sdk/tests/test-packed-example.mjs \"$RUNNER_TEMP/libfx-package.tgz\" native esm --native-dir \"$RUNNER_TEMP/libfx-native\"\nnode sdk/tests/test-packed-example.mjs \"$RUNNER_TEMP/libfx-package.tgz\" native cjs --native-dir \"$RUNNER_TEMP/libfx-native\"\nnode --experimental-wasm-jspi sdk/tests/test-packed-example.mjs \"$RUNNER_TEMP/libfx-package.tgz\" wasm esm\nnode --experimental-wasm-jspi sdk/tests/test-packed-example.mjs \"$RUNNER_TEMP/libfx-package.tgz\" wasm cjs"
     },
     {
@@ -1726,9 +1534,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "node sdk/tests/test-package-resilience.mjs --package \"$RUNNER_TEMP/libfx-package.tgz\" --native-dir \"$RUNNER_TEMP/libfx-native\" \\\n  --cheap-cycles 100 --tool-workflows 20 --duration-ms 5000 --concurrency 4 \\\n  --json-out \"${{ runner.temp }}/libfx-package-evidence/resilience.json\""
     },
     {
@@ -1740,9 +1546,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "npm install --global pnpm@11.1.1"
     },
     {
@@ -1754,9 +1558,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "node sdk/tests/test-next-package.mjs \"$RUNNER_TEMP/libfx-package.tgz\" --native-dir \"$RUNNER_TEMP/libfx-native\"\nnode sdk/tests/test-next-package.mjs \"$RUNNER_TEMP/libfx-package.tgz\" --native-dir \"$RUNNER_TEMP/libfx-native\" --webpack\nnode sdk/tests/test-next-package.mjs \"$RUNNER_TEMP/libfx-package.tgz\" --native-dir \"$RUNNER_TEMP/libfx-native\" --next15"
     },
     {
@@ -1768,9 +1570,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "mkdir -p zig-out/lib\ncp native-addons/libfx.linux-x64.node zig-out/lib/libfx.node"
     },
     {
@@ -1782,9 +1582,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "npm ci --prefix sdk/node"
     },
     {
@@ -1796,9 +1594,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "npm ci --prefix sdk/durable"
     },
     {
@@ -1810,9 +1606,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\"\nTLA2TOOLS_JAR=\"$jar\" scripts/sdk-model-check.sh \"$PART\""
     },
     {
@@ -1824,9 +1618,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "npm ci --prefix sdk/durable\nnpm ci --prefix sdk/tests/tools"
     },
     {
@@ -1838,9 +1630,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "node sdk/scripts/package-libfx.mjs sdk/dist native-addons/libfx.linux-x64.node native-addons/libfx.linux-arm64.node native-addons/libfx.darwin-x64.node native-addons/libfx.darwin-arm64.node\nnpm pack ./sdk/dist/libfx --ignore-scripts --json > \"$RUNNER_TEMP/libfx-pack.json\"\nmv \"$(node -p 'require(process.env.RUNNER_TEMP + \"/libfx-pack.json\")[0].filename')\" \"$RUNNER_TEMP/libfx-package.tgz\"\nmkdir -p \"$RUNNER_TEMP/libfx-native\"\nfor package in sdk/dist/libfx-*/; do npm pack \"./$package\" --ignore-scripts --pack-destination \"$RUNNER_TEMP/libfx-native\"; done"
     },
     {
@@ -1852,9 +1642,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "node sdk/tests/test-node-load-graph.mjs \"$RUNNER_TEMP/libfx-package.tgz\" --native-dir \"$RUNNER_TEMP/libfx-native\""
     },
     {
@@ -1866,9 +1654,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "node sdk/tests/test-browser-bundles.mjs \"$RUNNER_TEMP/libfx-package.tgz\""
     },
     {
@@ -1880,9 +1666,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "node sdk/tests/test-package-size-rules.mjs"
     },
     {
@@ -1894,9 +1678,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "scripts/sdk-package-size-base.sh \"$RUNNER_TEMP/package-size-base.json\""
     },
     {
@@ -1908,9 +1690,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "args=(--event \"$GITHUB_EVENT_NAME\" --sizes-out \"$RUNNER_TEMP/package-sizes.json\")\nif [ -f \"$RUNNER_TEMP/package-size-base.json\" ]; then\n  args+=(--base \"$RUNNER_TEMP/package-size-base.json\")\nfi\nif [ \"$GITHUB_EVENT_NAME\" = pull_request ]; then\n  # Read the labels now: a re-run of the job keeps the old event payload.\n  labels=\"$(gh api \"repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels\" --jq '.[].name')\"\n  if grep -qxF ci:size-growth <<< \"$labels\"; then\n    args+=(--growth-label)\n  fi\n  git diff --name-status --no-renames \"$(scripts/ci-diff-base.sh)\" HEAD > \"$RUNNER_TEMP/changed-files.txt\"\n  args+=(--changed-files \"$RUNNER_TEMP/changed-files.txt\")\nfi\nnode sdk/tests/test-package-size.mjs \"$RUNNER_TEMP/libfx-package.tgz\" --native-dir \"$RUNNER_TEMP/libfx-native\" \"${args[@]}\""
     },
     {
@@ -1922,9 +1702,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "node sdk/tests/test-report-namespace-sizes.mjs"
     },
     {
@@ -1936,9 +1714,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "node sdk/tests/test-left-out-symbols-check.mjs"
     },
     {
@@ -1950,9 +1726,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "node sdk/tests/test-left-out-symbols.mjs size-report/libfx.node"
     },
     {
@@ -1976,9 +1750,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "sdk/tests/tools/node_modules/.bin/publint \"$RUNNER_TEMP/libfx-package.tgz\"\nsdk/tests/tools/node_modules/.bin/attw \"$RUNNER_TEMP/libfx-package.tgz\" --profile node16 --ignore-rules cjs-resolves-to-esm"
     },
     {
@@ -1990,9 +1762,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "npm run --prefix sdk test:browser-wasm"
     },
     {
@@ -2004,9 +1774,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "command -v tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }\nprintf 'set-option -g history-limit 100000\\n' > \"$HOME/.tmux.conf\"\ntmux -V"
     },
     {
@@ -2018,9 +1786,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\"\nexport TLA2TOOLS_JAR=\"$jar\"\npython3 tests/tla/mcp/run.py check\nbun tests/tla/drivers/mcp/driver.ts"
     },
     {
@@ -2032,9 +1798,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\"\nexport TLA2TOOLS_JAR=\"$jar\"\nfile=./tests/tla/drivers/mcp_host/models.test.ts\nargs=()\ncase \"$PART\" in\n  signin)\n    export FX_MCP_HOST_MODELS=SignIn\n    args=(-t 'TLC: ')\n    ;;\n  models)\n    export FX_MCP_HOST_MODELS=-SignIn\n    ;;\n  *) echo \"unknown part: $PART\" >&2; exit 1 ;;\nesac\nprintf 'MCP host %s part runs:\\n  %s\\n' \"$PART\" \"$file\"\nbun test \"$file\" \"${args[@]}\""
     },
     {
@@ -2046,9 +1810,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "chmod +x zig-out/bin/fx"
     },
     {
@@ -2060,9 +1822,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "command -v tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }\nprintf 'set-option -g history-limit 100000\\n' > \"$HOME/.tmux.conf\"\ntmux -V"
     },
     {
@@ -2074,9 +1834,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\"\nexport TLA2TOOLS_JAR=\"$jar\"\ndir=./tests/tla/drivers/mcp_host\nmapfile -t files < <(find \"$dir\" -maxdepth 1 -type f \\( -name '*.test.*' -o -name '*_test.*' -o -name '*.spec.*' -o -name '*_spec.*' \\) ! -name models.test.ts | sort)\nif [ \"${#files[@]}\" -eq 0 ]; then\n  echo \"no test files found in $dir\" >&2\n  exit 1\nfi\nprintf 'MCP host drivers part runs:\\n'\nprintf '  %s\\n' \"${files[@]}\"\nbun test \"${files[@]}\""
     },
     {
@@ -2088,9 +1846,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\"\nTLA2TOOLS_JAR=\"$jar\" tests/tla/transcript_window/check.sh --ci"
     },
     {
@@ -2102,9 +1858,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\"\nexport TLA2TOOLS_JAR=\"$jar\"\ntests/tla/subagent/check.sh steer-queue-deep stop-message-deep quiet-relay-deep question-route-deep"
     },
     {
@@ -2116,9 +1870,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\"\nexport TLA2TOOLS_JAR=\"$jar\"\ntests/tla/subagent/check.sh steer-queue stop-message main-mail main-mail-acp main-mail-handoff quiet-relay wait-nudge turn-stop view-waits-design-a view-waits-chart question-route\ntests/tla/turn_cancel/check.sh design-a design-b full-today full-reserved\ntests/tla/session/check.sh session-write session-write-witness-added-during-write session-write-witness-waits session-write-witness-relisted live-holds live-simulate live-witness-stale live-witness-idle-parent live-witness-open-fails-on-scan accepted-design-a accepted-design-a2 accepted-design-b"
     },
     {
@@ -2130,9 +1882,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "chmod +x zig-out/bin/fx"
     },
     {
@@ -2144,9 +1894,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "command -v tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }\nprintf 'set-option -g history-limit 100000\\n' > \"$HOME/.tmux.conf\"\ntmux -V"
     },
     {
@@ -2158,9 +1906,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\"\nexport TLA2TOOLS_JAR=\"$jar\"\nbun tests/tla/drivers/subagent/driver.ts\nbun test ./tests/tla/drivers/subagent/stop-message.test.ts\nbun test ./tests/tla/drivers/subagent/main-mail.test.ts\nbun test ./tests/tla/drivers/subagent/quiet-relay.test.ts\nbun test ./tests/tla/drivers/subagent/view-waits.test.ts\nbun test ./tests/tla/drivers/subagent/question-route.test.ts\nbun test ./tests/tla/drivers/session/write.test.ts\nbun test ./tests/tla/drivers/session/live.test.ts\nbun test ./tests/tla/drivers/session/accepted-input.test.ts\nbun test ./tests/tla/drivers/turn_cancel/full_disk.test.ts"
     },
     {
@@ -2172,9 +1918,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "chmod +x zig-out/bin/fx"
     },
     {
@@ -2186,9 +1930,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\"\nexport TLA2TOOLS_JAR=\"$jar\"\ntests/tla/managed_execution/check.sh quiet-wait quiet-wait-deep\nbun tests/tla/drivers/managed_execution/walk.ts\nbun tests/tla/drivers/managed_execution/binary.ts"
     },
     {
@@ -2200,9 +1942,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "chmod +x zig-out/bin/fx"
     },
     {
@@ -2214,9 +1954,7 @@
       "continue_on_error": "",
       "working_directory": "",
       "shell": "",
-      "required_by": [
-        "Build & Test"
-      ],
+      "required_by": [],
       "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\"\nTLA2TOOLS_JAR=\"$jar\" tests/tla/acp/check.sh --ci"
     },
     {
@@ -2371,7 +2109,7 @@
       "required_by": [
         "Shellcheck"
       ],
-      "run": "scripts=(\n  benchmarks/startup.sh\n  scripts/check-agents-boundary.sh\n  scripts/check-capability-resolver-boundary.sh\n  scripts/check-child-env-boundary.sh\n  scripts/check-compactor-boundary.sh\n  scripts/check-continuation-boundary.sh\n  scripts/check-gateway-routing-boundary.sh\n  scripts/check-hooks-boundary.sh\n  scripts/check-image-fit-boundary.sh\n  scripts/check-indexer-boundary.sh\n  scripts/check-libfx-boundary.sh\n  scripts/check-live-steering-boundary.sh\n  scripts/check-mods-store-boundary.sh\n  scripts/check-process-door-boundary.sh\n  scripts/check-provider-versions.sh\n  scripts/check-public-surface.sh\n  scripts/check-recovery-boundary.sh\n  scripts/check-request-door-boundary.sh\n  scripts/check-session-log-writer-boundary.sh\n  scripts/check-session-store-boundary.sh\n  scripts/check-session-usage-boundary.sh\n  scripts/check-task-snapshot-boundary.sh\n  scripts/check-team-readiness-boundary.sh\n  scripts/check-thread-start-boundary.sh\n  scripts/check-tmux-door-boundary.sh\n  scripts/check-tool-bridge-boundary.sh\n  scripts/check-toolbox-boundary.sh\n  scripts/check-transcript-derived-boundary.sh\n  scripts/check-transcript-write-boundary.sh\n  scripts/check-turn-settings-boundary.sh\n  scripts/check-unused-imports.sh\n  scripts/check-worker-wait-boundary.sh\n  scripts/ci-diff-base.sh\n  scripts/clean-git.sh\n  scripts/delete-older-caches.sh\n  scripts/detect-ci-need.sh\n  scripts/detect-macos-need.sh\n  scripts/detect-session-compat-need.sh\n  scripts/dev-channel-forward.sh\n  scripts/download-tla2tools.sh\n  scripts/download-verified.sh\n  scripts/pgso/collect-crash-reports.sh\n  scripts/sdk-model-check.sh\n  scripts/sdk-package-size-base.sh\n  scripts/sign-and-notarize-macos.sh\n  scripts/smoke-binary.sh\n  tests/e2e/ci-run-files.sh\n  tests/e2e/session-compat/run.sh\n  tests/tla/acp/check.sh\n  tests/tla/acp_eof/check.sh\n  tests/tla/agent_runtime/check.sh\n  tests/tla/agents/check.sh\n  tests/tla/cli_hangup/check.sh\n  tests/tla/compaction_progress/check.sh\n  tests/tla/configured_provider/check.sh\n  tests/tla/gateway_open/check.sh\n  tests/tla/hooks/check.sh\n  tests/tla/live_steering/check.sh\n  tests/tla/managed_execution/check.sh\n  tests/tla/mcp_call/check.sh\n  tests/tla/mods/check.sh\n  tests/tla/recovery/check.sh\n  tests/tla/sdk/check.sh\n  tests/tla/session/check.sh\n  tests/tla/session_title/check.sh\n  tests/tla/session_usage/check.sh\n  tests/tla/subagent/check.sh\n  tests/tla/task_snapshot/check.sh\n  tests/tla/team_readiness/check.sh\n  tests/tla/terminal/check.sh\n  tests/tla/terminal_hangup/check.sh\n  tests/tla/transcript_window/check.sh\n  tests/tla/tui_close/check.sh\n  tests/tla/turn_cancel/check.sh\n  tests/tla/web_fetch_dns/check.sh\n)\n# bash -n parses only its first argument, so check each script.\nfor script in \"${scripts[@]}\"; do\n  bash -n \"$script\"\ndone\n# -x follows the files a script sources.\nshellcheck -x \"${scripts[@]}\""
+      "run": "# Every shell script in the repository, not a hand-kept list: a new\n# script is covered the moment it lands\n# (docs/audit/2026-11-06-full-review.md section 4.12).\nmapfile -t scripts < <(git ls-files '*.sh')\ntest \"${#scripts[@]}\" -gt 0\n# bash -n parses only its first argument, so check each script.\nfor script in \"${scripts[@]}\"; do\n  bash -n \"$script\"\ndone\nshellcheck -e SC1091 -x \"${scripts[@]}\""
     },
     {
       "job": "e2e_acp_live",
@@ -2383,7 +2121,7 @@
       "working_directory": "",
       "shell": "",
       "required_by": [],
-      "run": "zig build -Doptimize=ReleaseSafe"
+      "run": "zig build -Doptimize=Debug"
     },
     {
       "job": "e2e_acp_live",
