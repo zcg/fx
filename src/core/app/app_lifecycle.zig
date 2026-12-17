@@ -11,6 +11,7 @@ const credentials = @import("../auth/credentials.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const host = @import("../hosts/host.zig");
+const host_target = @import("../hosts/target.zig");
 const model_provider = @import("../config/model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const process_group = @import("../shared/process_group.zig");
@@ -1440,6 +1441,23 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !StartupState {
         cfg.metrics,
         cfg.terminal_title,
     );
+
+    // Arm abnormal-exit handling before raw mode takes effect, while
+    // `saved_mode` still holds the tty mode fx found at startup. The handlers
+    // restore that original mode if an outside close ends fx (SIGTERM,
+    // SIGHUP, a window close on Windows), and the closer saves any request in
+    // flight marked clean (`tests/tla/tui_close/TuiClose.tla` CloseSavesRequest).
+    // The errdefer above uninstalls them if startup fails before the app owns
+    // the exit, so a failed launch leaves no handlers behind. Gated the same
+    // way as the uninstall in `main.zig`: libfx has no terminal or signals.
+    if (comptime !host_target.is_wasm) {
+        const found: std.posix.termios = if (comptime @hasField(@TypeOf(cfg.terminal.saved_mode), "termios"))
+            cfg.terminal.saved_mode.termios
+        else
+            // Windows has no termios; the console handler does not use it.
+            std.mem.zeroes(std.posix.termios);
+        installAbnormalExitHandlers(io_mod.getenv("TMUX"), found);
+    }
     try cfg.terminal.enableRawMode();
     debug_trace.logf("images", "startup protocol={s}", .{@tagName(terminal_image.current())});
     // Mouse reporting stays off until something needs it: the image preview
