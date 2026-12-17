@@ -2,6 +2,7 @@ const std = @import("std");
 const build_options = @import("build_options");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
+const term_mode = @import("../shared/term_mode.zig");
 const posix_symbols = @import("../shared/posix_symbols.zig");
 const terminal_image = @import("../shared/terminal_image.zig");
 const agent_steps = @import("../config/agent_steps.zig");
@@ -253,6 +254,9 @@ pub fn closeOnHangup(turn_running: bool) void {
         else
             abnormal_exit_restore;
         io_mod.writeFd(io_mod.stdoutHandle(), restore) catch {};
+        // Put back the mode word and code pages too, as the control handler
+        // does, through the same shared helper.
+        restoreWindowsConsole();
         std.c._exit(129);
     }
     if (io_mod.getenv("TMUX") != null) {
@@ -281,12 +285,55 @@ pub fn installAbnormalExitHandlers(tmux: ?[]const u8, found: std.posix.termios) 
 /// handlers are installed.
 var tmux_restore_on_console_close = false;
 
+/// The console state fx found at startup, captured before raw mode and before
+/// the console control handler is installed. Both the handler and
+/// `closeOnHangup` put this back on an abnormal Windows exit, because neither
+/// can go through the terminal runtime's normal `disableRawMode` path: the
+/// handler runs on a system-created thread, and the hang-up path is already
+/// ending the process. The handles are resolved here, while it is safe to read
+/// the process environment block, rather than inside the handler.
+const WindowsConsoleState = struct {
+    saved: ?term_mode.Saved = null,
+    input_handle: std.posix.fd_t = undefined,
+    output_handle: std.posix.fd_t = undefined,
+};
+
+var windows_console_state: WindowsConsoleState = .{};
+
+/// Restores the console mode and code pages fx changed on entry to raw mode.
+/// Shared by the console control handler and `closeOnHangup` so they cannot
+/// drift apart. `term_mode.restore` calls only `SetConsoleMode`, `SetConsoleCP`,
+/// and `SetConsoleOutputCP`, all of which are async-signal-safe Win32 calls, so
+/// this is safe to call from the system-created control-handler thread: no
+/// allocation, no lock, and no thread start. On other targets this is a no-op.
+/// Callers write the ANSI restore sequence first, while virtual terminal
+/// processing is still on, and call this afterwards.
+fn restoreWindowsConsole() void {
+    if (comptime builtin.target.os.tag != .windows) return;
+    if (windows_console_state.saved) |saved| {
+        term_mode.restore(saved, windows_console_state.input_handle, windows_console_state.output_handle);
+    }
+}
+
+/// Copies the console state `cfg.terminal` captured at startup into the globals
+/// the abnormal-exit paths use, before raw mode changes it. The whole `Saved`
+/// value is opaque here: `term_mode.restore` reads the right fields for the
+/// platform, so there is no direct field access and no `@hasField` gate. A
+/// non-Windows build, or a terminal with no captured state, stores nothing.
+fn rememberWindowsConsoleForAbnormalExit(terminal: *TerminalState) void {
+    if (comptime builtin.target.os.tag != .windows) return;
+    windows_console_state.saved = terminal.saved_mode;
+    windows_console_state.input_handle = terminal.stdinFd();
+    windows_console_state.output_handle = io_mod.stdoutHandle();
+}
+
 /// Windows delivers a closed window, a logout, and Ctrl+C as console control
 /// events rather than as signals, so the POSIX handlers never run there.
 ///
 /// A console control handler runs on a thread the system creates and has a few
 /// seconds before the process dies. It cannot allocate, take a lock, or start a
-/// thread, so it only writes the restore sequence and lets the default
+/// thread, so it only writes the restore sequence, puts back the console mode
+/// and code pages through async-signal-safe Win32 calls, and lets the default
 /// termination happen: `TRUE` says fx handled the event, and the process still
 /// exits with the code Windows chooses.
 const windows_console = if (builtin.target.os.tag != .windows) struct {} else struct {
@@ -311,6 +358,10 @@ const windowsConsoleCtrlHandler = if (builtin.target.os.tag != .windows) struct 
         // The console write path fx uses everywhere else, which is
         // `WriteConsoleW` here; there is no POSIX `write` on this target.
         io_mod.writeFd(io_mod.stdoutHandle(), restore) catch {};
+        // Write the ANSI restore first, while the console still has virtual
+        // terminal processing on, then give back the mode word and code pages
+        // fx changed on entry. Both are safe from this system-created thread.
+        restoreWindowsConsole();
         // Ctrl+C and Ctrl+Break keep the process alive when handled, which raw
         // mode wants: the input loop reads ETX as a keystroke. A close, a logout,
         // or a shutdown is already ending the process, so returning TRUE after
@@ -1457,6 +1508,10 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !StartupState {
             // Windows has no termios; the console handler does not use it.
             std.mem.zeroes(std.posix.termios);
         installAbnormalExitHandlers(io_mod.getenv("TMUX"), found);
+        // Keep a copy of the console state for the abnormal-exit paths. This
+        // runs before raw mode, so the saved mode and code pages are still the
+        // ones fx found at startup. A no-op off Windows.
+        rememberWindowsConsoleForAbnormalExit(cfg.terminal);
     }
     try cfg.terminal.enableRawMode();
     debug_trace.logf("images", "startup protocol={s}", .{@tagName(terminal_image.current())});
