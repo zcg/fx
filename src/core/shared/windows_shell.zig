@@ -42,27 +42,10 @@ pub const Shell = struct {
         self.* = undefined;
     }
 
-    /// How the shell is told to run one command string.
-    pub fn commandArgs(self: Shell) [2][]const u8 {
-        return switch (self.kind) {
-            // PowerShell takes `-NoProfile -Command`; `-c` is accepted as a
-            // prefix abbreviation but the spelled-out flag is what the
-            // documentation and every example use, and it cannot be confused
-            // with a parameter name.
-            .pwsh => .{ "-NoLogo", "-NoProfile" },
-            .git_bash => .{ "--noprofile", "--norc" },
-            .cmd => .{ "/Q", "/D" },
-        };
-    }
-
-    /// The flag that introduces the command itself.
-    pub fn commandFlag(self: Shell) []const u8 {
-        return switch (self.kind) {
-            .pwsh => "-Command",
-            .git_bash => "-c",
-            .cmd => "/C",
-        };
-    }
+    // The arguments that introduce a command are owned by the caller that
+    // builds the invocation (src/core/terminal/shell_resolver.zig), because
+    // that is where the command string itself is appended. Keep them there so
+    // there is one place that decides how a shell runs a command.
 };
 
 /// Windows only; other platforms keep their login shell.
