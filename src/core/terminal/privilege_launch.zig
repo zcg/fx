@@ -37,7 +37,7 @@ const windows_sudo_waiting_flags = [_][]const u8{
 pub fn find(command: []const u8) ?PrivilegedLaunch {
     if (comptime builtin.target.os.tag != .windows) return null;
     var cursor: usize = 0;
-    while (command_classification.next_token(command, cursor)) |token| {
+    while (command_classification.nextCommandArgument(command, cursor, .word)) |token| {
         cursor = token.end;
         if (!std.mem.eql(u8, token.text, "sudo") and
             !std.mem.eql(u8, token.text, "sudo.exe")) continue;
@@ -51,16 +51,25 @@ pub fn find(command: []const u8) ?PrivilegedLaunch {
 fn waitingSudoSuffix(command: []const u8, start: usize) ?[]const u8 {
     var cursor = start;
     var saw_waiting_flag = false;
-    while (command_classification.next_token(command, cursor)) |token| {
+    while (command_classification.nextCommandArgument(command, cursor, .word)) |token| {
         cursor = token.end;
         if (std.mem.eql(u8, token.text, "--")) break;
         if (std.mem.startsWith(u8, token.text, "-")) {
             for (windows_sudo_waiting_flags) |flag| {
                 if (std.mem.eql(u8, token.text, flag)) saw_waiting_flag = true;
             }
+            // `-u alice` / `--user=alice` name the target user, not the command;
+            // skip the separate value form so `alice` is not read as the command.
+            if (std.mem.eql(u8, token.text, "-u") or
+                std.mem.eql(u8, token.text, "--user") or
+                std.mem.eql(u8, token.text, "-g") or
+                std.mem.eql(u8, token.text, "--group"))
+            {
+                if (command_classification.nextCommandArgument(command, cursor, .word)) |value| cursor = value.end;
+            }
             continue;
         }
-        // The first word that is not a flag is the command itself.
+        // The first word that is not a flag or a flag's value is the command.
         if (!saw_waiting_flag) return null;
         return command[token.start..];
     }
@@ -73,6 +82,8 @@ test "a Windows sudo that waits for a console is found" {
         "sudo --inline cmd /c ver",
         "sudo -N cmd /c ver",
         "sudo --disable-input cmd /c ver",
+        "sudo -u alice --inline cmd /c ver",
+        "sudo --user bob -N cmd /c ver",
         "echo hi && sudo --inline cmd /c ver",
         "cd /d/tmp; sudo --new-window cmd /c ver",
     }) |command| {
