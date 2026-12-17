@@ -17,6 +17,13 @@ const js_undefined: c.JSValue = .{ .u = .{ .uint64 = 0 }, .tag = c.JS_TAG_UNDEFI
 const js_false: c.JSValue = .{ .u = .{ .uint64 = 0 }, .tag = c.JS_TAG_BOOL };
 const js_exception: c.JSValue = .{ .u = .{ .uint64 = 0 }, .tag = c.JS_TAG_EXCEPTION };
 
+/// Upper bound on tool calls a single eval may have in flight before their
+/// promises settle. QuickJS is single-threaded, so a script can enqueue calls
+/// synchronously in a tight loop; without a cap that buys an unbounded number
+/// of worker tasks and JS promises before the drain loop ever runs. Past the
+/// cap the call throws instead of starting, so a fan-out loop fails fast.
+pub const max_in_flight_calls: usize = 64;
+
 pub const default_memory_limit_bytes: usize = 64 * 1024 * 1024;
 pub const default_timeout_ms: u64 = 30_000;
 /// The capture cap for one eval's text and console buffers. This is a
@@ -2363,6 +2370,12 @@ fn toolsCallCallback(ctx: ?*c.JSContext, _: c.JSValue, argc: c_int, argv: [*c]c.
         ) catch "codemode tool has no backend";
         return c.JS_ThrowPlainError(context, "%s", message.ptr);
     };
+    // Bound the fan-out: a script can enqueue calls synchronously faster than
+    // the host drains them. Once the in-flight list is full, refuse to start
+    // another task rather than growing it without limit.
+    if (host.pending.items.len >= max_in_flight_calls) {
+        return c.JS_ThrowPlainError(context, "%s", "too many in-flight tool calls in one codemode eval");
+    }
     host.pending.ensureTotalCapacity(host.allocator, host.pending.items.len + 1) catch
         return c.JS_ThrowOutOfMemory(context);
 
