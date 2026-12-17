@@ -384,8 +384,22 @@ fn startsInFlight() u32 {
 /// Ends a child's listing once its caller reaped it, or is about to, so no
 /// stop reaches the id after it is free. A second call does nothing.
 pub fn release(slot: Slot) void {
-    const cleared = entries[slot.index].cmpxchgStrong(slot.value, 0, .seq_cst, .seq_cst) != null;
-    if (comptime is_windows) if (cleared) clearDoorJob(slot.index);
+    // Clear the listing and its job under one lock. On Windows a slot can be
+    // reused the instant the entry is zeroed: reserving that slot and calling
+    // `putDoorJob` would install a new job, and a later separate
+    // `clearDoorJob` would then close (KILL_ON_JOB_CLOSE) the new child's tree.
+    // Holding the lock across both steps keeps that reuse from interleaving.
+    if (comptime is_windows) {
+        lockJobs();
+        defer unlockJobs();
+        const cleared = entries[slot.index].cmpxchgStrong(slot.value, 0, .seq_cst, .seq_cst) != null;
+        if (cleared) {
+            windows_jobs[slot.index].deinit();
+            windows_jobs[slot.index] = windows_job.none;
+        }
+        return;
+    }
+    _ = entries[slot.index].cmpxchgStrong(slot.value, 0, .seq_cst, .seq_cst);
 }
 
 /// Kills a listed child that may still run and reaps it, so no owned process
@@ -1067,15 +1081,6 @@ fn stopWindowsEntry(index: usize, value: Word) void {
     windows_jobs[index].terminate();
 }
 
-/// Closes the door job at `index` without terminating a tree that already
-/// ended, and clears the slot for reuse.
-fn clearDoorJob(index: usize) void {
-    if (index >= max_children) return;
-    lockJobs();
-    defer unlockJobs();
-    windows_jobs[index].deinit();
-    windows_jobs[index] = windows_job.none;
-}
 /// Runs from before their spawn until their group is killed.
 var in_flight: std.atomic.Value(u32) = .init(0);
 /// The door's word: the starts that took their place and have not listed
