@@ -1050,6 +1050,8 @@ var windows_jobs: [max_children]windows_job.Job = @splat(windows_job.none);
 var windows_jobs_lock: std.atomic.Value(bool) = .init(false);
 
 fn lockJobs() void {
+    // A contended spin: `yield` only fails if the runtime is already shutting
+    // down its threads, in which case there is nothing to wait for.
     while (windows_jobs_lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.Thread.yield() catch {};
 }
 
