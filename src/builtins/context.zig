@@ -5862,15 +5862,23 @@ test "gateway_system_prompt: focused tools and live verification" {
 
 test "gateway_system_prompt: codemode guidance" {
     try expectDefaultPromptContains("Prefer `codemode` over a series of separate tool calls");
+    try expectDefaultPromptContains("do not wrap it in a script just to use codemode");
     try expectDefaultPromptContains("Put the whole job in one script");
     try expectDefaultPromptContains("Only the script's output reaches the model.");
+    try expectDefaultPromptContains("without Markdown fences or pre-escaped quotes");
+    try expectDefaultPromptContains("`String.raw` template literal");
+    try expectDefaultPromptContains("JSON escape leak");
     try expectDefaultPromptContains("Shell-backed nested calls resolve to `{exit_code, output, truncated}` even on a non-zero exit.");
     try expectDefaultPromptContains("Check `exit_code` and `truncated` before trusting `output`");
     try expectDefaultPromptContains("omission marker");
+    try expectDefaultPromptContains("Treat `truncated: true` as an incomplete result");
     try expectDefaultPromptContains("change the approach once inside the same script, then report the failure");
+    try expectDefaultPromptContains("after two attempts, stop rewriting it, use direct tools for that step");
     try expectDefaultPromptContains("// @options: {\"timeout_ms\": N, \"max_output_tokens\": N}");
     try expectDefaultPromptContains("`timeout_ms` from 1000 to 300000");
     try expectDefaultPromptContains("nested shell timeouts are clamped to the script's remaining wall clock");
+    try expectDefaultPromptContains("the smaller of its requested timeout and the time left");
+    try expectDefaultPromptContains("a nested tool name differs from the outer one");
     try expectDefaultPromptContains("describeTool(name)");
     try expectDefaultPromptContains("`store`/`load`");
 }
