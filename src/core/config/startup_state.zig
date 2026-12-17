@@ -1993,7 +1993,7 @@ test "interactive Google launch leaves a Keychain credential unresolved for the 
     try std.testing.expectEqualStrings("ya29.fxsentinel-p1-google-kc", blocking.credential.?.token);
 }
 
-test "interactive Google launch without fake Keychain defers on macOS only when switch is off" {
+test "interactive Google launch without fake Keychain defers when the OS store is on and the switch is off" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2015,7 +2015,7 @@ test "interactive Google launch without fake Keychain defers on macOS only when 
 
     var state = try loadStartupStateWithKeychainRead(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, try alloc.dupe(u8, workspace_root), "default/model", 25, .local, null, .stored, null, null, .deferred, &.{});
     defer state.deinit(alloc);
-    if (comptime builtin.target.os.tag == .macos) {
+    if (comptime builtin.target.os.tag == .macos or builtin.target.os.tag == .windows) {
         const request = state.deferred_credential orelse return error.TestExpectedDeferredCredential;
         try std.testing.expectEqual(model_provider.ProviderId.google, request.provider);
     } else {

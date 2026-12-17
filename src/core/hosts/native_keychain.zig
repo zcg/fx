@@ -178,14 +178,15 @@ pub fn isDisabled() bool {
     return switchDisablesKeychain(io_mod.getenv("FX_DISABLE_KEYCHAIN"));
 }
 
-/// Pure decision: whether the macOS Keychain may be used for `os_tag` and
-/// `FX_DISABLE_KEYCHAIN` value `disable_switch`. Windows selects its own
-/// Credential Manager through native_secret_store.
+/// Pure decision: whether the OS credential store may be used for `os_tag`
+/// and `FX_DISABLE_KEYCHAIN` value `disable_switch`. macOS uses the login
+/// keychain; Windows uses Credential Manager through `windows_credentials`.
 pub fn mayUseKeychainFor(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) bool {
-    return os_tag == .macos and !switchDisablesKeychain(disable_switch);
+    const supported = os_tag == .macos or os_tag == .windows;
+    return supported and !switchDisablesKeychain(disable_switch);
 }
 
-/// Whether this process may use the macOS Keychain.
+/// Whether this process may use the OS credential store.
 pub fn mayUseKeychain() bool {
     return mayUseKeychainFor(builtin.target.os.tag, io_mod.getenv("FX_DISABLE_KEYCHAIN"));
 }
@@ -1354,7 +1355,7 @@ fn expectEveryKeychainOperationRefuses(alloc: std.mem.Allocator, expected: Error
     try std.testing.expectError(expected, deleteMcpValueMac(alloc, test_mcp_service));
 }
 
-test "mayUseKeychainFor allows only macOS with FX_DISABLE_KEYCHAIN off" {
+test "mayUseKeychainFor allows macOS and Windows with FX_DISABLE_KEYCHAIN off" {
     const off_values = [_]?[]const u8{ null, "", "0", "false", "FALSE", "no" };
     const on_values = [_]?[]const u8{ "1", "true", "TRUE", "True" };
 
@@ -1362,7 +1363,7 @@ test "mayUseKeychainFor allows only macOS with FX_DISABLE_KEYCHAIN off" {
         try std.testing.expect(!switchDisablesKeychain(val));
         try std.testing.expect(mayUseKeychainFor(.macos, val));
         try std.testing.expect(!mayUseKeychainFor(.linux, val));
-        try std.testing.expect(!mayUseKeychainFor(.windows, val));
+        try std.testing.expect(mayUseKeychainFor(.windows, val));
         try std.testing.expect(!mayUseKeychainFor(.wasi, val));
     }
     for (on_values) |val| {

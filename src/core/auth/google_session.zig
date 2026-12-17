@@ -1360,13 +1360,15 @@ test "Google session beginMutation and beginExistingMutation return InvalidGoogl
     try testing.expectError(error.InvalidGoogleSession, beginMutation(alloc));
 }
 
-test "Google session backend selection uses Keychain on macOS only when enabled" {
+test "Google session backend selection uses the OS credential store when enabled" {
     try testing.expectEqual(StorageBackend.macos_keychain, selectStorageBackend(.macos, null));
     try testing.expectEqual(StorageBackend.macos_keychain, selectStorageBackend(.macos, "0"));
     try testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.macos, "1"));
     try testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.macos, "true"));
     try testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.linux, null));
     try testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.linux, "1"));
+    try testing.expectEqual(StorageBackend.macos_keychain, selectStorageBackend(.windows, null));
+    try testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.windows, "true"));
 }
 
 test "Google session reads each text only from a JSON string" {

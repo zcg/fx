@@ -1363,7 +1363,8 @@ test "OAuth storage backend selection is platform scoped and explicitly disablea
     try std.testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.macos, "1"));
     try std.testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.macos, "true"));
     try std.testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.linux, null));
-    try std.testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.windows, null));
+    try std.testing.expectEqual(StorageBackend.macos_keychain, selectStorageBackend(.windows, null));
+    try std.testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.windows, "1"));
 }
 
 test "OAuth test builds use profile file storage" {
