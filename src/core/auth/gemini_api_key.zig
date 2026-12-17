@@ -23,7 +23,10 @@ fn selectUsesKeychain(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) bo
     return native_keychain.mayUseKeychainFor(os_tag, disable_switch);
 }
 
-pub const keychain_label = "macOS Keychain";
+pub const keychain_label = if (builtin.target.os.tag == .windows)
+    "Windows Credential Manager"
+else
+    "macOS Keychain";
 const profile_label = "profile file";
 
 /// Names the store that `save` writes to, for the success line.
@@ -363,7 +366,7 @@ test "gemini key backend selection uses keychain on macos only when enabled" {
 }
 
 test "gemini key backend label names the store that keeps the key" {
-    try std.testing.expectEqualStrings("macOS Keychain", selectBackendLabel(true));
+    try std.testing.expectEqualStrings(keychain_label, selectBackendLabel(true));
     try std.testing.expectEqualStrings("profile file", selectBackendLabel(false));
 }
 

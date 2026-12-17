@@ -277,11 +277,17 @@ pub fn catalogAccessForCredentialAndAccount(
     };
 }
 
-pub const keychain_backend_label = "macOS Keychain";
+pub const keychain_backend_label = if (builtin.target.os.tag == .windows)
+    "Windows Credential Manager"
+else
+    "macOS Keychain";
 pub const profile_file_backend_label = "profile file";
 
 /// Platform default backend label for struct defaults where no runtime env is read.
-pub const stored_key_backend_label = if (builtin.target.os.tag == .macos) keychain_backend_label else profile_file_backend_label;
+pub const stored_key_backend_label = if (builtin.target.os.tag == .macos or builtin.target.os.tag == .windows)
+    keychain_backend_label
+else
+    profile_file_backend_label;
 
 pub fn storedKeyBackendLabel() []const u8 {
     return storedKeyBackendLabelFor(native_keychain.mayUseKeychain());
@@ -338,10 +344,10 @@ test "public credential guidance spells fx lowercase" {
     try std.testing.expect(std.mem.startsWith(u8, missing_interactive_credential_message, "fx needs"));
     try std.testing.expect(std.mem.startsWith(u8, missing_google_credential_message, "fx needs"));
     try std.testing.expect(std.mem.startsWith(u8, unreadableStoreMessage(), "fx could"));
-    try std.testing.expect(std.mem.find(u8, keychain_gateway_key_unsupported_message, "macOS Keychain") != null);
+    try std.testing.expect(std.mem.find(u8, keychain_gateway_key_unsupported_message, keychain_backend_label) != null);
     try std.testing.expect(std.mem.find(u8, keychain_gateway_key_unsupported_message, "AI_GATEWAY_API_KEY") != null);
     try std.testing.expect(std.mem.find(u8, keychain_gateway_key_unsupported_message, "FX_DISABLE_KEYCHAIN=1") != null);
-    try std.testing.expect(std.mem.find(u8, keychain_gemini_key_unsupported_message, "macOS Keychain") != null);
+    try std.testing.expect(std.mem.find(u8, keychain_gemini_key_unsupported_message, keychain_backend_label) != null);
     try std.testing.expect(std.mem.find(u8, keychain_gemini_key_unsupported_message, "GEMINI_API_KEY") != null);
     try std.testing.expect(std.mem.find(u8, keychain_gemini_key_unsupported_message, "FX_DISABLE_KEYCHAIN=1") != null);
 }
