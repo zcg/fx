@@ -888,7 +888,11 @@ fn pause() void {
         // `std.Io` may be gone. `NtDelayExecution` is what kernel32's SleepEx
         // uses and needs no Io; a negative 100ns interval is a relative wait
         // that is not affected by changes to the system clock.
-        var interval: i64 = -@as(i64, stop_poll_ms) * std.time.ns_per_ms;
+        // `NtDelayExecution` takes a 100ns interval, not nanoseconds: 5ms is
+        // -50_000. Dividing the nanosecond count by 100 matches Zig's own
+        // `timeoutToWindowsInterval`; passing nanoseconds here would sleep
+        // 100x too long.
+        const interval: i64 = -@divTrunc(@as(i64, stop_poll_ms) * std.time.ns_per_ms, 100);
         _ = std.os.windows.ntdll.NtDelayExecution(.FALSE, @ptrCast(&interval));
         return;
     }
