@@ -319,16 +319,18 @@ fn appendWindowsChecks(
         try appendCheckOwnedFix(checks, alloc, .console, status.kind, try alloc.dupe(u8, status.detail), null);
     }
 
-    // Where credentials live. On Windows the profile file relies on an
-    // inherited ACL and is not encrypted, so doctor says so instead of implying
-    // the protection macOS gets from the Keychain.
+    // Where credentials live. Windows stores secrets in the Credential Manager,
+    // whose blobs are encrypted by DPAPI, just as macOS uses the Keychain. This
+    // check states that platform default without probing which backend is active,
+    // since it does not read the store.
     try appendCheckOwnedFix(
         checks,
         alloc,
         .credentials,
-        .warn,
-        try alloc.dupe(u8, "stored in the profile file, protected by its folder's ACL and not encrypted; " ++
-            "use a dedicated Windows account if other accounts can read your profile"),
+        .ok,
+        try alloc.dupe(u8, "by default stored in Windows Credential Manager and encrypted with DPAPI, not in the profile file; " ++
+            "only an explicit FX_DISABLE_KEYCHAIN opts back into the unencrypted profile file; " ++
+            "this check states the platform default and did not verify which backend is active"),
         null,
     );
 }
