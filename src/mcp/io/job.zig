@@ -26,28 +26,33 @@ const windows = std.os.windows;
 
 /// The job a server was assigned to. Empty on platforms without job objects.
 pub const Job = if (!supported) struct {
-    pub fn terminate(self: Job) void {
+    pub fn terminate(self: *Job) void {
         _ = self;
     }
 
-    pub fn deinit(self: Job) void {
+    pub fn deinit(self: *Job) void {
         _ = self;
     }
 } else struct {
     handle: ?windows.HANDLE,
 
-    /// Ends every process still inside the job and releases it.
-    pub fn terminate(self: Job) void {
+    /// Ends every process still inside the job and releases it. The handle is
+    /// cleared afterwards, so a second `terminate` or `deinit` is a no-op.
+    pub fn terminate(self: *Job) void {
         const handle = self.handle orelse return;
         _ = TerminateJobObject(handle, 1);
         _ = windows.CloseHandle(handle);
+        self.handle = null;
     }
 
     /// Releases the handle. Because the job was created with
     /// `KILL_ON_JOB_CLOSE`, closing the last handle still ends what is inside.
-    pub fn deinit(self: Job) void {
+    /// The handle is cleared afterwards, so a second `deinit` or `terminate`
+    /// is a no-op.
+    pub fn deinit(self: *Job) void {
         const handle = self.handle orelse return;
         _ = windows.CloseHandle(handle);
+        self.handle = null;
     }
 };
 
@@ -134,7 +139,7 @@ extern "kernel32" fn TerminateJobObject(
 ) callconv(.winapi) c_int;
 
 test "a job starts empty and needs no cleanup" {
-    const job = none;
+    var job = none;
     job.terminate();
     job.deinit();
     try std.testing.expect(true);

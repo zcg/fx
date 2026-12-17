@@ -31,27 +31,30 @@ const windows = std.os.windows;
 pub const Job = if (supported) struct {
     handle: ?windows.HANDLE,
 
-    /// Ends every process in the job and releases it. Safe to call after
-    /// `deinit`, which leaves the handle null.
-    pub fn terminate(self: Job) void {
-        if (self.handle == null) return;
-        _ = TerminateJobObject(self.handle.?, 1);
-        _ = windows.CloseHandle(self.handle.?);
+    /// Ends every process in the job and releases it. The handle is cleared
+    /// afterwards, so a second `terminate` or `deinit` is a no-op.
+    pub fn terminate(self: *Job) void {
+        const handle = self.handle orelse return;
+        _ = TerminateJobObject(handle, 1);
+        _ = windows.CloseHandle(handle);
+        self.handle = null;
     }
 
     /// Releases the handle without ending the processes. Used when the command
     /// already finished on its own: its children are then its own business, and
-    /// killing them would end something the user started on purpose.
-    pub fn deinit(self: Job) void {
-        if (self.handle == null) return;
-        _ = windows.CloseHandle(self.handle.?);
+    /// killing them would end something the user started on purpose. The handle
+    /// is cleared afterwards, so a second `deinit` or `terminate` is a no-op.
+    pub fn deinit(self: *Job) void {
+        const handle = self.handle orelse return;
+        _ = windows.CloseHandle(handle);
+        self.handle = null;
     }
 } else struct {
-    pub fn terminate(self: Job) void {
+    pub fn terminate(self: *Job) void {
         _ = self;
     }
 
-    pub fn deinit(self: Job) void {
+    pub fn deinit(self: *Job) void {
         _ = self;
     }
 };
@@ -153,7 +156,7 @@ extern "kernel32" fn TerminateJobObject(
 ) callconv(.winapi) c_int;
 
 test "a job without a handle reports inactive and tolerates every operation" {
-    const empty: Job = none;
+    var empty: Job = none;
     try std.testing.expect(!isActive(empty));
     empty.terminate();
     empty.deinit();
