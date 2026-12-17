@@ -5270,7 +5270,7 @@ pub fn Runtime(comptime App: type) type {
                     .rex_block = io_mod.getenv("REX_BLOCK"),
                     .rex_server = io_mod.getenv("REX_SERVER"),
                     .xdg_config_home = io_mod.getenv("XDG_CONFIG_HOME"),
-                    .home = io_mod.getenv("HOME"),
+                    .home = io_mod.homeDir(),
                     .token_ok = true,
                 },
                 .workspace_root = app.workspace_root,

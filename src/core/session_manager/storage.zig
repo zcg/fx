@@ -19,10 +19,14 @@ const Io = std.Io;
 
 /// Whether the test-only fault injection is compiled in.
 ///
-/// It models a POSIX filesystem: descriptors are numbers, `dup` shares an inode,
-/// and a kill is a signal. Windows has none of those, so the module is left out
-/// there whatever the build asks for; the durability suites that drive it report
-/// themselves as skipped.
+/// The injector in `storage_fault.zig` models a POSIX filesystem: descriptors
+/// are numbers `dup` shares an inode, a kill is a signal, and a power loss is
+/// fsync's OS-crash guarantee. Windows has none of those: a descriptor is a
+/// handle that `std.c.dup` cannot copy, and no signal ends a process. The
+/// module is therefore left out there whatever the build asks for, and the
+/// durability suites that drive it report themselves as skipped. Enabling it
+/// on Windows would compile code whose crash model does not describe the
+/// platform, so the exclusion stays until a handle-aware injector exists.
 pub const hooks = build_options.hooks and @import("builtin").target.os.tag != .windows;
 pub const Fault = if (hooks) @import("storage_fault.zig").Fault else void;
 
@@ -38,6 +42,16 @@ pub const blob_mode: std.posix.mode_t = 0o400;
 /// comes from the ACL the entry inherits, and the type has neither method. The
 /// helpers therefore make the same request Windows can honor, and report no
 /// mode, which is why `modeIsEnforced` is false there.
+///
+/// On Windows the profile's privacy is only as good as the ACL its parent
+/// folder passes down: fx creates entries with default security and does not
+/// set an explicit owner-only DACL. `SetNamedSecurityInfo` and
+/// `CreatePrivateObjectSecurity` would be the Win32 calls for that, but Zig
+/// 0.17.1's standard library declares neither and reaching them by hand would
+/// need new declarations and a SID for the current user. That is out of scope
+/// here, so a profile created under a permissive parent can be readable by
+/// other accounts. Callers needing stronger privacy should create the parent
+/// with a restrictive ACL themselves, or set `FX_HOME` to a private folder.
 pub const modeIsEnforced = @hasDecl(std.Io.File.Permissions, "fromMode");
 
 /// The Windows READONLY file attribute, `0x1`. Zig 0.17.0's Windows
@@ -402,13 +416,15 @@ pub const Storage = struct {
     /// Makes created, renamed and removed names inside `dir` durable.
     ///
     /// A POSIX filesystem makes a rename durable by syncing the directory.
-    /// Windows has no equivalent call: `NtFlushBuffersFile` on a directory
-    /// handle fails with `AccessDenied`, because the handle was opened for
-    /// backup intent without write access and the flush would have to update
-    /// the directory's timestamps. Measured on Windows 11 with
-    /// `zig build probe-dir-sync`. The file's own data is synced by the caller
-    /// before the rename, so the remaining exposure is the rename's name entry,
-    /// and refusing here would fail every session write on the platform.
+    /// Windows has no equivalent call fx can use: `NtFlushBuffersFile` on a
+    /// directory handle fails with `AccessDenied`, because the handle was
+    /// opened for backup intent without write access and the flush would have
+    /// to update the directory's timestamps. `zig build probe-dir-sync`
+    /// confirms this on Windows 11. So on Windows this call is a no-op: the
+    /// file's own data is synced by the caller before the rename, and the one
+    /// thing left unflushed is the rename's name entry. That is a platform
+    /// limit, not a failed write, so it returns success rather than failing
+    /// every session write on the platform.
     pub fn syncDir(s: Storage, dir: Dir) Error!void {
         try s.alive();
         try s.mutate();
@@ -901,8 +917,9 @@ const win_hard_link = if (builtin.target.os.tag != .windows) struct {} else stru
 /// what it is compared against: a link that redirects outside fails that
 /// comparison, and a junction that stays inside is opened normally, which is
 /// what a redirected profile folder and a package manager's link farm both
-/// need. Comparing resolved paths is what makes this work on a handle opened
-/// with `OPEN_REPARSE_POINT`, which `GetFinalPathNameByHandle` refuses.
+/// need. `GetFinalPathNameByHandle` resolves the handle's final target, so the
+/// comparison is made on a handle opened with following allowed, not a name
+/// opened with `OPEN_REPARSE_POINT` (which that call refuses).
 fn openDirRefusingOutside(io: Io, parent: Dir, name: []const u8) !Io.Dir {
     // The name itself is refused when it is a link, whether or not the link
     // stays inside: this module's contract is that nothing under the root is
@@ -926,11 +943,15 @@ fn openDirRefusingOutside(io: Io, parent: Dir, name: []const u8) !Io.Dir {
     return opened;
 }
 
-/// Whether `name` inside `parent` is a reparse point, which is how Windows
-/// spells a symlink or a junction.
+/// Whether `name` inside `parent` is a reparse point that is a symlink or a
+/// junction, which is how Windows spells a link that can point outside.
 ///
 /// The file attribute is read from the directory entry, so the answer describes
-/// the name rather than whatever a link points at.
+/// the name rather than whatever a link points at. `Dir.statFile` on Windows
+/// calls `NtQueryInformationFile(AttributeTag)` for an entry with the reparse
+/// attribute and reports a surrogate tag (both a symlink and a junction,
+/// including a volume GUID junction to another drive) as `kind == .sym_link`.
+/// The resolved-path check after the open covers a link swapped in later.
 fn isReparsePoint(io: Io, parent: Dir, name: []const u8) !bool {
     const stat = try parent.handle.statFile(io, name, .{ .follow_symlinks = false });
     return stat.kind == .sym_link;

@@ -374,7 +374,7 @@ pub fn runBuiltin(arena: Allocator, words: []const []const u8) u8 {
     const inputs: Inputs = .{
         .env = .{
             .vercel_token = io_mod.getenv("VERCEL_TOKEN"),
-            .home = io_mod.getenv("HOME"),
+            .home = io_mod.homeDir(),
             .xdg_data_home = io_mod.getenv("XDG_DATA_HOME"),
         },
         .files = vercel.disk,
