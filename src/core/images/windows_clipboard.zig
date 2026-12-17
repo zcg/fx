@@ -16,6 +16,21 @@ const Allocator = std.mem.Allocator;
 
 pub const is_windows = builtin.target.os.tag == .windows;
 
+// Win32 clipboard format and DIB constants are pure numbers. They live at
+// module scope so the platform-independent decoder and its tests can use them
+// on every target, while the extern calls below stay Windows-only.
+/// A bitmap with a straight RGB color table.
+const CF_BITMAP: u32 = 2;
+/// A `BITMAPINFOHEADER` plus pixels in one block.
+const CF_DIB: u32 = 8;
+/// The same, with an explicit alpha channel.
+const CF_DIBV5: u32 = 17;
+
+const BI_RGB: u32 = 0;
+const BI_BITFIELDS: u32 = 3;
+
+const header_size_v5: u32 = 124;
+
 pub const Error = error{
     /// The clipboard could not be opened: another program held it past the
     /// retry budget.
@@ -52,19 +67,6 @@ const windows = if (is_windows) struct {
     extern "kernel32" fn GlobalUnlock(mem: *anyopaque) callconv(.winapi) i32;
     extern "kernel32" fn GlobalSize(mem: *anyopaque) callconv(.winapi) usize;
     extern "kernel32" fn Sleep(ms: u32) callconv(.winapi) void;
-
-    /// A bitmap with a straight RGB color table.
-    const CF_BITMAP: u32 = 2;
-    /// A `BITMAPINFOHEADER` plus pixels in one block.
-    const CF_DIB: u32 = 8;
-    /// The same, with an explicit alpha channel.
-    const CF_DIBV5: u32 = 17;
-
-    const BI_RGB: u32 = 0;
-    const BI_BITFIELDS: u32 = 3;
-
-    const header_size_v5: u32 = 124;
-    const header_size_info: u32 = 40;
 
     fn open(retries: u32) bool {
         var remaining = retries;
@@ -191,7 +193,7 @@ pub fn decodeDib(alloc: Allocator, bytes: []const u8) Error!Bitmap {
     const top_down = header.height < 0;
     const height: u32 = @intCast(if (top_down) -header.height else header.height);
 
-    if (header.compression != windows.BI_RGB and header.compression != windows.BI_BITFIELDS) {
+    if (header.compression != BI_RGB and header.compression != BI_BITFIELDS) {
         return error.UnsupportedFormat;
     }
     if (header.bit_count != 32 and header.bit_count != 24 and header.bit_count != 8) {
@@ -205,9 +207,9 @@ pub fn decodeDib(alloc: Allocator, bytes: []const u8) Error!Bitmap {
         palette_entries = if (header.colors_used != 0) header.colors_used else 256;
         if (palette_entries > 256) return error.UnsupportedFormat;
         palette_at += palette_entries * 4;
-    } else if (header.compression == windows.BI_BITFIELDS) {
+    } else if (header.compression == BI_BITFIELDS) {
         // Three or four DWORD masks follow the header.
-        palette_at += if (header.header_size >= windows.header_size_v5) 0 else 12;
+        palette_at += if (header.header_size >= header_size_v5) 0 else 12;
     }
 
     const row_in: usize = switch (header.bit_count) {

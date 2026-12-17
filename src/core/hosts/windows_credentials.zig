@@ -72,7 +72,6 @@ const windows = if (supported) struct {
     extern "advapi32" fn CredDeleteW(target_name: [*:0]const u16, cred_type: u32, flags: u32) callconv(.winapi) i32;
     extern "advapi32" fn CredFree(buffer: *anyopaque) callconv(.winapi) void;
     extern "kernel32" fn GetLastError() callconv(.winapi) u32;
-    extern "kernel32" fn LocalFree(memory: *anyopaque) callconv(.winapi) ?*anyopaque;
 } else struct {};
 
 /// The name one credential is stored under.
