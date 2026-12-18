@@ -438,7 +438,7 @@ fn callDetails(
     // F2: a normal return can carry status .failure (missing file, non-zero
     // exit) or observe cancellation; record the real outcome, not .ok.
     const nested_outcome = mapNestedOutcome(result, null);
-    if (ambient_clamped and shellResultTimedOut(arena.allocator(), result)) {
+    if (ambient_clamped and shellResultTimedOut(arena, result)) {
         if (budget_expired_out) |expired| expired.* = true;
     }
     const nested_duration = nestedDurationMs(started_ms, io_mod.milliTimestamp());

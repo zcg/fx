@@ -22,7 +22,7 @@ const js_exception: c.JSValue = .{ .u = .{ .uint64 = 0 }, .tag = c.JS_TAG_EXCEPT
 /// synchronously in a tight loop; without a cap that buys an unbounded number
 /// of worker tasks and JS promises before the drain loop ever runs. Past the
 /// cap the call throws instead of starting, so a fan-out loop fails fast.
-pub const max_in_flight_calls: usize = 64;
+const max_in_flight_calls: usize = 64;
 
 pub const default_memory_limit_bytes: usize = 64 * 1024 * 1024;
 pub const default_timeout_ms: u64 = 30_000;
@@ -2374,7 +2374,14 @@ fn toolsCallCallback(ctx: ?*c.JSContext, _: c.JSValue, argc: c_int, argv: [*c]c.
     // the host drains them. Once the in-flight list is full, refuse to start
     // another task rather than growing it without limit.
     if (host.pending.items.len >= max_in_flight_calls) {
-        return c.JS_ThrowPlainError(context, "%s", "too many in-flight tool calls in one codemode eval");
+        var message_buf: [160]u8 = undefined;
+        const message: [:0]const u8 = std.mem.printSentinel(
+            &message_buf,
+            "too many in-flight tool calls in one codemode eval (limit {d}); let the calls settle before starting more",
+            .{max_in_flight_calls},
+            0,
+        ) catch "too many in-flight tool calls in one codemode eval";
+        return c.JS_ThrowPlainError(context, "%s", message.ptr);
     }
     host.pending.ensureTotalCapacity(host.allocator, host.pending.items.len + 1) catch
         return c.JS_ThrowOutOfMemory(context);

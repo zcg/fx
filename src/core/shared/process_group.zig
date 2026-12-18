@@ -392,7 +392,7 @@ pub fn release(slot: Slot) void {
     if (comptime is_windows) {
         lockJobs();
         defer unlockJobs();
-        const cleared = entries[slot.index].cmpxchgStrong(slot.value, 0, .seq_cst, .seq_cst) != null;
+        const cleared = entries[slot.index].cmpxchgStrong(slot.value, 0, .seq_cst, .seq_cst) == null;
         if (cleared) {
             windows_jobs[slot.index].deinit();
             windows_jobs[slot.index] = windows_job.none;
@@ -2235,6 +2235,25 @@ test "on Windows a spawned child is really listed and occupies a slot" {
     lockJobs();
     defer unlockJobs();
     try std.testing.expect(windows_job.isActive(windows_jobs[spawned.slot.index]));
+}
+
+test "on Windows releasing a reaped child closes its door job" {
+    if (comptime !is_windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var spawned = try spawn(io, sleeperOptions(null), .{});
+    // Clean up the process even if an assertion below fails. The job handle may
+    // already be gone after release, so kill the child directly here.
+    defer spawned.child.kill(io);
+    const index = spawned.slot.index;
+    // A normally finished child is released without a preceding stop: the
+    // door must close its job so KILL_ON_JOB_CLOSE ends whatever it left.
+    lockJobs();
+    try std.testing.expect(windows_job.isActive(windows_jobs[index]));
+    unlockJobs();
+    release(spawned.slot);
+    lockJobs();
+    defer unlockJobs();
+    try std.testing.expect(!windows_job.isActive(windows_jobs[index]));
 }
 
 test "on Windows a full list refuses a start and hasRoom sees every slot" {
